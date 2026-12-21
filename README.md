@@ -108,7 +108,7 @@ Battle any two models on your own hardware — with blind LLM-as-a-Judge verdict
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com
+git clone https://github.com/ismailozbakir/llm-eval-lab.git
 cd llm-eval-lab
 
 # 2. Deterministic install (creates .venv from the committed uv.lock)
@@ -132,7 +132,7 @@ cd llm-eval-lab
 uv sync
 
 # 3. Optional: configure cloud API keys
-mv .env.example .env            # macOS / Linux
+mv .env.example .env            # CMD
 Rename-Item .env.example .env   # Windows (PowerShell)
 
 # 4. Launch the studio
