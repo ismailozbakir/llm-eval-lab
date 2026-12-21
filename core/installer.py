@@ -23,18 +23,58 @@ GITHUB_RELEASE_BY_TAG_API = f"https://{_API_HOST}{_API_PATH}/tags"
 
 from core.exceptions import DownloadCancelled  # N8: paylasilan tanim
 
+_PROGRESS_BAR_WIDTH = 24
+_UNICODE_BAR_GLYPHS = ("█", "░")
+_ASCII_BAR_GLYPHS = ("#", "-")
+
+
+def _progress_bar_glyphs() -> tuple[str, str]:
+    """Return the (filled, empty) progress-bar glyphs the current stdout can encode.
+
+    Windows consoles may sit on a legacy code page (cp1252, cp850, ascii) where
+    the Unicode block glyphs '█'/'░' raise ``UnicodeEncodeError`` on write --
+    seen on GitHub Actions ``windows-latest`` runners. Fall back to plain ASCII
+    glyphs ('#'/'-') in that case so progress rendering never crashes. The check
+    runs per call (no caching) so it also adapts if the stream is swapped
+    mid-run, and it stays testable via ``sys.stdout`` monkeypatching.
+    """
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        "█░".encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        return _ASCII_BAR_GLYPHS
+    return _UNICODE_BAR_GLYPHS
+
+
+def _safe_stdout_write(text: str) -> None:
+    """Write ``text`` to stdout, degrading lossily if the stream cannot encode it.
+
+    Belt-and-braces for progress messages of unknown origin: on a cp1252/ascii
+    console, characters missing from the code page become '?' instead of
+    raising ``UnicodeEncodeError``.
+    """
+    try:
+        sys.stdout.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        try:
+            sys.stdout.write(text.encode(encoding, "replace").decode(encoding, "replace"))
+        except (UnicodeEncodeError, LookupError):
+            sys.stdout.write(text.encode("ascii", "replace").decode("ascii"))
+
+
 def _default_progress_cb(msg: str, progress: float) -> None:
     """Render a single-line terminal progress bar without external dependencies."""
-    bar_width = 24
     clamped = max(0.0, min(1.0, progress))
-    filled = int(bar_width * clamped)
-    bar = "█" * filled + "░" * (bar_width - filled)
+    filled = int(_PROGRESS_BAR_WIDTH * clamped)
+    filled_glyph, empty_glyph = _progress_bar_glyphs()
+    bar = filled_glyph * filled + empty_glyph * (_PROGRESS_BAR_WIDTH - filled)
     percent = int(clamped * 100)
 
     line = f"\r[{bar}] {percent:3d}% | {msg:<110}"
-    sys.stdout.write(line)
+    _safe_stdout_write(line)
     if clamped >= 1.0:
-        sys.stdout.write("\n")
+        _safe_stdout_write("\n")
     sys.stdout.flush()
 
 def detect_platform() -> str:

@@ -10,6 +10,14 @@ jobs:
   pytest:
     name: pytest (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      # Defense-in-depth against legacy console code pages (cp1252 on
+      # windows-latest): force PEP 540 UTF-8 mode and UTF-8 stdio so Unicode
+      # output (progress bars, telemetry glyphs) cannot raise
+      # UnicodeEncodeError. core/installer.py also degrades to ASCII glyphs on
+      # its own, so local non-UTF-8 consoles stay safe even without these.
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     strategy:
       fail-fast: false
       matrix:

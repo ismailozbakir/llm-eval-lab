@@ -8,7 +8,7 @@ Battle any two models on your own hardware — with blind LLM-as-a-Judge verdict
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
 [![Polars](https://img.shields.io/badge/Polars-CD6600?logo=polars&logoColor=white)](https://pola.rs/)
-[![Tests](https://img.shields.io/badge/Tests-711%20passed-brightgreen?logo=pytest&logoColor=white)](#-testing--ci)
+[![Tests](https://img.shields.io/badge/Tests-714%20passed-brightgreen?logo=pytest&logoColor=white)](#-testing--ci)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#-installation--quick-start)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -176,7 +176,7 @@ llm-eval-lab/
 │   ├── gavel_icon.svg
 │   ├── style_*.css                 # six CSS themes
 │   └── readme/                     # README screenshots
-├── tests/                          # pytest suite — 711 tests, no network required
+├── tests/                          # pytest suite — 714 tests, no network required
 ├── .github/workflows/tests.yml     # cross-platform CI (windows / ubuntu / macos)
 ├── verify_setup.py                 # environment sanity check
 ├── pyproject.toml · uv.lock        # deterministic dependency lock
@@ -190,11 +190,11 @@ llm-eval-lab/
 
 ## 🧪 Testing & CI
 
-The entire suite runs with one command — **711 tests** covering the core engine, the runner streaming/retry ladder, metrics, suites, the installer, telemetry, the judge-catalog freshness mechanism, the chat-only filter, and the Anthropic integration. Tests never require internet access (network paths are injected in tests):
+The entire suite runs with one command — **714 tests** covering the core engine, the runner streaming/retry ladder, metrics, suites, the installer, telemetry, the judge-catalog freshness mechanism, the chat-only filter, and the Anthropic integration. Tests never require internet access (network paths are injected in tests):
 
 ```bash
 uv run pytest -q
-# 711 passed
+# 714 passed
 ```
 
 GitHub Actions runs the same suite on **windows-latest, ubuntu-latest, and macos-latest** for every push and pull request (`.github/workflows/tests.yml`).

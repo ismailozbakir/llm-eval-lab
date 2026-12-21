@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import sys
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -100,3 +101,56 @@ def test_offline_install_skip_and_cancellation_cleanup(tmp_path: Path) -> None:
             )
         assert not (tools_test / "_staging_tmp").exists()
         assert (tools_test / "llama-server.exe").exists()
+
+
+def _fake_stdout(encoding: str) -> tuple[io.TextIOWrapper, io.BytesIO]:
+    """Build a (wrapper, buffer) pair whose wrapper reports the given encoding."""
+    buf = io.BytesIO()
+    return io.TextIOWrapper(buf, encoding=encoding, line_buffering=True), buf
+
+
+def test_default_progress_cb_ascii_fallback_on_cp1252(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression (CI windows-latest): a cp1252 stdout made the Unicode block
+    glyphs ('█'/'░') raise UnicodeEncodeError. The callback must degrade to
+    clean ASCII glyphs ('#'/'-') instead of crashing."""
+    fake, buf = _fake_stdout("cp1252")
+    monkeypatch.setattr(sys, "stdout", fake)
+
+    inst._default_progress_cb("Downloading llama-b9999-bin-win-cuda-13.5-x64.zip (b9999)", 0.5)
+    inst._default_progress_cb("SHA-256 verified: llama-server.exe", 1.0)
+    fake.flush()
+
+    out = buf.getvalue().decode("cp1252")
+    assert "\u2588" not in out and "\u2591" not in out  # no Unicode blocks leak through
+    assert "#" * 12 in out                             # 50% of 24 cells filled
+    assert "#" * 24 in out                             # 100% fully filled
+    assert "50%" in out and "100%" in out
+    assert out.endswith("\n")                          # completion newline written
+
+
+def test_default_progress_cb_keeps_unicode_blocks_on_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
+    """UTF-8 streams keep the pretty block glyphs (no visual regression)."""
+    fake, buf = _fake_stdout("utf-8")
+    monkeypatch.setattr(sys, "stdout", fake)
+
+    inst._default_progress_cb("downloading", 0.25)
+    fake.flush()
+
+    out = buf.getvalue().decode("utf-8")
+    assert "\u2588" * 6 in out   # 25% of 24 cells filled
+    assert "\u2591" * 18 in out  # remainder empty
+
+
+def test_default_progress_cb_survives_unencodable_msg_on_cp1252(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Arbitrary messages containing chars missing from cp1252 (ğ/ş) must
+    degrade lossily to '?' instead of raising UnicodeEncodeError."""
+    fake, buf = _fake_stdout("cp1252")
+    monkeypatch.setattr(sys, "stdout", fake)
+
+    inst._default_progress_cb("model ğü-şö test", 0.0)
+    fake.flush()
+
+    out = buf.getvalue().decode("cp1252")
+    assert "ğ" not in out and "ş" not in out
+    assert "?" in out
+    assert "0%" in out
