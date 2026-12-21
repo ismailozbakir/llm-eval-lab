@@ -2398,6 +2398,28 @@ def get_model_badge_specs(spec: dict) -> list[dict[str, str]]:
 
 
 
+# Sub-millisecond responses are real but unmeasurable at 3 decimals: a mock
+# server answering over loopback (or any trivially short completion) can finish
+# in ~0.4 ms, where ``round(elapsed, 3)`` reports 0.0 for a request that plainly
+# succeeded. Floor the reported latency at 1 ms -- the same guard the download
+# progress meters in this module and in core/installer.py already use -- so a
+# successful row never advertises 0.0 latency / 0.0 tok/s.
+MIN_REPORTED_LATENCY_SEC = 0.001
+
+
+def _report_timing(elapsed: float, n_tok: int) -> tuple[float, float]:
+    """Return ``(latency_sec, tok_per_sec)`` for one completed item.
+
+    The 1 ms floor engages only below sub-millisecond wall times, so ordinary
+    requests are reported exactly as measured. Speed keeps dividing by the RAW
+    elapsed time rather than the rounded/floored latency: dividing by a value
+    quantised to 1 ms would materially inflate tok/s on fast responses.
+    """
+    latency_sec = max(round(elapsed, 3), MIN_REPORTED_LATENCY_SEC)
+    tok_per_sec = round(n_tok / max(elapsed, 1e-6), 2)
+    return latency_sec, tok_per_sec
+
+
 def run_openai_compatible_batch(
     base_url: str,
     model_name: str,
@@ -2492,12 +2514,13 @@ def run_openai_compatible_batch(
                 _retry_note = str(getattr(resp, "_retry_note", "") or "")
                 if _retry_note and not think_warn:
                     think_warn = _retry_note
+                latency_sec, tok_per_sec = _report_timing(elapsed, n_tok)
                 results.append({
                     "id": item["id"],
                     "answer": answer,
                     "tokens": n_tok,
-                    "latency_sec": round(elapsed, 3),
-                    "tok_per_sec": round(n_tok / max(elapsed, 1e-6), 2),
+                    "latency_sec": latency_sec,
+                    "tok_per_sec": tok_per_sec,
                     "error": "",
                     "thinking_warning": think_warn,
                 })
@@ -3334,12 +3357,13 @@ def run_gguf_batch(
                 _retry_note = str(getattr(resp, "_retry_note", "") or "")
                 if _retry_note and not think_warn:
                     think_warn = _retry_note
+                latency_sec, tok_per_sec = _report_timing(elapsed, n_tok)
                 results.append({
                     "id": item["id"],
                     "answer": answer,
                     "tokens": n_tok,
-                    "latency_sec": round(elapsed, 3),
-                    "tok_per_sec": round(n_tok / max(elapsed, 1e-6), 2),
+                    "latency_sec": latency_sec,
+                    "tok_per_sec": tok_per_sec,
                     "error": "",
                     "thinking_warning": think_warn,
                 })
@@ -3637,12 +3661,13 @@ def run_hf_batch(
                         "does not support reasoning mode."
                     )
 
+                latency_sec, tok_per_sec = _report_timing(elapsed, int(n_tok))
                 results.append({
                     "id": item["id"],
                     "answer": answer,
                     "tokens": int(n_tok),
-                    "latency_sec": round(elapsed, 3),
-                    "tok_per_sec": round(n_tok / max(elapsed, 1e-6), 2),
+                    "latency_sec": latency_sec,
+                    "tok_per_sec": tok_per_sec,
                     "error": "",
                     "thinking_warning": think_warn,
                 })

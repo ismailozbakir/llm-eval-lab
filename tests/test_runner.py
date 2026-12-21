@@ -287,6 +287,9 @@ def test_t1_gguf_batch_happy_path(runner_env: dict) -> None:
     assert set(res[0]) == {"id", "answer", "tokens", "latency_sec", "tok_per_sec", "error", "thinking_warning"}
     assert res[0]["answer"] == "mock answer: hello"
     assert TAG_PREFIX not in res[1]["answer"] and "result: thinking finished" in res[1]["answer"]
+    # Holds by construction, not by luck: runner._report_timing floors a
+    # successful item's latency at 1 ms, so a loopback server answering in
+    # well under a millisecond still reports positive latency and tok/s.
     assert all(r["tokens"] > 0 and r["latency_sec"] > 0 and r["tok_per_sec"] > 0 for r in res)
     assert all(r["error"] == "" for r in res)
     # v2 progress contract: fine-grained monotonic fractions ending at 1.0
@@ -306,6 +309,83 @@ def test_t1_gguf_batch_happy_path(runner_env: dict) -> None:
         time.sleep(0.25)
     assert runner._port_free(port)
     assert (runner_env["rundir"] / "llama-server-dummy.log").exists()
+
+
+def test_t1b_sub_millisecond_response_never_reports_zero_timing(
+    runner_env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for the Linux CI timing flake (mock server answering < 1 ms).
+
+    ``round(0.0004, 3)`` is ``0.0``, so ``run_gguf_batch`` used to hand back a
+    ``latency_sec`` of ``0.0`` for a request that plainly succeeded, breaking the
+    positive-timing contract asserted in :func:`test_t1_gguf_batch_happy_path`.
+    The 1 ms floor in ``runner._report_timing`` makes that unrepresentable.
+    """
+    from core import runner
+
+    class _SubMsClock:
+        """The real ``time`` module with a 0.4 ms-stepping ``perf_counter``.
+
+        ``runner`` times completions with ``perf_counter`` and everything else
+        (server health polling, progress sleeps) with ``monotonic``/``sleep``,
+        so shadowing only ``perf_counter`` on this shim -- rather than patching
+        the process-wide ``time`` module -- leaves the HTTP stack untouched and
+        makes the sub-millisecond case deterministic instead of racy.
+        """
+
+        def __init__(self, step: float) -> None:
+            self._now = 1000.0
+            self._step = step
+
+        def perf_counter(self) -> float:
+            self._now += self._step
+            return self._now
+
+        def __getattr__(self, name):  # monotonic/sleep/time/... stay the real ones
+            return getattr(time, name)
+
+    monkeypatch.setattr(runner, "time", _SubMsClock(0.0004))
+
+    _reset_reqlog()
+    port = _free_port()
+    res = runner.run_gguf_batch(
+        runner_env["dummy"],
+        runner_env["fake_bin"],
+        [{"id": 1, "prompt": "hello"}],
+        port=port,
+    )
+
+    assert res[0]["error"] == ""
+    assert res[0]["tokens"] > 0
+    # The CI contract first: positive latency and speed. Pre-fix this row carried
+    # latency_sec=0.0, because elapsed was 0.0004 s and round(..., 3) == 0.0.
+    assert res[0]["latency_sec"] > 0 and res[0]["tok_per_sec"] > 0
+    # ...then the mechanism: the value is the 1 ms floor, not a real 0.0.
+    assert res[0]["latency_sec"] == runner.MIN_REPORTED_LATENCY_SEC
+
+    t0 = time.time()
+    while time.time() - t0 < 6 and not runner._port_free(port):
+        time.sleep(0.25)
+    assert runner._port_free(port)
+
+
+def test_t1c_report_timing_floor_edges() -> None:
+    """``runner._report_timing`` floors sub-ms successes and leaves others exact."""
+    from core import runner
+
+    floor = runner.MIN_REPORTED_LATENCY_SEC
+
+    # Sub-millisecond: floored to 1 ms instead of collapsing to 0.0.
+    assert runner._report_timing(0.0004, 3) == (floor, 7500.0)
+    # A clock that reads identically twice (elapsed == 0) still reports > 0.
+    assert runner._report_timing(0.0, 5) == (floor, 5_000_000.0)
+    # At/above the floor the pair is exactly what was measured, and speed keeps
+    # dividing by RAW elapsed rather than the 1 ms-quantised latency.
+    assert runner._report_timing(0.001, 2) == (0.001, 2000.0)
+    assert runner._report_timing(1.2345, 10) == (1.234, 8.1)
+    assert runner._report_timing(12.3456, 50) == (12.346, 4.05)
+    # A zero-token success keeps its real latency but honestly reports 0.0 tok/s.
+    assert runner._report_timing(2.5, 0) == (2.5, 0.0)
 
 
 def test_t2_http_400_chat_template_kwargs_fallback(runner_env: dict) -> None:
