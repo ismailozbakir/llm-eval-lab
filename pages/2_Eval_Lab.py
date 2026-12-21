@@ -96,6 +96,40 @@ from core.runner import (
 # its own main-script runs.
 st.markdown(_SIDEBAR_NAV_CSS, unsafe_allow_html=True)
 
+# Tier-1 profiler metrics-row override (2026-12-21 layout/typography fix):
+# the THEME's global judge-card rules (assets/style_state_blue_sky_amber.css)
+# center EVERY [data-testid="stMetric"] and leave stMetricValue at Streamlit's
+# oversized default, so a long specialty label ("Instruction Following")
+# crowded the Confidence column and the row sat off the card's left content
+# margin (heading / "Specialty scores" bullets). The overrides below are
+# scoped to metrics inside a columns block — the Tier-1 card is this page's
+# ONLY st.metric usage (Arena's centered judge scorecards live on another
+# page and keep the theme look) — and carry one extra ancestor testid, so
+# they outrun the theme's !important rules regardless of <style> order.
+# Value font 1.35rem (~24px at baseFontSize=18) vs the theme's 1.05rem label:
+# balanced and comfortably smaller than Streamlit's default metric value.
+st.markdown(
+    """<style>
+[data-testid="stHorizontalBlock"] [data-testid="stMetric"] {
+    align-items: flex-start !important;
+    text-align: left !important;
+}
+[data-testid="stHorizontalBlock"] [data-testid="stMetricLabel"],
+[data-testid="stHorizontalBlock"] [data-testid="stMetricValue"],
+[data-testid="stHorizontalBlock"] [data-testid="stMetricDelta"] {
+    justify-content: flex-start !important;
+    text-align: left !important;
+}
+[data-testid="stHorizontalBlock"] [data-testid="stMetricValue"] {
+    font-size: 1.35rem !important;
+    font-weight: 600 !important;
+    line-height: 1.3 !important;
+    overflow-wrap: anywhere !important;
+}
+</style>""",
+    unsafe_allow_html=True,
+)
+
 # --- View constants (the 3 clean top views) -------------------------------------
 VIEW_RUN = "🚀 Run New Benchmark"
 VIEW_RESULTS = "📊 Evaluation Run Results"
@@ -628,7 +662,11 @@ def _render_profiler_card(spec: dict | None, slot: str) -> dict | None:
     if not isinstance(profile, dict):
         return None
 
-    c1, c2, c3 = st.columns(3)
+    # Comfortable proportions: the specialty column gets 2.2x the width of the
+    # numeric ones so long labels ("Instruction Following") never crowd
+    # "Confidence"/"Evidence sources" (typography + left alignment to the card
+    # content margin: see the metrics CSS override at the module top).
+    c1, c2, c3 = st.columns([2.2, 1, 1])
     c1.metric("Detected specialty", str(profile.get("specialty_label") or profile.get("specialty") or "—"))
     conf = profile.get("confidence")
     c2.metric("Confidence", f"{float(conf) * 100:.0f}%" if isinstance(conf, (int, float)) else "—")

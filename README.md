@@ -1,164 +1,222 @@
+<div align="center">
+
 # 🧪 LLM Eval Lab
 
-**Local LLM A/B Arena & Evaluation Studio** — benchmark GGUF, Hugging Face, and OpenAI-compatible API models side by side on your own hardware, with blind LLM-as-a-Judge scoring, deterministic rule checks, and ROUGE metrics.
+**A local-first A/B arena & automated evaluation studio for LLMs.**
+Battle any two models on your own hardware — with blind LLM-as-a-Judge verdicts, statistical confidence intervals, and deterministic rule checks. No cloud required.
 
-**Stack:** Python 3.12 · [uv](https://docs.astral.sh/uv/) · Streamlit · Polars / Pandas · llama.cpp · Hugging Face `transformers` · OpenAI-compatible APIs (Ollama, LM Studio, Unsloth/vLLM, OpenAI Cloud, Anthropic Claude)
+[![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
+[![Polars](https://img.shields.io/badge/Polars-CD6600?logo=polars&logoColor=white)](https://pola.rs/)
+[![Tests](https://img.shields.io/badge/Tests-711%20passed-brightgreen?logo=pytest&logoColor=white)](#-testing--ci)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#-installation--quick-start)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+
+</div>
 
 ---
 
-## ✨ Features
+**LLM Eval Lab** is a Streamlit-based studio for benchmarking local and cloud LLMs side by side. Run GGUF, Hugging Face, Ollama, LM Studio, Unsloth, OpenAI, and Anthropic Claude models through a blind A/B arena and an automated evaluation lab — then get statistically grounded verdicts, not vibes. Everything runs on your own machine; cloud APIs are strictly opt-in and credentials never leak between providers.
+
+---
+
+## 📸 Visual Showcase
+
+### 🏠 Home & Hardware Telemetry
+
+![LLM Eval Lab home dashboard with live hardware telemetry strip](assets/readme/01_home_overview.png)
+
+*The home dashboard: a live telemetry strip (GPU / RAM / CPU / storage / network), multi-source model discovery, and engine controls — visible before a single token is generated.*
+
+### ⚔️ Side-by-Side A/B Arena Setup
+
+![Side-by-side A/B Arena model setup with two models selected](assets/readme/02_arena_model_setup.png)
+
+*Arena setup: pick Model A and Model B from any mix of local GGUF, Hugging Face, Ollama, LM Studio, Unsloth, or cloud endpoints — the chat-only filter keeps embeddings, rerankers, and TTS models out of the list.*
+
+### 🏆 Statistical Verdict & Bootstrap CI Card
+
+![Arena verdict card with win counts, mean scores, and 95% paired-bootstrap confidence interval](assets/readme/03_verdict_card.png)
+
+*The verdict card: win counts, mean judge scores, a 95% paired-bootstrap confidence interval, and a plain-language answer to the only question that matters — “is the gap real or chance?”*
+
+### 📊 Eval Lab Model-Aware Profiler
+
+![Eval Lab model-aware profiler showing Tier-1 taxonomy analysis](assets/readme/04_eval_lab_profiler.png)
+
+*The Eval Lab profiler: Polars-powered Tier-1 taxonomy analysis of the selected model (architecture, quantization, context window, capabilities) with an optional Tier-2 LLM model-card deep dive.*
+
+---
+
+## ✨ Key Features
 
 ### ⚔️ Side-by-Side A/B Arena
-- Compare any two models — Base HF vs fine-tuned GGUF, or Q6_K vs Q4_K_M — on the same prompt
-- Sequential, VRAM-safe execution (zero contention on single-GPU laptops) · instant stop · orphan-server sweep
-- Blind, position-swapped LLM-as-a-Judge verdicts · Re-Judge · live percentage bars · latency / tokens / tok-s stats
 
-### 📊 Automated Eval Lab
-- Built-in suites: **Dolly Validation**, **Constraint Stress**, **Hallucination Resistance** · upload custom `.jsonl` / `.csv` datasets
-- Deterministic rule validators + ROUGE-1 / ROUGE-L · optional judge scoring · immutable saved runs
+- **Blind pairwise comparison** — put any two models against the same prompt: base HF vs fine-tuned GGUF, Q6_K vs Q4_K_M, local vs cloud, or even two cloud giants.
+- **Position-swapped LLM-as-a-Judge** — every prompt is judged twice with the A/B order flipped, cancelling position bias. Cloud judges (OpenAI, Anthropic Claude) and local judges (any OpenAI-compatible endpoint) are both supported, with live percentage bars and Re-Judge on demand.
+- **Head-to-head statistics** — per-prompt judge scores with written reasoning, win/loss record, and latency / tokens / tokens-per-second for every answer.
+- **95% paired bootstrap confidence intervals** — the verdict card quantifies the score gap (B − A) with a paired bootstrap CI, so a two-prompt fluke never masquerades as a real win.
 
-### 🧭 LLM-as-a-Judge
-- **Anthropic (Claude) support** — Claude models run as Model A/B via the official OpenAI-compatible endpoint (`https://api.anthropic.com/v1`) and can also act as **judge** (Arena + Eval Lab pickers) and **Tier-2 model-card analyzer**; credentials are strictly isolated (`ANTHROPIC_API_KEY` is never sent to OpenAI, `OPENAI_API_KEY` never to Anthropic)
-- Curated judge catalog lives **outside code** in `assets/judge_data.json` (mtime-hot-reloaded — edits apply without a restart)
-- Smart weighted recommender: reasoning tier × cost profile × optimization priority
-- Deprecation routing grounded in official OpenAI docs · dynamic 404 fallback chain · trending model presets
-- 24h catalog freshness check against the official `models.md` + pricing cache — surfaced candidates are **suggestions only**, never auto-applied
+### 📊 Eval Lab — Automated Evaluation & Stress Lab
 
-### 🖥️ Hardware & Runtime
-- Cross-platform `llama.cpp` installer (OS/CUDA/Metal assets, SHA-256 verification, update banner with Snooze)
-- Multi-source model discovery: HF cache → `models/` → LM Studio → Ollama search · split-GGUF merging · single-file GGUF downloads
-- Live telemetry strip (GPU / RAM / CPU / Storage / Network) · hardware-adaptive generation parameters
+- **Two execution modes** — `single` (single-model audit: deterministic rule checks, ROUGE/EM scoring, pointwise judging) and `ab` (head-to-head benchmark of a model pair in one run).
+- **Model-aware profiling** — Polars-powered **Tier-1** taxonomy profiling (architecture, quantization, context window, capability keywords — offline and zero-cost) plus an optional **Tier-2** LLM model-card analysis for deep context.
+- **Pre-run suite preview** — build and inspect the exact prompt set *before* spending any GPU time; the preview invalidates automatically when the config changes.
+- **Deterministic programmatic rule checks** — format, keyword, and structure validators that need no judge at all, combined with ROUGE-1 / ROUGE-L reference scoring.
+- **Built-in & custom suites** — stratified Dolly validation, strict formatting & negative-constraint stress, and hallucination-resistance / false-premise correction tests out of the box; Hugging Face datasets (GSM8K, MMLU, HumanEval, MBPP …) and custom `.jsonl` / `.csv` uploads on top.
+- **Cross-run Personal Leaderboard** — every saved run feeds a ranked, one-row-per-model leaderboard, so your quantization and fine-tuning choices compound into a permanent track record. Runs are immutable once saved.
 
----
+### 🌐 Broad Local & Cloud Ecosystem
 
-### 🏆 Verdict Cards & Comparison Insights
+- **Local GGUF** — `llama.cpp` with a cross-platform auto-installer and **runtime updater**: latest-release detection, SHA-256 verification, and a snoozable update banner.
+- **Hugging Face Transformers** — run local weights directly; gated/private models via `HF_TOKEN`.
+- **Unsloth Studio** — automatic server discovery across the official `127.0.0.1:8888–8908` port range, with `.env` key support (`UNSLOTH_API_KEY` / `UNSLOTH_TOKEN`) or keyless access.
+- **Ollama & LM Studio** — OpenAI-compatible local endpoints, keyless by default, with automatic server start hints.
+- **OpenAI & Anthropic Claude** — cloud models as competitors *and* judges, with **strictly isolated credentials**: `OPENAI_API_KEY` is never sent to Anthropic, and `ANTHROPIC_API_KEY` is never sent to OpenAI or any local endpoint.
 
-- **Verdict card** — a plain-language summary of any judged comparison: win counts, mean scores, the 95% paired-bootstrap confidence interval ("is the gap real or chance?") and a one-glance decision (quality-first vs speed-first pick).
-- **A-vs-B comparison bars** — judge score, rule compliance, ROUGE-1, tokens/s and latency side by side.
-- **Mini-glossary** — every metric explained in one short line, right where you need it.
-- **One-click Markdown export** — share the full verdict (card + results table) as a single `.md` file.
-- **Language follows the judge** — cards, glossary and exports render in the language (TR/EN) chosen for the judge run; all wording is curated in `assets/judge_data.json`.
+### 💬 Smart Chat-Only Model Filter
 
----
+- A **3-source modality guard** driven entirely by [`assets/chat_model_filter.json`](assets/chat_model_filter.json) — rules live outside the code and hot-reload without a restart:
+  1. OpenAI-compatible `/v1/models` ids,
+  2. Hugging Face repos (`config.json` architectures, `model_type`, `pipeline_tag` — offline from the local cache),
+  3. local GGUF files (filename + GGUF header `general.architecture`).
+- Hides embedding, reranker, speech/ASR/TTS, image/video diffusion, vision-only, OCR, and reward models — while **preserving multimodal chat VLMs** (Qwen-VL, LLaVA, Gemma-3, InternVL, MiniCPM-V, Pixtral …) that genuinely generate chat text.
+- **Keep-by-default policy**: only models with positive non-chat evidence are hidden, so unknown new models are never silently dropped.
 
-## 📸 Screenshots
+### 🧠 VRAM Hygiene & Cooperative Stop
 
-> 🚧 **Placeholder stage** — captures are pending fresh, clean benchmark/arena runs. Each block lists the
-> expected file name, its caption and how to capture it; the ready image line sits in the comment above.
-> Drop the PNG into `assets/readme/`, then swap the block for the image line.
-
-<!-- ![Side-by-side A/B Arena](assets/readme/arena_comparison.png) -->
-> 📸 **PLACEHOLDER — `arena_comparison.png`** — _Side-by-side A/B Arena: two local models answering the same prompt in real time._
-> _Capture: Arena page → "⚔️ New Comparison" view with both outputs generated._
-
-<!-- ![Judge verdict card](assets/readme/arena_judge_verdict.png) -->
-> 📸 **PLACEHOLDER — `arena_judge_verdict.png`** — _Per-prompt judge verdict: blind, position-swapped LLM-as-a-Judge score with its reason._
-> _Capture: any judged Arena entry card (⚖️ verdict block)._
-
-<!-- ![Arena session verdict card](assets/readme/arena_session_verdict.png) -->
-> 📸 **PLACEHOLDER — `arena_session_verdict.png`** — _Arena session verdict card: aggregate wins, mean scores, confidence interval and the plain-language decision, with comparison bars._
-> _Capture: Arena → "📂 Arena History & Results" view (≥1 judged session) → 🏆 card above the entry card._
-
-<!-- ![Eval Lab run report verdict card](assets/readme/eval_run_verdict.png) -->
-> 📸 **PLACEHOLDER — `eval_run_verdict.png`** — _Eval Lab run report: verdict card on top of the full benchmark summary (score, rule pass, ROUGE, speed and latency bars)._
-> _Capture: Eval Lab → "📊 Evaluation Run Results" view with a judged run selected._
-
-<!-- ![Mini-glossary expander](assets/readme/glossary_expander.png) -->
-> 📸 **PLACEHOLDER — `glossary_expander.png`** — _Mini-glossary: every metric explained in one plain-language line._
-> _Capture: the "ℹ️ What do these numbers mean?" expander, expanded (EN judge language shown; TR version equally available)._
-
-<!-- ![Markdown export button](assets/readme/export_report.png) -->
-> 📸 **PLACEHOLDER — `export_report.png`** — _One-click Markdown export: verdict card + results table, ready to share._
-> _Capture: the "⬇️ Export Report (.md)" button area (ideally with the exported file open next to it)._
-
-<!-- ![Judge catalog and language](assets/readme/judge_recommender.png) -->
-> 📸 **PLACEHOLDER — `judge_recommender.png`** — _LLM-as-a-Judge setup: curated judge catalog, cost profile and the TR/EN report-language switch._
-> _Capture: the judge model selector / smart recommender panel._
+- **Sequential execution with strict VRAM cleanup** — each local model is fully unloaded before the next one starts, GPU memory held by Ollama / LM Studio is explicitly released, and orphan-server sweeps keep single-GPU machines contention-free.
+- **Cooperative stop** — instant cancellation that propagates across benchmark runs, streaming generation, and endpoint probes; one click frees the machine.
 
 ---
 
-## 🚀 Quickstart
+## 🖥️ Cross-Platform Support
 
-**Prerequisites:** [uv](https://docs.astral.sh/uv/) · Python 3.12 · an NVIDIA driver supporting **CUDA 13.4+** on Windows/Linux (see [Notes](#-notes))
+| Platform | Support |
+|---|---|
+| **Windows** 10/11 | Full support — `llama.cpp` CPU & CUDA auto-install (x64 / ARM64 CPU). GPU paths need an NVIDIA driver supporting **CUDA 13.4+** (the locked `torch` build targets the `cu134` index); CPU works everywhere. |
+| **macOS** | Apple Silicon (**Metal-accelerated** `llama.cpp`, arm64) and Intel (x64) — the installer picks the right build automatically. |
+| **Linux** | Ubuntu x64 — the CUDA build is auto-selected when an NVIDIA GPU is detected, with an automatic CPU fallback. |
 
-```powershell
+---
+
+## 🚀 Installation & Quick Start
+
+**Prerequisites:** [git](https://git-scm.com/) and [uv](https://docs.astral.sh/uv/) — `uv sync` provisions Python 3.12 automatically on all three platforms.
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/<your-username>/llm-eval-lab.git
 cd llm-eval-lab
-uv sync                          # deterministic install from uv.lock
-uv run streamlit run app.py      # launch the studio
+
+# 2. Deterministic install (creates .venv from the committed uv.lock)
+uv sync
+
+# 3. Optional: configure cloud API keys
+cp .env.example .env          # Windows (PowerShell): Copy-Item .env.example .env
+
+# 4. Launch the studio
+uv run streamlit run app.py
 ```
 
-Optional secrets in `.env` (gitignored):
+Then edit `.env` with only what you need — **the studio is fully usable without any key** (local GGUF, Ollama, LM Studio, and Unsloth Studio runs are keyless by default):
 
 ```dotenv
-OPENAI_API_KEY=sk-...        # LLM-as-a-Judge scoring + OpenAI Cloud endpoints
-ANTHROPIC_API_KEY=sk-ant-... # Anthropic (Claude) models as A/B + Claude judge (strictly isolated from the OpenAI key)
-HF_TOKEN=hf_...              # gated/private Hugging Face models, higher Hub download limits
+OPENAI_API_KEY=sk-...         # OpenAI cloud models + OpenAI judge
+ANTHROPIC_API_KEY=sk-ant-...  # Anthropic Claude models + Claude judge (strictly isolated from the OpenAI key)
+UNSLOTH_API_KEY=              # Unsloth Studio / vLLM endpoints (optional — keyless access also works)
+HF_TOKEN=hf_...               # gated / private Hugging Face models (optional)
 ```
 
-Environment sanity check (interpreter, packages, binary SHA-256 map, writability):
+### Platform-specific runtime notes
 
-```powershell
+- **Windows** — on the first local-GPU run, the built-in installer downloads the matching `llama.cpp` release (CPU or CUDA) into `tools/` and verifies it with SHA-256; a runtime-update banner appears when a newer release ships (snoozable). Update your NVIDIA driver before using GPU paths if it predates CUDA 13.4.
+- **macOS** — nothing to install: the installer automatically selects the Metal-enabled `llama.cpp` build for Apple Silicon (arm64) or Intel (x64).
+- **Linux** — the installer selects the Ubuntu CUDA build when an NVIDIA GPU is detected and falls back to the CPU build otherwise.
+- **Model weights** — drop local GGUF files into `models/` (created on demand, gitignored), or let the studio download them from Hugging Face.
+
+Environment sanity check (interpreter, packages, binary checksums, writability):
+
+```bash
 uv run python verify_setup.py
 ```
 
 ---
 
-## 🧪 Tests
-
-**One command runs the entire suite** — 705 tests covering the core engine, the runner streaming/retry ladder, metrics, suites, installer, telemetry, the judge-catalog freshness mechanism, and the Anthropic (Claude) integration. Tests never require internet access (network paths are injected in tests):
-
-```powershell
-uv run pytest
-```
-
-The converted script suites keep standalone entry points (they delegate to `pytest.main`):
-
-```powershell
-uv run python tests/test_core_real.py       # 73 passed
-uv run python tests/test_runner_stream.py   # 8 passed (mock OpenAI-compatible SSE server)
-```
-
-**CI:** GitHub Actions runs `uv run pytest -v -s` cross-platform — windows / ubuntu / macos (`.github/workflows/tests.yml`).
-
----
-
-## 🎨 Themes
-
-Six CSS themes ship in `assets/`:
-
-| Theme | File |
-|---|---|
-| Blue Sky & Amber — **default (wired)** | `style_state_blue_sky_amber.css` |
-| Midnight Cyan & Steel | `style_midnight_cyan_steel.css` |
-| Emerald Matrix | `style_emerald_matrix.css` |
-| Deep Obsidian Violet | `style_deep_obsidian_violet.css` |
-| Crimson Rose & Graphite | `style_crimson_rose_graphite.css` |
-| Warm Charcoal & Amber | `style_warm_charcoal_amber.css` |
-
-A theme switcher is on the roadmap — for now only the default theme is wired in `app.py`.
-
----
-
-## 📁 Project Layout
+## 📁 Project Architecture
 
 ```text
-app.py                  # Streamlit entry: telemetry strip, model_selector, sidebar, judge recommender
-pages/1_Arena.py        # Side-by-side A/B arena
-pages/2_Eval_Lab.py     # Batch benchmark runner — Eval Lab (live since the Step-7 cutover; `_v2` dev suffix dropped)
-pages/_archive/         # retired v1 page backup — local-only (gitignored), not part of the running app
-core/                   # judge · runner · data_engine · metrics · suites · installer · hardware · telemetry · analysis
-assets/                 # judge_data.json (curated catalog) · anthropic_models.json (Claude fallback catalog) · pricing_seed.json · themes · gavel icon · readme/ (screenshots)
-tests/                  # pytest suite — single command (see above)
-models/ · tools/        # local GGUFs · llama.cpp binaries   (gitignored)
-runs/ · .cache/         # saved arena/eval runs · runtime caches (gitignored)
+llm-eval-lab/
+├── app.py                          # Streamlit entry — telemetry strip, model discovery, judge setup
+├── core/                           # UI-free engine package
+│   ├── runner.py                   #   streaming runner, endpoint probes, Unsloth auto-discovery, cooperative stop
+│   ├── judge.py                    #   LLM-as-a-Judge (OpenAI + Anthropic, credential isolation)
+│   ├── eval_runner.py              #   single / ab benchmark execution
+│   ├── eval_runs.py                #   immutable run storage + cross-run personal leaderboard
+│   ├── eval_report.py              #   run reports & verdict assembly
+│   ├── eval_judge.py               #   pointwise / pairwise judge integration for Eval Lab
+│   ├── data_engine.py              #   paired bootstrap CIs, stats, data plumbing
+│   ├── metrics.py                  #   ROUGE-1 / ROUGE-L, rule-check scoring
+│   ├── suites.py                   #   built-in / HF / custom suite construction
+│   ├── model_filter.py             #   chat-only modality guard (3 sources)
+│   ├── model_profiler.py           #   Tier-1 taxonomy + Tier-2 model-card profiler
+│   ├── installer.py                #   cross-platform llama.cpp installer & runtime updater
+│   ├── hardware.py · telemetry.py  # hardware profile + live telemetry strip
+│   └── analysis.py                 #   verdict cards & comparison insights
+├── pages/
+│   ├── 1_Arena.py                  # ⚔️ Side-by-side A/B arena
+│   └── 2_Eval_Lab.py               # 📊 Automated evaluation & stress lab
+├── assets/
+│   ├── chat_model_filter.json      # modality-guard rules (keep-by-default, hot-reloaded)
+│   ├── judge_data.json             # curated judge catalog (hot-reloaded)
+│   ├── anthropic_models.json       # Claude fallback catalog
+│   ├── model_taxonomy.json         # Tier-1 profiler taxonomy
+│   ├── dataset_catalog.json        # HF dataset suite catalog
+│   ├── local_judge_models.json     # local judge presets
+│   ├── gavel_icon.svg
+│   ├── style_*.css                 # six CSS themes
+│   └── readme/                     # README screenshots
+├── tests/                          # pytest suite — 711 tests, no network required
+├── .github/workflows/tests.yml     # cross-platform CI (windows / ubuntu / macos)
+├── verify_setup.py                 # environment sanity check
+├── pyproject.toml · uv.lock        # deterministic dependency lock
+├── .env.example                    # key template
+├── models/                         # local GGUF weights   (created at runtime, gitignored)
+├── tools/                          # llama.cpp binaries   (auto-installed, gitignored)
+└── runs/                           # saved arena & eval runs (gitignored)
 ```
-
-Architecture, conventions, the development roadmap, and the applied patch history are maintained in **local-only planning documents** (gitignored — not published to GitHub).
 
 ---
 
-## 📝 Notes
+## 🧪 Testing & CI
 
-- **NVIDIA driver (cu134 builds):** the locked `torch` build for Windows/Linux comes from the PyTorch `cu134` index and requires a driver supporting **CUDA 13.4+**. If you are downloading this project on a machine with an older driver, update it first before using local GPU paths.
-- **`torchvision` is intentionally NOT a dependency:** this project is text-only (no vision models in the engine yet). Keeping `[tool.uv.sources]` torch-only is correct — adding torchvision would only download an extra package.
-- **Official-data grounding:** model facts (deprecations, pricing, catalog freshness) are fetched from official `developers.openai.com` docs; curated judgment fields (tier/cost/ranks) live in `assets/judge_data.json` and are maintained by hand — never auto-fabricated.
+The entire suite runs with one command — **711 tests** covering the core engine, the runner streaming/retry ladder, metrics, suites, the installer, telemetry, the judge-catalog freshness mechanism, the chat-only filter, and the Anthropic integration. Tests never require internet access (network paths are injected in tests):
+
+```bash
+uv run pytest -q
+# 711 passed
+```
+
+GitHub Actions runs the same suite on **windows-latest, ubuntu-latest, and macos-latest** for every push and pull request (`.github/workflows/tests.yml`).
+
+---
+
+## 📄 License
+
+Released under the **Apache License 2.0**. See [LICENSE](LICENSE) for the full text.
+
+```text
+Copyright 2026 Ismail Ozbakir
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+```
