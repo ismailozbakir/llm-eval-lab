@@ -132,8 +132,8 @@ cd llm-eval-lab
 uv sync
 
 # 3. Optional: configure cloud API keys
-cp .env.example .env          # macOS / Linux
-Copy-Item .env.example .env   # Windows (PowerShell)
+mv .env.example .env            # macOS / Linux
+Rename-Item .env.example .env   # Windows (PowerShell)
 
 # 4. Launch the studio
 uv run streamlit run app.py
