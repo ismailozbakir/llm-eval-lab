@@ -1,0 +1,40 @@
+[project]
+name = "llm-eval-lab"
+version = "0.1.0"
+description = "Local LLM A/B Arena and Automated Evaluation Laboratory (Phase 1: Arena & LLM-as-a-Judge)"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "streamlit>=1.68.0",
+    "openai>=3.67.0",
+    "pandas>=3.1.2",
+    "polars>=2.2.0",
+    "pyarrow>=26.0.1",
+    "rouge-score>=0.1.2",
+    "datasets>=5.2.0",
+    "transformers>=5.27.1",
+    "accelerate>=1.16.0",
+    "python-dotenv>=1.2.4",
+    "torch>=2.15.0",
+    "requests>=2.34.2",
+    "huggingface-hub>=2.7.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "numpy>=2.5.5",
+]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pytorch-cu134"
+url = "https://download.pytorch.org/whl/cu134"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu134", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+]

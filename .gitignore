@@ -1,0 +1,73 @@
+# === Python ===
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+
+# === uv / sanal ortam ===
+.venv/
+
+# === Gizli anahtarlar / ortam degiskenleri ===
+.env
+.env.local
+.env.*.local
+.streamlit/secrets.toml
+!.env.example
+!.streamlit/config.toml
+
+# === Buyuk model & runtime binary'leri (asla commit'lenmez) ===
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.exe
+*.dll
+
+# === Test artefaktlari (test suite tarafindan yeniden uretilir) ===
+test_run/
+test_out.jsonl
+tmp_installer_test/
+mock_debug.log
+mock_requests.jsonl
+test_assets/*.bat
+tests/test_assets/*.bat
+tests/test_assets/*.log
+tests/test_assets/*.jsonl
+
+# === Runtime indirmeleri (uygulama calisirken olusur; asla commit'lenmez) ===
+# models/ : yerel model agirliklari (gguf) + llama-server loglari; diskte kalir, repo'ya girmez
+models/*
+!models/.gitkeep
+# tools/   : llama.cpp binary dagitimi (exe/dll); diskte kalir, repo'ya girmez
+tools/*
+!tools/.gitkeep
+# .cache/  : runtime cache'ler (deprecation, pricing, judge_catalog_status); seed/docs'tan yeniden uretilir
+.cache/
+# runs/    : kayitli arena oturumlari + immutable eval run'lari (kullanici ciktilari; diskte kalir,
+#            repo'ya girmez). Sadece .gitkeep iskeletleri izlenir. NOT: git, ignore edilen bir
+#            klasore icindekileri geri alamaz; bu yuzden alt klasorler (eval/, arena/) once tekrar
+#            dahil edilip icerikleri yeniden ignore edilmelidir.
+runs/*
+!runs/.gitkeep
+!runs/eval/
+runs/eval/*
+!runs/eval/.gitkeep
+!runs/arena/
+runs/arena/*
+!runs/arena/.gitkeep
+
+# === Kisisel planlama & arsiv (yalnizca yerel; GitHub'a yayinlanmaz) ===
+ROADMAP.md
+EVAL_LAB_REDESIGN.md
+PATCHES.md
+pages/_archive/
+
+# === OS / editor ===
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

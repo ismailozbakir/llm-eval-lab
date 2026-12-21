@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "provider": "anthropic",
+  "base_url": "https://api.anthropic.com/v1",
+  "updated": "2026-12-21",
+  "source": "https://platform.claude.com/docs/en/models/overview",
+  "note": "Curated Claude catalog (convention #8 — data lives outside code). Served by core.runner.load_anthropic_model_catalog when the live /v1/models listing is unreachable or unauthenticated, and used as the offline Claude model list by the judge pickers. Edit freely: the live listing always wins when the endpoint is reachable AND authenticated; mtime-memoized loader applies edits without a restart.",
+  "models": [
+    {"id": "claude-fable-5-2", "label": "Claude Fable 5.2", "tier": "flagship", "context_k": 1000},
+    {"id": "claude-opus-5-5", "label": "Claude Opus 5.5", "tier": "strong", "context_k": 1000},
+    {"id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5", "tier": "standard", "context_k": 1000},
+    {"id": "claude-haiku-5-5", "label": "Claude Haiku 5.5", "tier": "budget", "context_k": 1000},
+    {"id": "claude-opus-5", "label": "Claude Opus 5", "tier": "strong", "context_k": 1000},
+    {"id": "claude-sonnet-5", "label": "Claude Sonnet 5", "tier": "standard", "context_k": 1000},
+    {"id": "claude-haiku-4-5", "label": "Claude Haiku 4.5", "tier": "budget", "context_k": 200}
+  ]
+}

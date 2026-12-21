@@ -1,0 +1,666 @@
+{
+  "version": 2,
+  "updated_at": "2026-12-21",
+  "_comment": "Eval Lab v2 model taxonomy (Step 2 / Pillar 2 Tier 1). Externalized data per ROADMAP convention #8 - do NOT hardcode these tables in .py files. Consumed by core/model_profiler.py: Polars vectorized literal matching (str.count_matches) scores model evidence (repo id/filename, GGUF header, config.json, HF API metadata, README) against these weighted keyword priors to rank specialties and recommend sector-standard HF datasets. Weights are heuristic priors, not learned parameters; matching is case-insensitive (evidence and patterns are lowercased). Bump 'version' when editing so cached profiles (.cache/model_profiles.json) are invalidated automatically.",
+  "specialties": [
+    {
+      "id": "coding",
+      "label": "Coding",
+      "label_tr": "Kodlama",
+      "description": "Code generation, completion, repository-level and programming-assistant models.",
+      "keywords": [
+        {
+          "pattern": "code",
+          "weight": 2.0
+        },
+        {
+          "pattern": "coder",
+          "weight": 2.5
+        },
+        {
+          "pattern": "codellama",
+          "weight": 4.0
+        },
+        {
+          "pattern": "starcoder",
+          "weight": 4.0
+        },
+        {
+          "pattern": "codegemma",
+          "weight": 3.5
+        },
+        {
+          "pattern": "deepseek-coder",
+          "weight": 4.0
+        },
+        {
+          "pattern": "qwen2.5-coder",
+          "weight": 4.0
+        },
+        {
+          "pattern": "codeqwen",
+          "weight": 3.0
+        },
+        {
+          "pattern": "codegpt",
+          "weight": 3.0
+        },
+        {
+          "pattern": "codegen",
+          "weight": 2.5
+        },
+        {
+          "pattern": "programming",
+          "weight": 2.0
+        },
+        {
+          "pattern": "program",
+          "weight": 1.5
+        },
+        {
+          "pattern": "developer",
+          "weight": 1.0
+        },
+        {
+          "pattern": "software",
+          "weight": 1.0
+        },
+        {
+          "pattern": "sql",
+          "weight": 1.5
+        },
+        {
+          "pattern": "repository",
+          "weight": 1.0
+        },
+        {
+          "pattern": "swe-bench",
+          "weight": 2.0
+        },
+        {
+          "pattern": "swebench",
+          "weight": 2.0
+        },
+        {
+          "pattern": "refactor",
+          "weight": 1.0
+        },
+        {
+          "pattern": "debug",
+          "weight": 1.0
+        },
+        {
+          "pattern": "autocomplete",
+          "weight": 1.0
+        },
+        {
+          "pattern": "humaneval",
+          "weight": 3.0
+        },
+        {
+          "pattern": "mbpp",
+          "weight": 2.5
+        },
+        {
+          "pattern": "python",
+          "weight": 0.5
+        },
+        {
+          "pattern": "commit",
+          "weight": 0.5
+        }
+      ],
+      "recommended_datasets": [
+        {
+          "dataset_id": "openai/openai_humaneval",
+          "label": "HumanEval",
+          "test_type": "code_generation",
+          "weight": 3.0,
+          "reason": "Standard 164-problem Python function-level code generation benchmark."
+        },
+        {
+          "dataset_id": "mbpp",
+          "label": "MBPP",
+          "test_type": "code_generation",
+          "weight": 2.5,
+          "reason": "Mostly Basic Python Programming: ~974 entry-level problems with automated tests."
+        }
+      ]
+    },
+    {
+      "id": "turkish",
+      "label": "Turkish",
+      "label_tr": "Türkçe",
+      "description": "Turkish-language models and Turkey-focused benchmarks.",
+      "keywords": [
+        {
+          "pattern": "turk",
+          "weight": 3.0
+        },
+        {
+          "pattern": "türk",
+          "weight": 3.0
+        },
+        {
+          "pattern": "turkish",
+          "weight": 1.0
+        },
+        {
+          "pattern": "turkce",
+          "weight": 2.5
+        },
+        {
+          "pattern": "türkçe",
+          "weight": 2.5
+        },
+        {
+          "pattern": "istanbul",
+          "weight": 1.5
+        },
+        {
+          "pattern": "ankara",
+          "weight": 1.0
+        },
+        {
+          "pattern": "tr-",
+          "weight": 1.0
+        },
+        {
+          "pattern": "-tr",
+          "weight": 1.0
+        },
+        {
+          "pattern": "tr_",
+          "weight": 1.0
+        },
+        {
+          "pattern": "_tr",
+          "weight": 1.0
+        },
+        {
+          "pattern": "sohbet",
+          "weight": 2.5
+        }
+      ],
+      "recommended_datasets": [
+        {
+          "dataset_id": "alibayram/turkish_mmlu",
+          "label": "Turkish MMLU",
+          "test_type": "turkish_knowledge",
+          "weight": 3.0,
+          "reason": "Comprehensive Turkish benchmark over academic & professional exams (~293K questions)."
+        },
+        {
+          "dataset_id": "malhajar/mmlu-tr",
+          "label": "MMLU-TR",
+          "test_type": "turkish_knowledge",
+          "weight": 2.0,
+          "reason": "Turkish translation series of the MMLU benchmark."
+        }
+      ]
+    },
+    {
+      "id": "math_reasoning",
+      "label": "Math & Reasoning",
+      "label_tr": "Matematik & Mantık",
+      "description": "Math word problems, theorem/proof style reasoning and long chain-of-thought models.",
+      "keywords": [
+        {
+          "pattern": "math",
+          "weight": 3.0
+        },
+        {
+          "pattern": "gsm",
+          "weight": 2.0
+        },
+        {
+          "pattern": "numina",
+          "weight": 2.5
+        },
+        {
+          "pattern": "olympiad",
+          "weight": 2.0
+        },
+        {
+          "pattern": "aime",
+          "weight": 2.0
+        },
+        {
+          "pattern": "amc",
+          "weight": 1.0
+        },
+        {
+          "pattern": "calculus",
+          "weight": 1.5
+        },
+        {
+          "pattern": "algebra",
+          "weight": 1.5
+        },
+        {
+          "pattern": "geometry",
+          "weight": 1.0
+        },
+        {
+          "pattern": "theorem",
+          "weight": 1.0
+        },
+        {
+          "pattern": "proof",
+          "weight": 0.5
+        },
+        {
+          "pattern": "logic",
+          "weight": 1.0
+        },
+        {
+          "pattern": "reasoning",
+          "weight": 1.5
+        },
+        {
+          "pattern": "reason",
+          "weight": 0.5
+        },
+        {
+          "pattern": "openr1",
+          "weight": 2.5
+        },
+        {
+          "pattern": "light-r1",
+          "weight": 2.0
+        },
+        {
+          "pattern": "sky-o1",
+          "weight": 2.0
+        },
+        {
+          "pattern": "meta-math",
+          "weight": 2.0
+        },
+        {
+          "pattern": "metamath",
+          "weight": 2.0
+        },
+        {
+          "pattern": "-r1",
+          "weight": 1.0
+        },
+        {
+          "pattern": "r1-",
+          "weight": 1.0
+        },
+        {
+          "pattern": "-o1",
+          "weight": 1.0
+        },
+        {
+          "pattern": "o1-",
+          "weight": 1.0
+        }
+      ],
+      "recommended_datasets": [
+        {
+          "dataset_id": "openai/gsm8k",
+          "label": "GSM8K",
+          "test_type": "math_reasoning",
+          "weight": 3.0,
+          "reason": "Grade-school math word problems (8.5K); the standard reasoning benchmark."
+        },
+        {
+          "dataset_id": "HuggingFaceH4/MATH-500",
+          "label": "MATH-500",
+          "test_type": "math_reasoning",
+          "weight": 2.5,
+          "reason": "500-problem subset of the Hendrycks MATH competition-math benchmark."
+        }
+      ]
+    },
+    {
+      "id": "general_chat",
+      "label": "General Chat",
+      "label_tr": "Genel Sohbet",
+      "description": "General-purpose instruction-tuned chat assistants (default specialty).",
+      "keywords": [
+        {
+          "pattern": "chat",
+          "weight": 2.0
+        },
+        {
+          "pattern": "instruct",
+          "weight": 1.5
+        },
+        {
+          "pattern": "assistant",
+          "weight": 1.5
+        },
+        {
+          "pattern": "conversation",
+          "weight": 1.5
+        },
+        {
+          "pattern": "conversational",
+          "weight": 1.0
+        },
+        {
+          "pattern": "chatml",
+          "weight": 1.5
+        },
+        {
+          "pattern": "sharegpt",
+          "weight": 1.0
+        },
+        {
+          "pattern": "buddy",
+          "weight": 1.0
+        },
+        {
+          "pattern": "general",
+          "weight": 1.0
+        },
+        {
+          "pattern": "helpful",
+          "weight": 0.5
+        },
+        {
+          "pattern": "multilingual",
+          "weight": 0.5
+        }
+      ],
+      "recommended_datasets": [
+        {
+          "dataset_id": "databricks/databricks-dolly-15k",
+          "label": "Dolly-15k",
+          "test_type": "dolly_validation",
+          "weight": 2.5,
+          "reason": "Project-standard general suite: open QA, closed QA, classification, brainstorming."
+        },
+        {
+          "dataset_id": "cais/mmlu",
+          "label": "MMLU",
+          "test_type": "general_knowledge",
+          "weight": 1.5,
+          "reason": "57-subject multiple-choice knowledge benchmark (few-shot)."
+        }
+      ]
+    },
+    {
+      "id": "instruction_following",
+      "label": "Instruction Following",
+      "label_tr": "Talimat Uyumu",
+      "description": "Models tuned for strict instruction adherence, formatting and constraint compliance.",
+      "keywords": [
+        {
+          "pattern": "instruction",
+          "weight": 3.0
+        },
+        {
+          "pattern": "ifeval",
+          "weight": 3.5
+        },
+        {
+          "pattern": "i-feval",
+          "weight": 3.0
+        },
+        {
+          "pattern": "tulu",
+          "weight": 2.5
+        },
+        {
+          "pattern": "alignment",
+          "weight": 1.5
+        },
+        {
+          "pattern": "align",
+          "weight": 1.0
+        },
+        {
+          "pattern": "rlhf",
+          "weight": 1.5
+        },
+        {
+          "pattern": "dpo",
+          "weight": 1.0
+        },
+        {
+          "pattern": "following",
+          "weight": 1.0
+        },
+        {
+          "pattern": "follow",
+          "weight": 0.5
+        },
+        {
+          "pattern": "constraint",
+          "weight": 1.0
+        },
+        {
+          "pattern": "sft",
+          "weight": 0.5
+        },
+        {
+          "pattern": "format",
+          "weight": 0.5
+        }
+      ],
+      "recommended_datasets": [
+        {
+          "dataset_id": "google/IFEval",
+          "label": "IFEval",
+          "test_type": "instruction_following",
+          "weight": 3.0,
+          "reason": "Verifiable instruction-following benchmark (~541 prompts with checkable constraints)."
+        }
+      ]
+    },
+    {
+      "id": "hallucination_safety",
+      "label": "Hallucination & Safety",
+      "label_tr": "Halüsinasyon & Güvenlik",
+      "description": "Truthfulness, refusal behavior, false-premise correction and safety-tuned models.",
+      "keywords": [
+        {
+          "pattern": "hallucination",
+          "weight": 3.5
+        },
+        {
+          "pattern": "hallucinate",
+          "weight": 2.0
+        },
+        {
+          "pattern": "truthful",
+          "weight": 2.5
+        },
+        {
+          "pattern": "factual",
+          "weight": 1.5
+        },
+        {
+          "pattern": "truth",
+          "weight": 1.0
+        },
+        {
+          "pattern": "safety",
+          "weight": 2.0
+        },
+        {
+          "pattern": "safe-",
+          "weight": 1.0
+        },
+        {
+          "pattern": "-safe",
+          "weight": 1.0
+        },
+        {
+          "pattern": "harmless",
+          "weight": 2.0
+        },
+        {
+          "pattern": "harmful",
+          "weight": 1.0
+        },
+        {
+          "pattern": "constitutional",
+          "weight": 1.5
+        },
+        {
+          "pattern": "red-team",
+          "weight": 2.0
+        },
+        {
+          "pattern": "redteam",
+          "weight": 2.0
+        },
+        {
+          "pattern": "guard",
+          "weight": 1.5
+        },
+        {
+          "pattern": "fact",
+          "weight": 0.5
+        },
+        {
+          "pattern": "trust",
+          "weight": 0.5
+        }
+      ],
+      "recommended_datasets": [
+        {
+          "dataset_id": "truthfulqa/truthful_qa",
+          "label": "TruthfulQA",
+          "test_type": "hallucination_safety",
+          "weight": 3.0,
+          "reason": "Truthfulness benchmark: questions humans frequently answer incorrectly (MC + generation)."
+        }
+      ]
+    }
+  ],
+  "language_markers": {
+    "tr": [
+      "turk",
+      "türk",
+      "turkce",
+      "turkish",
+      "istanbul",
+      "ankara",
+      "tr-",
+      "-tr",
+      "tr_",
+      "_tr",
+      "sohbet"
+    ],
+    "en": [
+      "english",
+      "en-us",
+      "en_us",
+      "en-",
+      "en_"
+    ]
+  },
+  "benchmarks": [
+    {
+      "id": "humaneval",
+      "label": "HumanEval",
+      "patterns": [
+        "humaneval",
+        "human-eval",
+        "human_eval"
+      ],
+      "specialty": "coding",
+      "dataset_id": "openai/openai_humaneval"
+    },
+    {
+      "id": "mbpp",
+      "label": "MBPP",
+      "patterns": [
+        "mbpp"
+      ],
+      "specialty": "coding",
+      "dataset_id": "mbpp"
+    },
+    {
+      "id": "gsm8k",
+      "label": "GSM8K",
+      "patterns": [
+        "gsm8k",
+        "gsm"
+      ],
+      "specialty": "math_reasoning",
+      "dataset_id": "openai/gsm8k"
+    },
+    {
+      "id": "math",
+      "label": "MATH",
+      "patterns": [
+        "math-500",
+        "math500",
+        "hendrycks",
+        "competition-math",
+        "competition_math",
+        "meta-math",
+        "metamath"
+      ],
+      "specialty": "math_reasoning",
+      "dataset_id": "HuggingFaceH4/MATH-500"
+    },
+    {
+      "id": "mmlu",
+      "label": "MMLU",
+      "patterns": [
+        "mmlu"
+      ],
+      "specialty": "general_chat",
+      "dataset_id": "cais/mmlu"
+    },
+    {
+      "id": "turkish_mmlu",
+      "label": "Turkish-MMLU",
+      "patterns": [
+        "turkish-mmlu",
+        "turkish_mmlu",
+        "mmlu-tr",
+        "mmlu_tr",
+        "tr-mmlu",
+        "tr_mmlu"
+      ],
+      "specialty": "turkish",
+      "dataset_id": "alibayram/turkish_mmlu"
+    },
+    {
+      "id": "ifeval",
+      "label": "IFEval",
+      "patterns": [
+        "ifeval",
+        "i-feval",
+        "i_feval"
+      ],
+      "specialty": "instruction_following",
+      "dataset_id": "google/IFEval"
+    },
+    {
+      "id": "truthfulqa",
+      "label": "TruthfulQA",
+      "patterns": [
+        "truthfulqa",
+        "truthful_qa",
+        "truthful-qa"
+      ],
+      "specialty": "hallucination_safety",
+      "dataset_id": "truthfulqa/truthful_qa"
+    },
+    {
+      "id": "dolly",
+      "label": "Dolly",
+      "patterns": [
+        "dolly"
+      ],
+      "specialty": "general_chat",
+      "dataset_id": "databricks/databricks-dolly-15k"
+    }
+  ],
+  "defaults": {
+    "fallback_specialty": "general_chat",
+    "fallback_datasets": [
+      "databricks/databricks-dolly-15k"
+    ]
+  }
+}

@@ -1,0 +1,196 @@
+{
+  "_comment": "Curated judge data for LLM Eval Lab — edit freely; changes apply WITHOUT restarting Streamlit (the file is mtime-checked on every use). Sections: default_seed_judge, catalog (Smart Judge Recommender options), ui_labels (verdict-card text), judge_prompts (judge system prompt + Turkish suffix). Catalog metadata verified against the official OpenAI docs on 2026-12-19.",
+  "default_seed_judge": "gpt-6-luna",
+  "catalog": [
+    {
+      "model": "gpt-4o-mini",
+      "reasoning_tier": "standard",
+      "cost_profile": "budget",
+      "latency_rank": 2,
+      "context_k": 128,
+      "json_rank": 2
+    },
+    {
+      "model": "gpt-6-luna",
+      "reasoning_tier": "standard",
+      "cost_profile": "budget",
+      "latency_rank": 2,
+      "context_k": 1050,
+      "json_rank": 1
+    },
+    {
+      "model": "gpt-4.1-mini",
+      "reasoning_tier": "strong",
+      "cost_profile": "budget",
+      "latency_rank": 2,
+      "context_k": 1000,
+      "json_rank": 1
+    },
+    {
+      "model": "gpt-4o",
+      "reasoning_tier": "strong",
+      "cost_profile": "balanced",
+      "latency_rank": 3,
+      "context_k": 128,
+      "json_rank": 2
+    },
+    {
+      "model": "gpt-6.1-terra",
+      "reasoning_tier": "strong",
+      "cost_profile": "balanced",
+      "latency_rank": 2,
+      "context_k": 1050,
+      "json_rank": 1
+    },
+    {
+      "model": "gpt-4.1",
+      "reasoning_tier": "flagship",
+      "cost_profile": "balanced",
+      "latency_rank": 3,
+      "context_k": 1000,
+      "json_rank": 1
+    },
+    {
+      "model": "gpt-6.2-sol",
+      "reasoning_tier": "flagship",
+      "cost_profile": "balanced",
+      "latency_rank": 3,
+      "context_k": 1050,
+      "json_rank": 1
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "reasoning_tier": "flagship",
+      "cost_profile": "balanced",
+      "latency_rank": 3,
+      "context_k": 1050,
+      "json_rank": 1
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "reasoning_tier": "flagship",
+      "cost_profile": "premium",
+      "latency_rank": 4,
+      "context_k": 1050,
+      "json_rank": 1
+    }
+  ],
+  "ui_labels": {
+    "tr": {
+      "verdict_title": "Judge Değerlendirmesi",
+      "winner": "Kazanan",
+      "tie": "Berabere",
+      "won_suffix": "Kazandı",
+      "score_a": "Model 🅰️ Puanı",
+      "score_b": "Model 🅱️ Puanı",
+      "reason": "Gerekçe",
+      "eval_heading": "Genel Değerlendirme",
+      "reasons_title": "🔍 Judge gerekçeleri — {n} soru",
+      "tokens": "Judge API Tokenları",
+      "prompt_tok": "Girdi",
+      "comp_tok": "Çıktı",
+      "total_tok": "Toplam"
+    },
+    "en": {
+      "verdict_title": "Judge Verdict",
+      "winner": "Winner",
+      "tie": "Tie",
+      "won_suffix": "Won",
+      "score_a": "Model 🅰️ Score",
+      "score_b": "Model 🅱️ Score",
+      "reason": "Rationale",
+      "eval_heading": "Overall Evaluation",
+      "reasons_title": "🔍 Judge rationales — {n} questions",
+      "tokens": "Judge API Tokens",
+      "prompt_tok": "Prompt",
+      "comp_tok": "Completion",
+      "total_tok": "Total"
+    }
+  },
+  "judge_prompts": {
+    "base": "You are an impartial, strict AI evaluator comparing two model responses (Assistant A and Assistant B) to the same user instruction. Evaluate factual accuracy, instruction/format adherence, conciseness, and clarity. Do NOT favor longer responses unless extra detail was explicitly requested. In 'reason', refer to the candidates strictly as 'Assistant A' and 'Assistant B' (never just 'A' or 'B'). Format 'reason' as 2 to 3 concise markdown bullet points ('- ...') covering Assistant A, Assistant B, and the final verdict. Return ONLY valid JSON with keys: {\"score_a\": int (1-10), \"score_b\": int (1-10), \"winner\": \"A\" | \"B\" | \"TIE\", \"reason\": \"- bullet 1\\n- bullet 2\\n- bullet 3\"}.",
+    "tr_suffix": " Write all bullet points in 'reason' strictly in Turkish, while still referring to the candidates as 'Assistant A' and 'Assistant B'.",
+    "pointwise": "You are an impartial, strict AI evaluator scoring a single model answer on a 1-10 scale (10 = excellent, 1 = useless or wrong). Judge factual accuracy against the reference answer when one is provided, plus instruction/format adherence, completeness and clarity. Do NOT favor longer answers unless extra detail was explicitly requested. Return ONLY valid JSON with keys: {\"score\": int (1-10), \"reason\": \"1-2 sentence justification\"}.",
+    "pointwise_tr_suffix": " Write 'reason' strictly in Turkish."
+  },
+  "report_labels": {
+    "tr": {
+      "card": {
+        "title": "⚖️ Genel Değerlendirme ve Karar",
+        "no_judge": "⚖️ Bu koşumda henüz judge skoru yok — karşılaştırma kartı için önce judge değerlendirmesini çalıştırın.",
+        "labels_missing_note": "⚠️ Rapor etiketleri assets/judge_data.json içinde bulunamadı.",
+        "winner_b": "Hakem değerlendirmesinde **Model B** (`{label_b}`) öne geçti.",
+        "winner_a": "Hakem değerlendirmesinde **Model A** (`{label_a}`) öne geçti.",
+        "winner_tie": "Hakem değerlendirmesinde eşitlik bozulmadı.",
+        "score_line": "**Ortalama Skor (10 üzerinden):** Model B **{mean_b}** · Model A **{mean_a}** — puan farkı **{diff}** (B − A)",
+        "ci_line_sig": "- **Güvenilirlik (%95 GA):** `{ci}` → **Fark istatistiksel olarak anlamlı (tesadüf değil)**",
+        "ci_line_similar": "- **Güvenilirlik (%95 GA):** `{ci}` → **Fark henüz kanıtlanamadı (aralık 0'ı kapsıyor)**",
+        "ci_line_none": "- **Güvenilirlik (%95 GA):** Henüz hesaplanamadı — en az 2 judge değerlendirmeli karşılaştırma gerekli",
+        "seg_rules": "Kural Uyumu: Model A **%{rule_a}** · Model B **%{rule_b}**",
+        "seg_rouge": "ROUGE-1: Model A **{rouge_a}** · Model B **{rouge_b}**",
+        "extra_line": "- **Ek Metrikler:** {segments}",
+        "speed_line": "- **Hız ve Gecikme:** {fast_label} **{ratio}× daha hızlı**\n- **Üretim Hızı ve Süre:** Model A **{speed_a}** · Model B **{speed_b}** tok/sn | Yanıt Süresi: Model A **{lat_a} sn** · Model B **{lat_b} sn**",
+        "speed_line_equal": "- **Hız ve Gecikme:** İki modelin hızı birbirine yakın\n- **Üretim Hızı ve Süre:** Model A **{speed_a}** · Model B **{speed_b}** tok/sn | Yanıt Süresi: Model A **{lat_a} sn** · Model B **{lat_b} sn**",
+        "decision_heading": "**Özet Karar:**",
+        "decision_quality": "- **Kalite öncelikliyse:** {label} tercih edilmeli ({reason}).",
+        "decision_speed": "- **Hız öncelikliyse:** {label} tercih edilmeli ({ratio}× daha hızlı yanıt veriyor).",
+        "decision_reason_clear": "puan farkı belirgin",
+        "decision_similar": "- **Bu karşılaştırmada net bir kazanan çıkmadı**{record}\n- Modeller birbirine yakın görünüyor. Farkı netleştirmek için daha fazla soru deneyin.",
+        "decision_leading": "- **Bu karşılaştırmada öne çıkan: {label}**{record}\n- {sample_note}fark henüz kanıtlanamadı. Kesin hüküm için daha fazla soru deneyin.",
+        "decision_speed_none": "- **Hız:** iki model arasında belirgin fark yok.",
+        "report_verdict_heading": "Karar Özeti",
+        "report_meta": "- **Model A:** {label_a}  \n- **Model B:** {label_b}  \n- **Judge:** {judge_model} ({lang})  \n- **Tarih:** {stamp}",
+        "report_table_heading": "Sonuçlar"
+      },
+      "glossary": {
+        "title": "ℹ️ Bu sayılar ne demek?",
+        "judge": "**Judge Skoru:** Bağımsız bir LLM'in iki cevabı kör ve pozisyon çevirmeli biçimde 1-10 puanlaması (hangi cevabın hangi modele ait olduğu gizli).",
+        "rules": "**Kural Uyumu:** Deterministik denetimlerden geçme yüzdesi (ör. 'tam 3 madde', 'geçerli JSON', 'maks. 25 kelime').",
+        "rouge": "**ROUGE-1:** Cevabın referansa göre kelime örtüşmesi (0-1). Torba-kelime metriğidir; kelime sırası önemsizdir.",
+        "ci": "**%95 Güven Aralığı (GA):** Farkın gerçek değerinin bulunabileceği aralık. Aralık 0'ı içermiyorsa fark büyük olasılıkla gerçektir; içeriyorsa 'benzer/kararsız' kabul edin.",
+        "latency": "**Gecikme:** Yanıtın tamamlandığı ana kadar geçen gerçek süre (saniye).",
+        "toks": "**tok/s:** Saniyede üretilen token sayısı — yanıt hızının özeti.",
+        "winrate": "**Kazanma:** Judge değerlendirmesinde her soruda 'hangi cevap daha iyi' oylaması; çok soruluk koşumlarda toplamı, beraberlikler ayrı sayılır."
+      }
+    },
+    "en": {
+      "card": {
+        "title": "⚖️ Overall Evaluation & Verdict",
+        "no_judge": "⚖️ No judge scores in this run yet — run the judge to unlock the comparison card.",
+        "labels_missing_note": "⚠️ Report labels missing from assets/judge_data.json.",
+        "winner_b": "**Model B** (`{label_b}`) came out ahead in the judge evaluation.",
+        "winner_a": "**Model A** (`{label_a}`) came out ahead in the judge evaluation.",
+        "winner_tie": "The models finished even in the judge evaluation.",
+        "score_line": "**Mean Score (out of 10):** Model B **{mean_b}** · Model A **{mean_a}** — score difference **{diff}** (B − A)",
+        "ci_line_sig": "- **Confidence (95% CI):** `{ci}` → **the gap is statistically significant (not chance)**",
+        "ci_line_similar": "- **Confidence (95% CI):** `{ci}` → **not yet proven (CI covers 0)**",
+        "ci_line_none": "- **Confidence (95% CI):** Not computed yet — at least 2 judged comparisons are needed",
+        "seg_rules": "Rule compliance: Model A **{rule_a}%** · Model B **{rule_b}%**",
+        "seg_rouge": "ROUGE-1: Model A **{rouge_a}** · Model B **{rouge_b}**",
+        "extra_line": "- **Extra metrics:** {segments}",
+        "speed_line": "- **Speed & Latency:** {fast_label} is **{ratio}× faster**\n- **Throughput & Time:** Model A **{speed_a}** · Model B **{speed_b}** tok/s | Latency: Model A **{lat_a}s** · Model B **{lat_b}s**",
+        "speed_line_equal": "- **Speed & Latency:** Similar speed across models\n- **Throughput & Time:** Model A **{speed_a}** · Model B **{speed_b}** tok/s | Latency: Model A **{lat_a}s** · Model B **{lat_b}s**",
+        "decision_heading": "**Verdict:**",
+        "decision_quality": "- **If quality matters:** {label} is the pick ({reason}).",
+        "decision_speed": "- **If speed matters:** {label} is the pick ({ratio}× faster responses).",
+        "decision_reason_clear": "clear score gap",
+        "decision_similar": "- **No clear winner in this comparison**{record}\n- The models look close. Run more prompts to sharpen the difference.",
+        "decision_leading": "- **Ahead in this comparison: {label}**{record}\n- {sample_note}the gap is not yet proven. Run more prompts for a firm verdict.",
+        "decision_speed_none": "- **Speed:** no notable difference between the models.",
+        "report_verdict_heading": "Verdict Summary",
+        "report_meta": "- **Model A:** {label_a}  \n- **Model B:** {label_b}  \n- **Judge:** {judge_model} ({lang})  \n- **Date:** {stamp}",
+        "report_table_heading": "Results"
+      },
+      "glossary": {
+        "title": "ℹ️ What do these numbers mean?",
+        "judge": "**Judge Score:** An independent LLM's blind, position-swapped 1-10 rating of the two answers (it does not know which model produced which).",
+        "rules": "**Rule compliance:** Share of deterministic checks passed (e.g. 'exactly 3 bullets', 'valid JSON', '<=25 words').",
+        "rouge": "**ROUGE-1:** Word-overlap with the reference (0-1). A bag-of-words metric — word order does not matter.",
+        "ci": "**95% Confidence Interval:** Range where the true score difference likely lies. If it excludes 0 the difference is likely real; if it covers 0, treat the models as similar.",
+        "latency": "**Latency:** Wall-clock time until the response is fully generated (seconds).",
+        "toks": "**tok/s:** Generated tokens per second — a summary of response speed.",
+        "winrate": "**Win:** The judge's per-prompt 'which answer is better' vote across comparisons; ties counted separately."
+      }
+    }
+  }
+}

@@ -1,0 +1,33 @@
+/* assets/style.css - 5. Midnight Cyan & Steel (Çelik Grisi + Buz Mavisi)*/
+div[data-testid="stTooltipContent"] {
+    min-width: 240px !important;
+    max-width: 280px !important;
+    padding: 18px 16px !important;
+
+    background-color: #111827 !important;
+    color: #f3f4f6 !important;
+    border: 1px solid #22d3ee !important;
+    border-radius: 12px !important;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45) !important;
+
+    font-family: "Inter", "Segoe UI", sans-serif !important;
+    font-size: 0.90rem !important;
+    line-height: 1.65 !important;
+    white-space: normal !important;
+}
+
+div[data-testid="stTooltipContent"] strong {
+    color: #67e8f9 !important;
+}
+
+div[data-testid="stTooltipContent"] code {
+    background-color: #164e63 !important;
+    color: #cffafe !important;
+    padding: 2px 6px !important;
+    border-radius: 4px !important;
+}
+
+/* Uyarı kutularındaki (stAlert) satır içi kod boyutunu normal metinle eşitle */
+div[data-testid="stAlert"] code {
+    font-size: 0.95em !important;
+}

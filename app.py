@@ -1,0 +1,1623 @@
+from __future__ import annotations
+
+# Diagnostic: dump the Python traceback of all threads on a fatal crash (segfault).
+# Enables the "monitoring" plan for the intermittent Polars segfault — see ROADMAP
+# "Known Issues & Monitoring". Zero behavior/perf change; only fires on a fatal signal.
+import faulthandler
+faulthandler.enable()
+
+import html
+import os
+os.environ["HF_HUB_DISABLE_XET"] = "1"
+
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+import streamlit as st
+from dotenv import load_dotenv
+
+from core.hardware import HardwareProfile, detect_hardware
+from core.installer import (
+    DownloadCancelled,
+    _cleanup_dir,
+    check_llama_cpp_status,
+    detect_platform,
+    ensure_llama_cpp,
+    get_installed_info,
+)
+
+from core.judge import (
+    apply_pending_deprecation_update,
+    check_deprecation_updates,
+    get_default_judge_model,
+    get_trending_judge_models,
+    recommend_judge_model,
+    sync_judge_catalog_status,
+    sync_openai_pricing_cache,
+)
+
+# Unified chat-capable model filter (ROADMAP Priority-2 "Text-only modality
+# guard", 2026-12-21): one classifier (core/model_filter.py) + one externalized
+# rule set (assets/chat_model_filter.json) shared by model_selector, the Arena
+# judge pickers and Eval Lab — hides non-chat models (embeddings/rerankers/
+# audio/diffusion/vision/OCR/reward/aux sidecars) while VLM chat models stay.
+from core.model_filter import (
+    chat_only_enabled,
+    classify_hf_repo,
+    filter_api_models,
+    filter_gguf_paths,
+    filter_hf_gguf_files,
+    filter_local_entries,
+    format_all_hidden_note,
+    format_filter_caption,
+    format_non_chat_typed_note,
+    get_filter_ui_labels,
+)
+
+from core.runner import (
+    _format_bytes,
+    ANTHROPIC_BASE_URL,
+    discover_gguf_models,
+    fetch_openai_model_sizes,
+    fetch_openai_models,
+    list_hf_gguf_files,
+    make_stop_check,
+    purge_orphan_server_procs,
+    resolve_local_api_key,
+    RunStopped,
+    search_local_models,
+    get_model_badge_specs,
+)
+
+from core.telemetry import ensure_telemetry_server
+
+BASE_DIR = Path(__file__).resolve().parent
+ENV_FILE = BASE_DIR / ".env"
+
+load_dotenv(ENV_FILE, override=True)
+
+# Sidebar page-navigation enlargement (2026-12-21 UX task): Streamlit's classic
+# multi-page mode renders every pages/*.py entry inside [data-testid="stSidebarNav"]
+# with small, low-contrast default link styling — easy to miss and easy to
+# mis-click. Every entry script (app · Arena · Eval Lab) injects this block at
+# module top — immediately after st.set_page_config(...) — so the enlarged links
+# are part of the FIRST paint instead of arriving late (2026-12-21 FOUC fix).
+# Font sizes are rem-based, so they scale in lockstep with `baseFontSize = 18`
+# in .streamlit/config.toml (the frontend root is `html{font-size:18px}`,
+# painted pre-Python): the default nav label (`sm` = 0.875rem = 15.75px) and
+# this override (1.08rem = 19.44px) share one root from the first frame — no
+# reflow against a 16px default when the CSS lands.
+# The links are noticeably LARGER (1.08rem), BOLDER (600) and HIGH-CONTRAST
+# (#f8fafc on the theme's #131720 sidebar) with comfortable padding. Injected
+# via st.markdown (not the theme file) so it stays a small, clearly-scoped
+# override that survives theme swaps; Streamlit's own active-page highlight is
+# untouched.
+_SIDEBAR_NAV_CSS = """
+<style>
+[data-testid="stSidebarNav"] a,
+[data-testid="stSidebarNav"] a:visited,
+[data-testid="stSidebarNavLink"],
+[data-testid="stSidebarNav"] a span,
+[data-testid="stSidebarNavLink"] span,
+[data-testid="stSidebarNav"] a p {
+    font-size: 1.08rem !important;
+    font-weight: 600 !important;
+    color: #f8fafc !important;
+    line-height: 1.45 !important;
+}
+[data-testid="stSidebarNav"] a {
+    display: block !important;
+    padding: 0.5rem 0.7rem !important;
+    border-radius: 8px !important;
+}
+[data-testid="stSidebarNav"] a:hover {
+    color: #7dd3fc !important;
+    background-color: rgba(56, 189, 248, 0.10) !important;
+}
+[data-testid="stSidebarNav"] ul {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 0.35rem !important;
+}
+[data-testid="stSidebarNav"] li {
+    list-style: none !important;
+    margin: 0 !important;
+}
+</style>
+"""
+
+st.set_page_config(
+    page_title="LLM Eval Lab",
+    page_icon="🧪",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# First-paint fix (2026-12-21 FOUC): emit the sidebar-nav CSS as the very first
+# element of every run — immediately after set_page_config and before any heavy
+# rendering below — so the enlarged nav links paint on first render instead of
+# flashing Streamlit's small default sidebar nav while the imports above finish.
+# The dark palette itself is painted even earlier by .streamlit/config.toml,
+# before any Python executes. render_sidebar no longer re-injects this block (it
+# stays idempotent — exactly one <style> block per run); pages/1_Arena.py and
+# pages/2_Eval_Lab.py perform the same injection at their own module top.
+st.markdown(_SIDEBAR_NAV_CSS, unsafe_allow_html=True)
+
+
+def _load_css(css_path: Path) -> None:
+    if css_path.exists():
+        st.markdown(f"<style>{css_path.read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
+
+
+_TRAILING_PCT_RE = re.compile(r"\s*\|\s*%?\d+(?:\.\d+)?%?\s*$")
+
+def render_progress_bar(slot, fraction: float, text: str) -> None:
+    """Render a thick progress bar with live centered percentage overlay."""
+    clamped = max(0.0, min(1.0, float(fraction)))
+    clean_text = _TRAILING_PCT_RE.sub("", str(text or "")).strip()
+    pct_str = f"%{clamped * 100:.1f}"
+    slot.markdown(
+        f'<div class="run-prog-wrap">'
+        f'<div class="run-prog-caption">{html.escape(clean_text)}</div>'
+        f'<div class="run-prog-bg">'
+        f'<div class="run-prog-fill" style="width: {clamped * 100:.1f}%;"></div>'
+        f'<span class="run-prog-pct">{pct_str}</span>'
+        f'</div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+@st.cache_resource
+def get_hardware_profile() -> HardwareProfile:
+    return detect_hardware(BASE_DIR)
+
+def _save_env_var(var_name: str, value: str) -> None:
+    """Write or update a single KEY=VALUE entry in .env and reload immediately."""
+    cleaned = value.strip()
+    lines: list[str] = []
+    pattern = re.compile(rf"^\s*{re.escape(var_name)}\s*=")
+    if ENV_FILE.exists():
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            if not pattern.match(line):
+                lines.append(line)
+    if cleaned:
+        lines.append(f"{var_name}={cleaned}")
+    ENV_FILE.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    if cleaned:
+        os.environ[var_name] = cleaned
+    else:
+        os.environ.pop(var_name, None)
+    if var_name == "HF_TOKEN":
+        if cleaned:
+            os.environ["HUGGING_FACE_HUB_TOKEN"] = cleaned
+        else:
+            os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
+    load_dotenv(ENV_FILE, override=True)
+
+def init_session_state() -> None:
+    hw = get_hardware_profile()
+    defaults = {
+        "data_engine": "polars",
+        "platform_choice": "auto",
+        "openai_api_key": os.getenv("OPENAI_API_KEY", ""),
+        # Anthropic (Claude) cloud credential (2026-12-21 Anthropic task): seeded
+        # from .env so the "Anthropic (Claude)" preset + judge picker work on a
+        # fresh session; strictly separate from OPENAI_API_KEY.
+        "anthropic_api_key": os.getenv("ANTHROPIC_API_KEY", ""),
+        "hf_token": os.getenv("HF_TOKEN", ""),
+        "judge_model": get_default_judge_model(),
+        "judge_lang": "tr",
+        "system_prompt": "",
+        "temperature": 0.0,
+        "max_tokens": hw.default_max_tokens,
+        "enable_thinking": False,
+        "prev_enable_thinking": False,
+        "show_hw_monitor": True,
+        # 💬 Chat-only model filter is DEFAULT-ON (ROADMAP Priority-2 modality
+        # guard): every model_selector / judge picker renders a toggle seeded
+        # from this key via render_chat_filter_toggle().
+        "chat_only_models": True,
+        "deprecation_snoozed": False,
+        "runtime_running": False,
+        "runtime_job": None,
+        "runtime_snoozed": False,
+        "runtime_update_checked_plat": None,
+        "runtime_pending_update": None,
+        "api_ollama_url": "http://localhost:11434/v1",
+        "api_lmstudio_url": "http://localhost:1234/v1",
+        # IPv4 loopback (2026-12-21 task): Studio's official Windows curl snippet binds
+        # http://127.0.0.1:8888/v1, while `localhost` may resolve to ::1 and get refused.
+        "api_unsloth_url": "http://127.0.0.1:8888/v1",
+        "api_unsloth_cmd": "",
+        "api_custom_url": "",
+        "api_custom_key": "",
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
+    if "runtime_stop_event" not in st.session_state:
+        st.session_state["runtime_stop_event"] = threading.Event()
+    # Oturum başına 1 kez: tools/ altından başlatılmış yetim llama-server
+    # süreçlerini öldür (çöken/durdurulan çalıştırmalardan kalanlar VRAM'i
+    # GPU %0 kullanımda bile kilitler ve sonraki sunucu CUDA hatasıyla ölür).
+    # NOT: Bu proje için tek bir Streamlit örneğinin tools/ dizinine sahip
+    # olduğunu varsayar.
+    if not st.session_state.get("orphan_server_sweep_done"):
+        st.session_state["orphan_server_sweep_done"] = True
+        purge_orphan_server_procs(BASE_DIR / "tools")
+
+
+def render_sidebar(header_fn: Callable[[], None] | None = None) -> None:
+    init_session_state()
+
+    hw = get_hardware_profile()
+    with st.container():
+        st.markdown('<span class="sticky-hw-anchor"></span>', unsafe_allow_html=True)
+        banner_slot = st.empty()
+
+        _, toggle_col = st.columns([4, 1])
+        with toggle_col:
+            show_hw = st.toggle(
+                "Live Monitor",
+                value=bool(st.session_state["show_hw_monitor"]),
+                key="top_hw_monitor_toggle",
+                help="Show or hide the real-time **GPU**, **RAM**, **CPU**, **Storage**, and **Network** telemetry bar.",
+            )
+        st.session_state["show_hw_monitor"] = show_hw
+
+        if show_hw:
+            with banner_slot.container():
+                _render_hardware_banner()
+        else:
+            banner_slot.empty()
+
+        if header_fn is not None:
+            header_fn()
+
+    with st.sidebar:
+        _load_css(BASE_DIR / "assets" / "style_state_blue_sky_amber.css")
+        # NOTE: _SIDEBAR_NAV_CSS is injected ONCE at module top (immediately
+        # after st.set_page_config) so the enlarged links paint on first render
+        # — this function deliberately does NOT re-inject it, keeping
+        # render_sidebar idempotent (no duplicate <style> blocks per run).
+        # 2026-12-21 FOUC fix.
+        st.title("🧪 LLM Eval Lab")
+        st.caption("Local Model A/B Arena & Evaluation Studio")
+        st.divider()
+
+        st.subheader(
+            "1. Inference Runtime",
+            help=(
+                "Downloads and manages the local `llama.cpp` server binary required to run `.gguf` models.\n\n"
+                "- **Target Platform:** Choose **Auto** to match your current OS, or select Windows, Linux, or macOS manually.\n"
+                "- **Install / Check:** Installs the latest build with SHA-256 verification or checks for updates.\n"
+                "- **Force Update:** Cleanly reinstalls the runtime binaries."
+            ),
+        )
+        detected = detect_platform()
+        plat_options = ["auto", "windows", "linux", "macos"]
+        plat_labels = {
+            "auto": f"Auto ({detected})",
+            "windows": "Windows (CUDA)",
+            "linux": "Linux (CUDA / x64)",
+            "macos": "macOS (Apple Silicon)",
+        }
+        is_rt_running = bool(st.session_state["runtime_running"])
+        selected_plat = st.selectbox(
+            "Target Platform",
+            options=plat_options,
+            format_func=lambda x: plat_labels[x],
+            index=plat_options.index(st.session_state["platform_choice"]),
+            disabled=is_rt_running,
+            help="Select your OS/GPU architecture for `llama.cpp` binaries, or leave on **Auto**.",
+        )
+
+        st.session_state["platform_choice"] = selected_plat
+        resolved_plat = detected if selected_plat == "auto" else selected_plat
+
+        tools_dir = BASE_DIR / "tools"
+        if not is_rt_running and (tools_dir / "_staging_tmp").exists():
+            _cleanup_dir(tools_dir / "_staging_tmp")
+
+        info = get_installed_info(tools_dir, resolved_plat)
+        if info:
+            st.success(f"llama.cpp: `{info['tag']}` ({info['platform']})")
+        else:
+            st.warning(f"llama.cpp not installed for `{resolved_plat}`")
+
+        # Açılışta (oturum başına 1 kez, kuruluysa) sessiz otomatik sürüm kontrolü
+        if (
+            info
+            and not is_rt_running
+            and st.session_state.get("runtime_update_checked_plat") != resolved_plat
+        ):
+            st.session_state["runtime_update_checked_plat"] = resolved_plat
+            try:
+                is_up_to_date, latest_tag, release = check_llama_cpp_status(tools_dir, resolved_plat)
+                if not is_up_to_date:
+                    st.session_state["runtime_pending_update"] = {
+                        "platform": resolved_plat,
+                        "current_tag": info["tag"],
+                        "latest_tag": latest_tag,
+                        "release": release,
+                    }
+                    st.session_state["runtime_snoozed"] = False
+                else:
+                    st.session_state["runtime_pending_update"] = None
+            except Exception:
+                pass
+
+        pending_rt = st.session_state.get("runtime_pending_update")
+        has_pending_rt = bool(
+            info
+            and pending_rt
+            and pending_rt.get("platform") == resolved_plat
+            and pending_rt.get("latest_tag") != info.get("tag")
+            and not is_rt_running
+        )
+        show_rt_prompt = has_pending_rt and not st.session_state.get("runtime_snoozed", False)
+
+        install_clicked = False
+        update_clicked = False
+        stop_rt_clicked = False
+
+        if show_rt_prompt:
+            rel_data = pending_rt.get("release") or {}
+            latest_tag = pending_rt["latest_tag"]
+            release_url = (
+                rel_data.get("html_url")
+                or f"https://github.com/ggml-org/llama.cpp/releases/tag/{latest_tag}"
+            )
+            st.warning(
+                f"🔔 **llama.cpp Update Available (`{info['tag']}` → `{latest_tag}`)**\n\n"
+                f"A newer prebuilt runtime is available ([View Release Notes ↗]({release_url})). "
+                "Approve to download and install:"
+            )
+            u_col1, u_col2 = st.columns(2)
+            if u_col1.button("✅ Update", key="approve_rt_btn", type="primary", width="stretch"):
+                st.session_state["runtime_stop_event"].clear()
+                st.session_state["runtime_running"] = True
+                st.session_state["runtime_snoozed"] = False
+                st.session_state["runtime_job"] = {
+                    "platform": resolved_plat,
+                    "force": False,
+                    "release": rel_data,
+                }
+                st.rerun()
+            if u_col2.button("⏸ Snooze", key="snooze_rt_btn", width="stretch"):
+                st.session_state["runtime_snoozed"] = True
+                st.rerun()
+        else:
+            if has_pending_rt and st.session_state.get("runtime_snoozed", False):
+                if st.button(
+                    f"🔔 Review Update ({pending_rt['latest_tag']})",
+                    key="resume_rt_btn",
+                    width="stretch",
+                ):
+                    st.session_state["runtime_snoozed"] = False
+                    st.rerun()
+
+            col1, col2 = st.columns(2)
+            install_clicked = col1.button(
+                "Install / Check",
+                key="sidebar_install_btn",
+                width="stretch",
+                disabled=is_rt_running,
+            )
+            if is_rt_running:
+                stop_rt_clicked = col2.button(
+                    "⏹ Stop",
+                    key="sidebar_stop_rt_btn",
+                    type="primary",
+                    width="stretch",
+                )
+            else:
+                update_clicked = col2.button(
+                    "Force Update",
+                    key="sidebar_update_btn",
+                    width="stretch",
+                )
+
+        if st.session_state.get("runtime_flash_msg"):
+            st.info(st.session_state.pop("runtime_flash_msg"))
+
+        status_slot = st.empty()
+
+        if stop_rt_clicked:
+            st.session_state["runtime_stop_event"].set()
+            st.session_state["runtime_running"] = False
+            st.session_state["runtime_job"] = None
+            _cleanup_dir(tools_dir / "_staging_tmp")
+            st.session_state["runtime_flash_msg"] = "Download stopped by user. Partial files were deleted."
+            st.rerun()
+
+
+        if (install_clicked or update_clicked) and not is_rt_running:
+            try:
+                status_slot.info("Checking GitHub Releases...")
+                is_up_to_date, latest_tag, release = check_llama_cpp_status(tools_dir, resolved_plat)
+                st.session_state["runtime_update_checked_plat"] = resolved_plat
+
+                if not update_clicked and is_up_to_date:
+                    st.session_state["runtime_pending_update"] = None
+                    st.session_state["runtime_flash_msg"] = (
+                        f"llama.cpp ({resolved_plat}) is already up to date ({latest_tag})."
+                    )
+                    st.rerun()
+                else:
+                    st.session_state["runtime_stop_event"].clear()
+                    st.session_state["runtime_running"] = True
+                    st.session_state["runtime_snoozed"] = False
+                    st.session_state["runtime_job"] = {
+                        "platform": resolved_plat,
+                        "force": bool(update_clicked),
+                        "release": release,
+                    }
+                    st.rerun()
+            except Exception as exc:
+                status_slot.info(f"ℹ️ Could not reach a newer build right now ({exc}). Current runtime remains active.")
+
+
+        if st.session_state["runtime_running"] and st.session_state["runtime_job"] is not None:
+            rt_job = st.session_state["runtime_job"]
+            stop_ev: threading.Event = st.session_state["runtime_stop_event"]
+            render_progress_bar(status_slot, 0.0, "Starting download...")
+            last_status = {"msg": ""}
+            try:
+                def _ui_cb(msg: str, p: float) -> None:
+                    last_status["msg"] = msg
+                    render_progress_bar(status_slot, max(0.0, min(1.0, p)), msg)
+
+                exe = ensure_llama_cpp(
+                    tools_dir=tools_dir,
+                    target_platform=rt_job["platform"],
+                    force_update=rt_job["force"],
+                    progress_cb=_ui_cb,
+                    should_stop=stop_ev.is_set,
+                    preloaded_release=rt_job.get("release"),
+                )
+                st.session_state["runtime_pending_update"] = None
+                st.session_state["runtime_flash_msg"] = last_status["msg"] or f"Ready: `{exe.name}`"
+            except DownloadCancelled:
+                _cleanup_dir(tools_dir / "_staging_tmp")
+                st.session_state["runtime_flash_msg"] = "Download stopped by user. Partial files were deleted."
+            except Exception as exc:
+                _cleanup_dir(tools_dir / "_staging_tmp")
+                st.session_state["runtime_flash_msg"] = f"Installation failed: {exc}"
+            finally:
+                st.session_state["runtime_running"] = False
+                st.session_state["runtime_job"] = None
+                st.rerun()
+
+        st.divider()
+
+        st.subheader(
+            "2. Engine & Credentials",
+            help=(
+                "Configures the analytics backend, API credentials, and automated judge model.\n\n"
+                "- **DataFrame Engine:** Choose **Polars** (high-speed Rust engine) or **Pandas** for report calculations.\n"
+                "- **OpenAI API Key:** Required for **LLM-as-a-Judge** evaluations and OpenAI Cloud API endpoints. Saved locally to `.env`.\n"
+                "- **Anthropic API Key:** Required for the **Anthropic (Claude)** API preset (Model A/B) and the Anthropic cloud judge. Saved locally to `.env` — kept strictly separate from the OpenAI key (neither is ever sent to the other provider).\n"
+                "- **Hugging Face API Key:** Optional key (`hf_...`) for gated/private models (such as `google/gemma-3-270m`) and higher Hub download limits. Saved locally to `.env`.\n"
+                "- **Judge Model ID:** Select a preset OpenAI judge model or choose **Custom Model ID...** to enter any model name.\n"
+                "- **Judge Explanation Language:** Selects whether the Judge verdict explanation is generated in Turkish or English."
+            ),
+        )
+
+        st.session_state["data_engine"] = st.radio(
+            "DataFrame Engine",
+            options=["polars", "pandas"],
+            format_func=lambda x: "Polars (Fast)" if x == "polars" else "Pandas (Classic)",
+            index=0 if st.session_state["data_engine"] == "polars" else 1,
+            horizontal=True,
+            help="Backend library used to compute benchmark tables, ROUGE aggregations, and bootstrap confidence intervals.",
+        )
+
+        st.session_state["openai_api_key"] = st.text_input(
+            "OpenAI API Key (Optional — for LLM Judge & Cloud)",
+            value=st.session_state["openai_api_key"],
+            type="password",
+            placeholder="sk-...",
+            help="Required for automated **LLM-as-a-Judge** scoring and OpenAI Cloud endpoints.",
+        )
+
+        key_col1, key_col2 = st.columns(2)
+        if key_col1.button("💾 Save Key", key="sidebar_save_env_btn", width="stretch"):
+            _save_env_var("OPENAI_API_KEY", st.session_state["openai_api_key"])
+            st.success("OpenAI API key saved to `.env`!")
+        if key_col2.button("🗑️ Clear Key", key="sidebar_clear_env_btn", width="stretch"):
+            st.session_state["openai_api_key"] = ""
+            _save_env_var("OPENAI_API_KEY", "")
+            st.info("OpenAI API key cleared.")
+            st.rerun()
+
+        # Anthropic (Claude) cloud credential (2026-12-21 Anthropic task): same
+        # save/clear pattern as the OpenAI key; stored as ANTHROPIC_API_KEY in
+        # .env and consumed by the "Anthropic (Claude)" preset + judge pickers.
+        # The input deliberately carries NO widget key (mirrors the OpenAI field)
+        # so Save/Clear always drive the visible value.
+        st.session_state["anthropic_api_key"] = st.text_input(
+            "Anthropic API Key (Optional — for Claude models & judge)",
+            value=st.session_state["anthropic_api_key"],
+            type="password",
+            placeholder="sk-ant-...",
+            help="Required for the **Anthropic (Claude)** API preset (Model A/B) and the "
+                 "Anthropic cloud judge (Claude as Judge / Tier-2 model-card analyzer). "
+                 "Saved locally to `.env` as `ANTHROPIC_API_KEY`. Kept strictly separate "
+                 "from `OPENAI_API_KEY` — neither key is ever sent to the other provider.",
+        )
+        ant_col1, ant_col2 = st.columns(2)
+        if ant_col1.button("💾 Save Key", key="sidebar_save_anthropic_btn", width="stretch"):
+            _save_env_var("ANTHROPIC_API_KEY", st.session_state["anthropic_api_key"])
+            st.success("Anthropic API key saved to `.env`!")
+        if ant_col2.button("🗑️ Clear Key", key="sidebar_clear_anthropic_btn", width="stretch"):
+            st.session_state["anthropic_api_key"] = ""
+            _save_env_var("ANTHROPIC_API_KEY", "")
+            st.info("Anthropic API key cleared.")
+            st.rerun()
+
+        st.session_state["hf_token"] = st.text_input(
+            "Hugging Face API Key (Optional — for Gated Models)",
+            value=st.session_state["hf_token"],
+            type="password",
+            placeholder="hf_...",
+            help="Needed to download gated/private Hugging Face repositories and avoid Hub rate limits.",
+        )
+
+        hf_col1, hf_col2 = st.columns(2)
+        if hf_col1.button("💾 Save Key", key="sidebar_save_hf_btn", width="stretch"):
+            _save_env_var("HF_TOKEN", st.session_state["hf_token"])
+            st.success("Hugging Face API key saved to `.env`!")
+        if hf_col2.button("🗑️ Clear Key", key="sidebar_clear_hf_btn", width="stretch"):
+            st.session_state["hf_token"] = ""
+            _save_env_var("HF_TOKEN", "")
+            st.info("Hugging Face API key cleared.")
+            st.rerun()
+
+        default_judge = get_default_judge_model()
+        trending_models = get_trending_judge_models()
+        # 24h-TTL catalog freshness check (offline-resilient; never stalls reruns).
+        # Advice only: surfaced inside the recommender expander + the update button.
+        cat_status = sync_judge_catalog_status(force=False)
+        base_presets = trending_models if trending_models else [default_judge]
+        judge_presets = list(dict.fromkeys(base_presets)) + ["Custom Model ID..."]
+        current_judge = st.session_state.get("judge_model", default_judge)
+        preset_index = (
+            judge_presets.index(current_judge)
+            if current_judge in judge_presets[:-1]
+            else len(judge_presets) - 1
+        )
+
+        with st.expander("🧭 Smart Judge Recommender", expanded=False):
+            if cat_status.get("missing"):
+                st.warning(
+                    "⚠️ **Judge catalog drift:** "
+                    + ", ".join(f"`{m}`" for m in cat_status["missing"])
+                    + " no longer appears in the official docs/pricing. Consider updating `assets/judge_data.json`."
+                )
+            if cat_status.get("candidates"):
+                st.info(
+                    f"🆕 {len(cat_status['candidates'])} documented model(s) are not in the curated catalog yet "
+                    "(suggestions only — curation is your decision): "
+                    + ", ".join(f"`{m}`" for m in cat_status["candidates"])
+                )
+            rec_tier = st.selectbox(
+                "Reasoning Tier",
+                options=["standard", "strong", "flagship"],
+                index=1,
+                format_func=lambda x: {
+                    "standard": "Standard",
+                    "strong": "Strong",
+                    "flagship": "Flagship",
+                }[x],
+                key="sb_judge_rec_tier",
+                help="Judging depth: Standard (fast), Strong (general A/B), or Flagship (complex reasoning).",
+            )
+            rec_cost = st.selectbox(
+                "Cost Profile",
+                options=["budget", "balanced", "premium"],
+                index=1,
+                format_func=lambda x: {
+                    "budget": "Economic",
+                    "balanced": "Balanced",
+                    "premium": "Premium",
+                }[x],
+                key="sb_judge_rec_cost",
+                help="API token cost tier: Economic, Balanced, or Premium.",
+            )
+            rec_prio = st.selectbox(
+                "Priority",
+                options=["balanced", "latency", "context", "json"],
+                index=0,
+                format_func=lambda x: {
+                    "balanced": "Balanced",
+                    "latency": "Lowest Latency",
+                    "context": "Largest Context",
+                    "json": "Strict JSON",
+                }[x],
+                key="sb_judge_rec_prio",
+                help=(
+                    "How the recommender trades off speed, context size, and JSON reliability once your "
+                    "reasoning tier is met (the requested tier is never traded down):\n\n"
+                    "- **Balanced:** Default. Combines JSON reliability, latency, and context into a single weighted score.\n"
+                    "- **Lowest Latency:** Fastest models first; can accept a cheaper cost class to save time.\n"
+                    "- **Largest Context:** Puts 1M-class context windows above speed and JSON rank.\n"
+                    "- **Strict JSON:** Puts the most dependable structured-JSON output above speed and context.\n\n"
+                    "In some tier/cost combinations one model dominates the rest on every axis, so the "
+                    "recommendation legitimately stays the same for all four priorities."
+                ),
+            )
+
+
+
+
+
+
+            rec = recommend_judge_model(
+                reasoning_tier=rec_tier,
+                cost_profile=rec_cost,
+                priority=rec_prio,
+            )
+
+            tie_html = ""
+            if rec.get("equivalents"):
+                eq = ", ".join(html.escape(m) for m in rec["equivalents"])
+                tie_html = (
+                    "<div style='height:0.5rem;'></div>"
+                    "<div style='color:#8b949e; font-size:0.85rem; line-height:1.45;'>"
+                    f"ℹ️ {eq} has the exact same speed, cost, and capability in this tier. "
+                    f"Since both are tied, <b style='color:#7dd3fc;'>{html.escape(rec['model'])}</b> "
+                    "stays selected automatically even when you switch priority modes."
+                    "</div>"
+                )
+
+            st.markdown(
+                "<div style='line-height:1.55;'>"
+                "<span style='color:#8b949e;'>Recommended:</span> "
+                "<span style='color:#7dd3fc; font-weight:800; font-size:1.3em; letter-spacing:0.3px;'>"
+                f"{html.escape(rec['model'])}</span>"
+                f" <span style='color:#8b949e;'>({rec['context_k']}K ctx · 💵 "
+                f"<b style='color:#fbbf24;'>{html.escape(rec['price_label'])}</b>)</span>"
+                "</div>"
+                + tie_html,
+                unsafe_allow_html=True,
+            )
+            def _apply_recommended_judge() -> None:
+                # fix: the 'Judge Model ID' dropdown is a keyed widget, so setting only
+                # st.session_state['judge_model'] had no visible effect — the dropdown kept
+                # its own widget state and then overwrote judge_model back to the old
+                # preset on the next run. Sync the dropdown's widget key too; when the
+                # recommended model is not one of the presets, route it through the
+                # custom-model-ID input instead.
+                model = rec["model"]
+                st.session_state["judge_model"] = model
+                if model in judge_presets:
+                    st.session_state["sidebar_judge_preset"] = model
+                else:
+                    st.session_state["sidebar_judge_preset"] = "Custom Model ID..."
+                    st.session_state["sidebar_custom_judge_input"] = model
+
+            if rec.get("model"):
+                st.button(
+                    "✅ Use Recommended Judge",
+                    key="sb_apply_rec_judge_btn",
+                    width="stretch",
+                    on_click=_apply_recommended_judge,
+                )
+            else:
+                st.warning(
+                    "Judge catalog unavailable — restore `assets/judge_data.json` "
+                    "to use the recommender."
+                )
+
+        selected_judge_preset = st.selectbox(
+            "Judge Model ID",
+            options=judge_presets,
+            index=preset_index,
+            key="sidebar_judge_preset",
+            help="OpenAI model used to blindly evaluate and score Model A vs. Model B responses.",
+        )
+
+        if selected_judge_preset == "Custom Model ID...":
+            custom_default = "" if current_judge in judge_presets[:-1] else current_judge
+            custom_judge = st.text_input(
+                "Enter Custom Judge Model ID",
+                value=custom_default,
+                placeholder="e.g., gpt-6.3-astra, gpt-6.2-sol",
+                key="sidebar_custom_judge_input",
+            ).strip()
+            st.session_state["judge_model"] = custom_judge or default_judge
+        else:
+            st.session_state["judge_model"] = selected_judge_preset
+
+        st.session_state["judge_lang"] = st.radio(
+            "Judge Explanation Language",
+            options=["tr", "en"],
+            format_func=lambda x: "Türkçe" if x == "tr" else "English",
+            index=0 if st.session_state.get("judge_lang", "tr") == "tr" else 1,
+            horizontal=True,
+            key="sidebar_judge_lang",
+            help="Language in which the LLM Judge writes its bullet-point verdict rationale.",
+        )
+
+        if st.session_state.get("dep_flash_msg"):
+            st.success(st.session_state.pop("dep_flash_msg"))
+
+        dep_status = check_deprecation_updates(force=False)
+        if dep_status.get("has_pending") and not st.session_state.get("deprecation_snoozed", False):
+            changes = dep_status.get("changes", [])
+            st.warning(
+                f"🔔 **OpenAI Model Deprecation Update Available ({len(changes)} changes)**\n\n"
+                "New model replacement rules were fetched from the official OpenAI docs. Approve to apply these updates:"
+            )
+            with st.expander("📋 Current State → Proposed Changes", expanded=True):
+                diff_rows = [
+                    {
+                        "Deprecated Model": c["model"],
+                        "Current Rule": c["before"],
+                        "New Rule": c["after"],
+                    }
+                    for c in changes
+                ]
+                st.dataframe(diff_rows, width="stretch", hide_index=True)
+
+            d_col1, d_col2 = st.columns(2)
+            if d_col1.button("✅ Apply", key="approve_dep_btn", type="primary", width="stretch"):
+                applied_n = apply_pending_deprecation_update()
+                st.session_state["deprecation_snoozed"] = False
+                st.session_state["dep_flash_msg"] = f"Deprecation update applied ({applied_n} routing rules active)."
+                st.rerun()
+            if d_col2.button("⏸ Snooze", key="snooze_dep_btn", width="stretch"):
+                st.session_state["deprecation_snoozed"] = True
+                st.rerun()
+        elif dep_status.get("has_pending") and st.session_state.get("deprecation_snoozed", False):
+            if st.button("🔔 Review Pending Model Update", key="resume_dep_btn", width="stretch"):
+                st.session_state["deprecation_snoozed"] = False
+                st.rerun()
+
+        if st.button("🔄 Check Model Updates", key="force_check_dep_btn", width="stretch"):
+            try:
+                latest_status = check_deprecation_updates(force=True)
+                live_prices = sync_openai_pricing_cache(force=True)
+                cat_status = sync_judge_catalog_status(force=True)
+                st.session_state["deprecation_snoozed"] = False
+                if latest_status.get("has_pending"):
+                    st.rerun()
+                else:
+                    st.info(
+                        f"Model routing table ({latest_status.get('active_count', 0)} active rules), "
+                        f"pricing cache ({len(live_prices)} models) and judge catalog "
+                        f"({cat_status.get('docs_model_count', 0)} documented models, checked {cat_status.get('checked_at') or '—'}) "
+                        f"are up to date."
+                    )
+                    if cat_status.get("candidates"):
+                        st.caption(
+                            "🆕 Documented models not in the curated catalog (suggestions only): "
+                            + ", ".join(f"`{m}`" for m in cat_status["candidates"])
+                        )
+                    if cat_status.get("missing"):
+                        st.warning(
+                            "⚠️ Catalog entries missing from official docs/pricing: "
+                            + ", ".join(f"`{m}`" for m in cat_status["missing"])
+                        )
+            except Exception as exc:
+                st.error(str(exc))
+
+        with st.expander("⚙️ API Server & Custom Endpoints", expanded=False):
+            st.session_state["api_ollama_url"] = st.text_input("Ollama URL", value=st.session_state["api_ollama_url"], key="sb_ollama_url").strip()
+            st.session_state["api_lmstudio_url"] = st.text_input("LM Studio URL", value=st.session_state["api_lmstudio_url"], key="sb_lms_url").strip()
+            st.session_state["api_unsloth_url"] = st.text_input(
+                "Unsloth / vLLM URL",
+                value=st.session_state["api_unsloth_url"],
+                key="sb_unsloth_url",
+                help=(
+                    "OpenAI-compatible Unsloth/vLLM endpoint. The app default is the IPv4 "
+                    "loopback http://127.0.0.1:8888/v1 (Unsloth Studio/Desktop serves on port "
+                    "8888 and auto-scans 8888–8908 when a port is busy; `localhost` may resolve "
+                    "to ::1 and get refused on Windows — override with UNSLOTH_DESKTOP_PORT). "
+                    "`unsloth run` defaults to http://localhost:8000/v1, which stays supported "
+                    "as a fallback — the app probes it automatically when unreachable."
+                ),
+            ).strip()
+            st.session_state["api_unsloth_cmd"] = st.text_input(
+                "Unsloth Auto-Start Cmd",
+                value=st.session_state["api_unsloth_cmd"],
+                key="sb_unsloth_cmd",
+                help=(
+                    "Optional shell command launched when the Unsloth endpoint is unreachable "
+                    "(e.g. `unsloth studio`). When empty, the `unsloth` CLI is auto-detected "
+                    "on PATH or under ~/.unsloth."
+                ),
+            ).strip()
+            st.caption(
+                "💡 **Unsloth auto-start:** when the command above is empty, the app looks for the "
+                "`unsloth` CLI (PATH / `~/.unsloth`) and launches `unsloth studio`; if that fails it "
+                "also probes the Unsloth Studio port range (8888–8908 / `UNSLOTH_DESKTOP_PORT`, "
+                "IPv4 `127.0.0.1` first) so you can "
+                "correct the URL above. Ollama (`ollama serve`) and LM Studio (`lms server start`) "
+                "auto-start the same way."
+            )
+            st.session_state["api_custom_url"] = st.text_input("Custom Base URL", value=st.session_state["api_custom_url"], key="sb_custom_url").strip()
+            st.session_state["api_custom_key"] = st.text_input("Custom API Key", value=st.session_state["api_custom_key"], type="password", key="sb_custom_key").strip()
+
+        st.divider()
+
+        st.subheader(
+            "3. Generation Parameters",
+            help=(
+                "Controls text generation settings applied identically to both Model A and Model B.\n\n"
+                "- **Temperature:** Controls randomness (`0.0` = deterministic/reproducible; higher = more creative).\n"
+                "- **Max New Tokens:** Hardware-adaptive limit (`512` default / `8192` max on High-End GPUs); toggling Thinking Mode always snaps the slider to the hardware-recommended value (`512` <-> `2048` on High-End GPUs), and it can be fine-tuned manually at any time.\n"
+                "- **Enable Thinking Mode:** Keeps `<think>` reasoning blocks (Qwen3, DeepSeek-R1, QwQ) when ON, or strips them when OFF.\n"
+                "- **System Prompt:** Optional global instruction prepended to every prompt."
+            ),
+        )
+
+        st.session_state["temperature"] = st.slider(
+            "Temperature",
+            min_value=0.0,
+            max_value=1.5,
+            value=float(st.session_state["temperature"]),
+            step=0.05,
+            help="Sampling randomness (`0.0` = deterministic greedy output; higher = more varied responses).",
+        )
+
+        def _on_thinking_toggle() -> None:
+            t_on = bool(st.session_state.get("thinking_toggle_widget", False))
+            st.session_state["enable_thinking"] = t_on
+            # v2.2: Mod degisiminde token limiti HER ZAMAN donanima-gore onarilan
+            # degeri uygular (High-End: 512 <-> 2048; Mid: 384 <-> 1024; Entry: 256 <-> 512).
+            # Onerilen-deger reset butonu kaldirildi (v2.2); kullanici degeri
+            # istedigince slider'dan elle ayarlayabilir, bir sonraki mod
+            # degisiminde onerilen deger yeniden uygulanir.
+            auto_val = hw.thinking_max_tokens if t_on else hw.default_max_tokens
+            st.session_state["max_tokens"] = auto_val
+            st.session_state["max_tokens_slider"] = auto_val
+
+        def _on_tokens_slider_change() -> None:
+            st.session_state["max_tokens"] = int(
+                st.session_state.get("max_tokens_slider", hw.default_max_tokens)
+            )
+
+        if "thinking_toggle_widget" not in st.session_state:
+            st.session_state["thinking_toggle_widget"] = bool(st.session_state["enable_thinking"])
+
+        st.toggle(
+            "Enable Thinking Mode (<think>)",
+            key="thinking_toggle_widget",
+            on_change=_on_thinking_toggle,
+            help="Preserves `<think>` reasoning traces for reasoning models and snaps Max New Tokens to the tier-recommended budget.",
+        )
+
+        if "max_tokens_slider" not in st.session_state:
+            st.session_state["max_tokens_slider"] = min(int(st.session_state["max_tokens"]), hw.slider_max_tokens)
+
+        st.slider(
+            f"Max New Tokens ({hw.tier_label}: up to {hw.slider_max_tokens})",
+            min_value=32,
+            max_value=hw.slider_max_tokens,
+            step=32,
+            key="max_tokens_slider",
+            on_change=_on_tokens_slider_change,
+            help="Maximum number of tokens generated per response. Automatically adjusts when Thinking Mode is toggled.",
+        )
+
+        st.session_state["system_prompt"] = st.text_area(
+            "System Prompt (Optional)",
+            value=st.session_state["system_prompt"],
+            height=80,
+            placeholder="e.g., Answer concisely in 2 sentences.",
+            help="Optional system-level instruction prepended to every prompt for both models.",
+        )
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _cached_list_hf_ggufs(repo_id: str, hf_token: str) -> list[tuple[str, int]]:
+    return list_hf_gguf_files(repo_id, hf_token=hf_token or None)
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_search_local_models(query: str) -> list[dict]:
+    return search_local_models(query, project_models_dir=BASE_DIR / "models")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_model_badges(mtype: str, val: str, label: str, base_url: str, hf_gguf_file: str) -> list[dict[str, str]]:
+    return get_model_badge_specs({
+        "type": mtype,
+        "value": val,
+        "label": label,
+        "base_url": base_url,
+        "hf_gguf_file": hf_gguf_file,
+    })
+
+
+_BADGE_SVGS: dict[str, str] = {
+    "vlm": '<svg viewBox="0 0 16 16" fill="none" stroke="#fb923c" stroke-width="1.5"><rect x="2" y="2" width="12" height="12" rx="2"/><circle cx="5.5" cy="5.5" r="1.1" fill="#fb923c" stroke="none"/><path d="M2.5 11.5l3-3 2.5 2.5 2-2 3.5 3.5"/></svg>',
+    "text_gen": '<svg viewBox="0 0 16 16" fill="none" stroke="#f87171" stroke-width="1.5"><path d="M3 4h10M3 8h7M3 12h5"/><path d="M11.5 10.5l2 2-3.5 1 1-3.5 2 2z"/></svg>',
+    "safetensors": '<svg viewBox="0 0 16 16" fill="none" stroke="#e2e8f0" stroke-width="1.5"><path d="M8 2L14 5.5 8 9 2 5.5 8 2z"/><path d="M2 10.5L8 14l6-3.5"/></svg>',
+    "gguf": '<svg viewBox="0 0 16 16" fill="none"><rect x="1.5" y="1.5" width="13" height="13" rx="2.5" fill="#f8fafc"/><text x="8" y="10.8" text-anchor="middle" font-size="6.8" font-weight="800" font-family="Inter, sans-serif" fill="#0f172a">GG</text></svg>',
+    "arch": '<svg viewBox="0 0 16 16" fill="none" stroke="#a78bfa" stroke-width="1.5"><circle cx="8" cy="3.5" r="1.6"/><circle cx="3.5" cy="12.5" r="1.6"/><circle cx="12.5" cy="12.5" r="1.6"/><path d="M7.1 4.9L4.4 11.1M8.9 4.9l2.7 6.2M5.1 12.5h5.8"/></svg>',
+    "transformers": '<svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.5" fill="#facc15"/><circle cx="6" cy="6.8" r="0.9" fill="#0f172a"/><circle cx="10" cy="6.8" r="0.9" fill="#0f172a"/><path d="M5.5 9.6c.7 1.1 4.3 1.1 5 0" stroke="#0f172a" stroke-width="1.3" stroke-linecap="round"/></svg>',
+    "engine": '<svg viewBox="0 0 16 16" fill="none" stroke="#38bdf8" stroke-width="1.5"><circle cx="8" cy="8" r="2.4"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2M3.6 3.6l1.4 1.4M11 11l1.4 1.4M12.4 3.6L11 5M5 11l-1.4 1.4"/></svg>',
+}
+
+def _render_model_badges(spec: dict) -> dict:
+    badges = _cached_model_badges(
+        str(spec.get("type") or ""),
+        str(spec.get("value") or ""),
+        str(spec.get("label") or ""),
+        str(spec.get("base_url") or ""),
+        str(spec.get("hf_gguf_file") or ""),
+    )
+    if badges:
+        pills = "".join(
+            f'<span class="model-badge" title="{html.escape(b["tooltip"], quote=True)}">'
+            f'{_BADGE_SVGS.get(b["icon"], "")}<span>{html.escape(b["text"])}</span></span>'
+            for b in badges
+        )
+        st.markdown(f'<div class="model-badge-row">{pills}</div>', unsafe_allow_html=True)
+    return spec
+
+
+def render_chat_filter_toggle(key_prefix: str) -> bool:
+    """💬 Shared chat-only filter toggle (default-ON) — one per picker instance.
+
+    Label + help come from ``assets/chat_model_filter.json`` via
+    ``get_filter_ui_labels`` and follow ``judge_lang`` (TR/EN). The initial
+    state is seeded from ``session_state['chat_only_models']`` (set to True by
+    ``init_session_state`` — the modality guard is ON by default); each picker
+    gets its OWN widget key (``<key_prefix>_chat_filter``) so toggling one
+    selector never disturbs another. Returns the current toggle state for the
+    caller to feed into the ``core.model_filter`` list filters.
+    """
+    lang = str(st.session_state.get("judge_lang", "tr") or "tr")
+    labels = get_filter_ui_labels(lang)
+    return bool(st.toggle(
+        labels["toggle_label"],
+        value=chat_only_enabled(st.session_state.get("chat_only_models", True)),
+        key=f"{key_prefix}_chat_filter",
+        help=labels.get("toggle_help") or None,
+    ))
+
+
+def _forget_stale_select_value(widget_key: str, options: list) -> None:
+    """Drop a keyed selectbox's stored value when the chat filter removed its option.
+
+    The widget KEYS stay intact (no key churn between filter states); this only
+    clears a stale selection so the selectbox cannot keep returning a model the
+    filter just hid (e.g. the user had ``nomic-embed-text`` selected, then the
+    💬 toggle was switched ON between reruns).
+    """
+    current = st.session_state.get(widget_key)
+    if current is not None and current not in options:
+        st.session_state.pop(widget_key, None)
+
+
+def model_selector(label: str, key_prefix: str, gguf_files: list[Path], default_idx: int = 0) -> dict:
+    """Render a unified selector supporting Local GGUF, Hugging Face (Local Search, Transformers & GGUF), and OpenAI-Compatible APIs."""
+
+    mode = st.radio(
+        f"{label} Source",
+        options=["hf", "api", "gguf"],
+        format_func=lambda x: (
+            "Hugging Face ID / Path"
+            if x == "hf"
+            else ("OpenAI-Compatible API" if x == "api" else "Local GGUF (models/)")
+        ),
+        key=f"{key_prefix}_mode",
+        horizontal=True,
+        help=(
+            "Choose where to load this model from:\n\n"
+            "- **Hugging Face ID / Path:** Search local caches, download single-file GGUFs from HF Hub, or run safetensors via `transformers`.\n"
+            "- **OpenAI-Compatible API:** Connect to Ollama, LM Studio, Unsloth/vLLM, OpenAI Cloud, or a custom endpoint.\n"
+            "- **Local GGUF (models/):** Pick a quantized `.gguf` model stored in your local `models/` folder."
+        ),
+    )
+
+    # 💬 Chat-only modality guard (ROADMAP Priority-2, 2026-12-21): ONE toggle
+    # per selector instance (default-ON), rendered for all three sources; the
+    # state feeds the core.model_filter list filters below. Widget keys and the
+    # returned spec shapes are unchanged — only the option lists get filtered.
+    chat_only = render_chat_filter_toggle(key_prefix)
+    judge_lang = str(st.session_state.get("judge_lang", "tr") or "tr")
+
+    if mode == "gguf":
+        if not gguf_files:
+            st.warning("No `.gguf` models found in `models/`.")
+            return {"type": "gguf", "value": "", "label": "None"}
+        # filter_gguf_paths: aux sidecars (mmproj/...) + non-chat names/archs hidden;
+        # VLM chat GGUFs (Qwen-VL, LLaVA, Gemma-3...) stay visible.
+        visible_files, hidden_files = filter_gguf_paths(gguf_files, chat_only=chat_only)
+        if hidden_files:
+            st.caption(format_filter_caption(len(visible_files), len(hidden_files), lang=judge_lang))
+        if not visible_files:
+            st.info(format_all_hidden_note(len(gguf_files), lang=judge_lang))
+            return {"type": "gguf", "value": "", "label": "None"}
+        gguf_widget_key = f"{key_prefix}_gguf"
+        _forget_stale_select_value(gguf_widget_key, visible_files)
+        safe_idx = min(default_idx, len(visible_files) - 1)
+        chosen = st.selectbox(
+            f"Select {label}",
+            options=visible_files,
+            format_func=lambda p: f"{p.name} ({_format_bytes(p.stat().st_size)})",
+            index=safe_idx,
+            key=gguf_widget_key,
+        )
+        return _render_model_badges({"type": "gguf", "value": str(chosen), "label": chosen.name})
+
+    if mode == "hf":
+        default_hf = "Qwen/Qwen3.5-9B" if default_idx == 0 else "bilge"
+        hf_id = st.text_input(
+            f"{label} HF Repo ID, Local Path, or Search Keyword",
+            value=default_hf,
+            placeholder="e.g., Qwen/Qwen3.5-9B, bilge, or AlperKTS/KTS-Bilge-9B-Sohbet-GGUF",
+            key=f"{key_prefix}_hf",
+        ).strip()
+
+        local_matches = _cached_search_local_models(hf_id) if hf_id and not Path(hf_id).exists() else []
+        hidden_local: list = []
+        if local_matches and chat_only:
+            # filter_local_entries: local GGUF matches by path+label (Ollama blob
+            # labels included), HF cache matches by repo-id/config.json evidence.
+            local_matches, hidden_local = filter_local_entries(local_matches, chat_only=chat_only)
+            if hidden_local:
+                st.caption(format_filter_caption(len(local_matches), len(hidden_local), lang=judge_lang))
+        if local_matches:
+            match_options = [m["display"] for m in local_matches] + [
+                f"🌐 Search / Download '{hf_id}' on Hugging Face Hub"
+            ]
+            pref_idx = 0
+            if default_idx != 0:
+                q8_idx = next(
+                    (i for i, m in enumerate(local_matches) if "q8_0" in m["display"].lower()),
+                    0,
+                )
+                pref_idx = q8_idx
+
+            local_match_key = f"{key_prefix}_local_match_select"
+            _forget_stale_select_value(local_match_key, match_options)
+            chosen_display = st.selectbox(
+                f"🔍 Found {len(local_matches)} Local Match(es) for '{hf_id}'",
+                options=match_options,
+                index=pref_idx,
+                key=local_match_key,
+            )
+
+            if chosen_display != match_options[-1]:
+                selected_match = next(m for m in local_matches if m["display"] == chosen_display)
+                return _render_model_badges({
+                    "type": selected_match["type"],
+                    "value": selected_match["value"],
+                    "label": selected_match["label"],
+                })
+        elif hidden_local:
+            st.info(format_all_hidden_note(len(hidden_local), lang=judge_lang))
+
+        gguf_candidates: list[tuple[str, int]] = []
+        if hf_id and "/" in hf_id and not Path(hf_id).exists():
+            try:
+                gguf_candidates = _cached_list_hf_ggufs(hf_id, st.session_state.get("hf_token", ""))
+            except Exception:
+                gguf_candidates = []
+
+        hidden_gguf: list = []
+        if gguf_candidates and chat_only:
+            # filter_hf_gguf_files: filename evidence only (header unreadable
+            # before download); core.runner validation stays the runtime backstop.
+            gguf_candidates, hidden_gguf = filter_hf_gguf_files(gguf_candidates, chat_only=chat_only)
+            if hidden_gguf:
+                st.caption(format_filter_caption(len(gguf_candidates), len(hidden_gguf), lang=judge_lang))
+
+        if gguf_candidates:
+            gguf_names = [f for f, _ in gguf_candidates]
+            size_map = {f: _format_bytes(sz) if sz > 0 else "?" for f, sz in gguf_candidates}
+            selected_gguf = st.selectbox(
+                f"Select {label} GGUF Quantization ({len(gguf_names)} available)",
+                options=gguf_names,
+                format_func=lambda fn: f"{Path(fn).name} ({size_map[fn]})",
+                key=f"{key_prefix}_hf_gguf_file",
+            )
+            local_name = Path(selected_gguf).name
+            return _render_model_badges({
+                "type": "hf_gguf",
+                "value": hf_id,
+                "hf_gguf_file": selected_gguf,
+                "label": local_name,
+            })
+
+        is_valid_hf_target = bool(hf_id) and (Path(hf_id).exists() or "/" in hf_id)
+        if not is_valid_hf_target:
+            if hf_id:
+                st.caption(
+                    f"ℹ️ No local model matched `{hf_id}`. Enter a full Hugging Face repo ID (`org/model-name`) or a valid local path."
+                )
+            return {"type": "hf", "value": "", "label": "None"}
+
+        # classify_hf_repo on the TYPED repo id / local path (offline: cached
+        # config.json first, name patterns after): a clearly non-chat target is
+        # blocked with the localized warning — the empty spec keeps the run
+        # guards happy, and the note tells the user how to unblock (💬 off).
+        if chat_only:
+            verdict = classify_hf_repo(hf_id)
+            if not verdict.is_chat:
+                st.warning(format_non_chat_typed_note(hf_id, verdict.category, lang=judge_lang))
+                return {"type": "hf", "value": "", "label": "None"}
+
+        return _render_model_badges({"type": "hf", "value": hf_id, "label": hf_id})
+
+    
+
+    if mode == "api":
+        preset_urls = {
+            "Ollama (Local)": st.session_state.get("api_ollama_url", "http://localhost:11434/v1"),
+            "LM Studio (Local)": st.session_state.get("api_lmstudio_url", "http://localhost:1234/v1"),
+            "Unsloth / vLLM (Local)": st.session_state.get("api_unsloth_url", "http://127.0.0.1:8888/v1"),
+            "OpenAI Cloud": "https://api.openai.com/v1",
+            # Anthropic (Claude) — 2026-12-21 Anthropic task: the official
+            # OpenAI-compatible endpoint, so Claude models run as Model A / Model B
+            # through the exact same probe + batch machinery as the local presets.
+            "Anthropic (Claude)": ANTHROPIC_BASE_URL,
+            "Custom URL": st.session_state.get("api_custom_url", ""),
+        }
+
+        preset_key = f"{key_prefix}_api_preset"
+        models_cache_key = f"{key_prefix}_api_models"
+        sizes_cache_key = f"{key_prefix}_api_sizes"
+        last_preset_key = f"{key_prefix}_api_last_preset"
+
+        preset = st.selectbox(
+            f"{label} Server",
+            options=list(preset_urls.keys()),
+            index=None,
+            placeholder="Select a server...",
+            key=preset_key,
+        )
+
+        if not preset:
+            return {
+                "type": "api",
+                "value": "",
+                "base_url": "",
+                "api_key": "",
+                "label": "API Model",
+            }
+
+        base_url = preset_urls[preset]
+        if preset == "OpenAI Cloud":
+            api_key = st.session_state.get("openai_api_key", "")
+        elif preset == "Anthropic (Claude)":
+            # Anthropic key isolation (2026-12-21 Anthropic task): the sidebar
+            # Anthropic key field wins, then the Custom API Key field, then
+            # ANTHROPIC_API_KEY from .env. resolve_local_api_key's anthropic
+            # family reads ONLY that variable and returns "" when unset, so
+            # OPENAI_API_KEY can NEVER leak to api.anthropic.com.
+            api_key = resolve_local_api_key(
+                base_url,
+                server_label=preset,
+                explicit=(
+                    st.session_state.get("anthropic_api_key", "")
+                    or st.session_state.get("api_custom_key", "")
+                ),
+            )
+            if not api_key:
+                st.warning(
+                    "🔑 No Anthropic API key set — add it under **Sidebar → 2. Engine & "
+                    "Credentials** (or `ANTHROPIC_API_KEY` in `.env`). The bundled Claude "
+                    "model list is shown meanwhile; runs need a valid key."
+                )
+        else:
+            # .env-driven local endpoint auth (2026-12-21 .env-key task): the
+            # sidebar Custom API Key wins; otherwise the family env var from .env
+            # (UNSLOTH_API_KEY, then UNSLOTH_TOKEN, for "Unsloth / vLLM"; OLLAMA_API_KEY;
+            # LM_STUDIO_API_KEY) or "not-needed" when unset. The resolved key flows
+            # into fetch_openai_models (below) AND the returned spec ->
+            # run_openai_compatible_batch / unload_local_api_model.
+            api_key = resolve_local_api_key(
+                base_url,
+                server_label=preset,
+                explicit=st.session_state.get("api_custom_key", ""),
+            )
+        unsloth_cmd = st.session_state.get("api_unsloth_cmd", "")
+
+        probe_key = f"{key_prefix}_api_probe"
+        err_key = f"{key_prefix}_api_err"
+        tr_ui = str(st.session_state.get("judge_lang", "tr") or "tr").strip().lower().startswith("tr")
+        # judge_lang captured on the SCRIPT thread — the worker never touches session_state.
+        judge_lang = str(st.session_state.get("judge_lang", "tr") or "tr")
+
+        def _start_api_probe() -> None:
+            """Start the endpoint probe in a daemon thread (2026-12-21 cancel task).
+
+            The probe can auto-start the local server and scan Studio's
+            8888–8908 port range — seconds with no way out — so it runs in a
+            daemon ``threading.Thread``. ALL cross-thread state lives in a
+            PLAIN dict at ``session_state[probe_key]``: the worker writes into
+            it (``status``/``models``/``sizes``/``error``/``cancelled``/``done``)
+            and never touches ``st.session_state``; the polling block below
+            renders it + the ⏹️ Cancel button, and
+            ``stop_check=make_stop_check(stop_event)`` (convention #2) turns a
+            cancel click into an immediate ``RunStopped`` inside the runner.
+            """
+            stop_event = threading.Event()
+            state: dict = {
+                "active": True, "stop_event": stop_event, "thread": None,
+                "status": "", "models": None, "sizes": None,
+                "error": "", "cancelled": False, "done": False,
+            }
+            st.session_state[probe_key] = state
+
+            def _worker() -> None:
+                try:
+                    fetched = fetch_openai_models(
+                        base_url,
+                        api_key=api_key,
+                        auto_start=True,
+                        unsloth_start_cmd=unsloth_cmd,
+                        # judge_lang -> Unsloth failures carry the localized keyless-API
+                        # activation guide (2026-12-21 UX task).
+                        lang=judge_lang,
+                        progress_cb=lambda msg: state.__setitem__("status", str(msg)),
+                        stop_check=make_stop_check(stop_event),
+                    )
+                    if stop_event.is_set():
+                        raise RunStopped("Model listing cancelled by user.")
+                    state["models"] = fetched
+                    state["sizes"] = fetch_openai_model_sizes(base_url, model_ids=fetched)
+                except RunStopped:
+                    state["cancelled"] = True
+                except Exception as exc:
+                    state["error"] = str(exc)
+                finally:
+                    state["done"] = True
+
+            th = threading.Thread(target=_worker, daemon=True)
+            state["thread"] = th
+            th.start()
+
+        probe = st.session_state.get(probe_key)
+        probe_active = bool(isinstance(probe, dict) and probe.get("active"))
+
+        # Auto-probe on preset change — NON-blocking since the 2026-12-21 cancel
+        # task (was a blocking spinner; now a daemon thread + the poll block below).
+        if st.session_state.get(last_preset_key) != preset:
+            st.session_state[last_preset_key] = preset
+            if base_url and not probe_active:
+                _start_api_probe()
+                probe = st.session_state.get(probe_key)
+                probe_active = True
+
+        # Probe poll block (while active): convention-#1 progress + ⏹️ Cancel +
+        # short sleep(0.15)+st.rerun polls until the worker finishes.
+        if probe_active:
+            p_slot = st.empty()
+            connecting = "Yerel sunucuya bağlanıyor" if tr_ui else "Connecting to local server"
+            cancel_label = "⏹️ İptal Et" if tr_ui else "⏹️ Cancel"
+            if not probe.get("done") and st.button(
+                cancel_label,
+                key=f"{key_prefix}_api_cancel_btn",
+                help=("Model sorgusunu durdur" if tr_ui else "Stop the model query"),
+                width="stretch",
+            ):
+                # Its ONLY job: raise the stop event — the runner's stop_check
+                # turns it into a RunStopped; the finalize below renders the banner.
+                probe["stop_event"].set()
+            while True:
+                if probe.get("done"):
+                    break
+                status = str(probe.get("status") or "")
+                render_progress_bar(
+                    p_slot, 0.5,
+                    f"🔍 {status}" if status else f"🔍 {connecting} — {preset}",
+                )
+                time.sleep(0.15)
+                st.rerun()
+            # Finalize on the script thread: write the outcome into the cache
+            # keys the selector below reads, purge the probe state, and fall
+            # through (no rerun — the selectbox picks up fresh values same-run).
+            st.session_state.pop(probe_key, None)
+            if probe.get("cancelled"):
+                st.session_state[models_cache_key] = []
+                st.session_state[sizes_cache_key] = {}
+                st.session_state[err_key] = ""
+                st.info(
+                    "ℹ️ Model listeleme kullanıcı tarafından iptal edildi."
+                    if tr_ui
+                    else "ℹ️ Model listing cancelled by user."
+                )
+            elif probe.get("error"):
+                st.session_state[models_cache_key] = []
+                st.session_state[sizes_cache_key] = {}
+                st.session_state[err_key] = probe["error"]
+            else:
+                st.session_state[models_cache_key] = probe.get("models") or []
+                st.session_state[sizes_cache_key] = probe.get("sizes") or {}
+                st.session_state[err_key] = ""
+            probe_active = False  # probe over — 🔄 re-enables below
+
+        cached_models: list[str] = st.session_state.get(models_cache_key, [])
+        cached_sizes: dict[str, int] = st.session_state.get(sizes_cache_key, {})
+        err_msg: str = st.session_state.get(err_key, "")
+
+        if err_msg:
+            st.warning(err_msg)
+
+        # 💬 filter_api_models: hide non-chat ids discovered on the endpoint
+        # (embeddings/rerankers/audio/...). When the filter hides EVERYTHING,
+        # the selector falls back cleanly to the manual text input below.
+        visible_models, hidden_api = filter_api_models(cached_models, chat_only=chat_only)
+        if cached_models and hidden_api:
+            st.caption(format_filter_caption(len(visible_models), len(hidden_api), lang=judge_lang))
+
+        sel_col, ref_col = st.columns([4, 1])
+        with sel_col:
+            if visible_models:
+                api_model_key = f"{key_prefix}_api_model_select"
+                _forget_stale_select_value(api_model_key, visible_models)
+                model_id = st.selectbox(
+                    f"Select {label} Model",
+                    options=visible_models,
+                    format_func=lambda mid: f"{mid} ({_format_bytes(cached_sizes[mid])})" if cached_sizes.get(mid) else mid,
+                    key=api_model_key,
+                )
+            else:
+                model_id = st.text_input(
+                    f"{label} Model ID",
+                    value="",
+                    placeholder="e.g., qwen3:8b, gpt-4o-mini",
+                    key=f"{key_prefix}_api_model_input",
+                ).strip()
+
+        with ref_col:
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            if st.button("🔄", key=f"{key_prefix}_fetch_api_btn", help="Reconnect & refresh model list", width="stretch", disabled=probe_active):
+                # Non-blocking since the 2026-12-21 cancel task: daemon thread +
+                # the poll block above; the rerun lets the progress/⏹️ UI render.
+                _start_api_probe()
+                st.rerun()
+
+        server_tag = preset.replace(" (Local)", "")
+        return _render_model_badges({
+            "type": "api",
+            "value": model_id,
+            "base_url": base_url,
+            "api_key": api_key,
+            "label": f"{model_id} ({server_tag})" if model_id else "API Model",
+        })
+
+
+def _fmt_storage(gb_val: float) -> str:
+    if gb_val >= 1024.0:
+        return f"{gb_val / 1024.0:.2f} TB"
+    return f"{int(round(gb_val))} GB"
+
+def _compact_hw_name(raw_name: str) -> str:
+    """Shorten verbose CPU/GPU names to clean series + model identifiers."""
+    text = raw_name.replace("(R)", "").replace("(TM)", "").strip()
+    text = re.sub(r"^\d+(th|st|nd|rd)\s+Gen\s+", "", text, flags=re.IGNORECASE)
+    for prefix in (
+        "Intel Core ",
+        "Intel ",
+        "AMD Ryzen ",
+        "AMD Radeon ",
+        "AMD ",
+        "NVIDIA GeForce ",
+        "Apple ",
+    ):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    text = re.sub(r"\s+\d+-Core\s+Processor$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+Processor$", "", text, flags=re.IGNORECASE)
+    text = text.replace(" Laptop GPU", " (M)")
+    return " ".join(text.split())
+
+
+def _render_hardware_banner() -> None:
+    """Render a 5-card live hardware & network telemetry strip matching the blue theme."""
+    hw = get_hardware_profile()
+    telemetry_url = ensure_telemetry_server(BASE_DIR)
+    css_path = BASE_DIR / "assets" / "style_state_blue_sky_amber.css"
+    css_text = css_path.read_text(encoding="utf-8") if css_path.exists() else ""
+
+    clean_cpu = _compact_hw_name(hw.cpu_name)
+    clean_gpu = _compact_hw_name(hw.gpu_name)
+
+    vram_tot_int = int(round(hw.vram_total_gb))
+    vram_used = max(0.0, hw.vram_total_gb - hw.vram_free_gb)
+    vram_pct = min(100.0, (vram_used / max(hw.vram_total_gb, 0.1)) * 100.0) if hw.vram_total_gb > 0 else 0.0
+
+    ram_tot_int = int(round(hw.ram_total_gb))
+    ram_used = max(0.0, hw.ram_total_gb - hw.ram_free_gb)
+    ram_pct = min(100.0, (ram_used / max(hw.ram_total_gb, 0.1)) * 100.0)
+
+    cpu_pct = min(100.0, max(0.0, hw.cpu_usage_pct))
+
+    disk_used = max(0.0, hw.disk_total_gb - hw.disk_free_gb)
+    disk_pct = min(100.0, (disk_used / max(hw.disk_total_gb, 0.1)) * 100.0)
+
+    storage_tip = (
+        hw.disk_friendly_name
+        if hw.disk_mount and hw.disk_mount in hw.disk_friendly_name
+        else f"{hw.disk_friendly_name} ({hw.disk_mount})"
+    )
+
+
+    gpu_svg = '<svg class="hw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5v14"/><path d="M2 7h17a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H2"/><circle cx="11.5" cy="12" r="2.6"/><path d="M6 17v2M10 17v2"/></svg>'
+    ram_svg = '<svg class="hw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="10" rx="2"/><path d="M6 10v2M10 10v2M14 10v2M18 10v2"/><path d="M5 16v3M9 16v3M15 16v3M19 16v3"/></svg>'
+    cpu_svg = '<svg class="hw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M8 2v3M12 2v3M16 2v3M8 19v3M12 19v3M16 19v3M2 8h3M2 12h3M2 16h3M19 8h3M19 12h3M19 16h3"/></svg>'
+    ssd_svg = '<svg class="hw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>'
+    net_svg = '<svg class="hw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4v16M7 20l-4-4M7 20l4-4"/><path d="M17 20V4M17 4l-4 4M17 4l4 4"/></svg>'
+
+    banner_html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <style>
+    html, body {{ margin: 0; padding: 0; background: transparent; font-family: "Inter", "Segoe UI", sans-serif; overflow: hidden; }}
+    {css_text}
+    </style>
+    </head>
+    <body>
+        <div class="hw-strip">
+            <div class="hw-card">
+                <div class="hw-header-row">
+                    <div class="hw-icon-badge">{gpu_svg}</div>
+                    <div class="hw-value" title="{vram_tot_int} GB VRAM">{vram_tot_int} GB VRAM</div>
+                </div>
+                <div class="hw-bar-wrap">
+                    <div class="hw-bar-bg">
+                        <div class="hw-bar-fill" id="gpu-bar" style="width: {vram_pct:.1f}%;"></div>
+                        <span class="hw-bar-label" id="gpu-pct">{int(round(vram_pct))}%</span>
+                    </div>
+                </div>
+                <div class="hw-caption" title="{html.escape(hw.gpu_name, quote=True)}"><span class="hw-cat">GPU :</span> {clean_gpu}</div>
+            </div>
+            <div class="hw-card">
+                <div class="hw-header-row">
+                    <div class="hw-icon-badge">{ram_svg}</div>
+                    <div class="hw-value" title="{ram_tot_int} GB RAM">{ram_tot_int} GB RAM</div>
+                </div>
+                <div class="hw-bar-wrap">
+                    <div class="hw-bar-bg">
+                        <div class="hw-bar-fill" id="ram-bar" style="width: {ram_pct:.1f}%;"></div>
+                        <span class="hw-bar-label" id="ram-pct">{int(round(ram_pct))}%</span>
+                    </div>
+                </div>
+                <div class="hw-caption"><span class="hw-cat">RAM :</span> {hw.ram_type}</div>
+            </div>
+            <div class="hw-card">
+                <div class="hw-header-row">
+                    <div class="hw-icon-badge">{cpu_svg}</div>
+                    <div class="hw-value" title="{hw.cpu_cores} Cores">{hw.cpu_cores} Cores</div>
+                </div>
+                <div class="hw-bar-wrap">
+                    <div class="hw-bar-bg">
+                        <div class="hw-bar-fill" id="cpu-bar" style="width: {cpu_pct:.1f}%;"></div>
+                        <span class="hw-bar-label" id="cpu-pct">{int(round(cpu_pct))}%</span>
+                    </div>
+                </div>
+                <div class="hw-caption" title="{html.escape(hw.cpu_name, quote=True)}"><span class="hw-cat">CPU :</span> {clean_cpu}</div>
+            </div>
+            <div class="hw-card">
+                <div class="hw-header-row">
+                    <div class="hw-icon-badge">{ssd_svg}</div>
+                    <div class="hw-value" id="disk-val">{_fmt_storage(hw.disk_free_gb)} Free</div>
+                </div>
+                <div class="hw-bar-wrap">
+                    <div class="hw-bar-bg">
+                        <div class="hw-bar-fill" id="disk-bar" style="width: {disk_pct:.1f}%;"></div>
+                        <span class="hw-bar-label" id="disk-pct">{int(round(disk_pct))}%</span>
+                    </div>
+                </div>
+                <div class="hw-caption" title="{html.escape(storage_tip, quote=True)}"><span class="hw-cat">Storage :</span> {hw.disk_model}</div>
+            </div>
+            <div class="hw-card">
+                <div class="hw-header-row">
+                    <div class="hw-icon-badge">{net_svg}</div>
+                    <div class="hw-value" title="{hw.net_label}">{hw.net_label}</div>
+                </div>
+                <div class="hw-net-col">
+                    <span class="hw-net-line hw-net-out"><span class="hw-net-arrow">↑</span><span id="net-out">0 B/s</span></span>
+                    <span class="hw-net-line hw-net-in"><span class="hw-net-arrow">↓</span><span id="net-in">0 B/s</span></span>
+                </div>
+                <div class="hw-caption" title="{hw.net_tooltip}"><span class="hw-cat">Connected :</span> {hw.net_sub.replace("Connected:", "").strip()}</div>
+            </div>
+        </div>
+        <script>
+        async function refreshHw() {{
+            try {{
+                const r = await fetch("{telemetry_url}", {{ cache: "no-store" }});
+                if (!r.ok) return;
+                const d = await r.json();
+                document.getElementById("gpu-bar").style.width = d.gpu_pct + "%";
+                document.getElementById("gpu-pct").textContent = d.vram_pct_str ?? Math.round(d.gpu_pct) + "%";
+                document.getElementById("ram-bar").style.width = d.ram_pct + "%";
+                document.getElementById("ram-pct").textContent = d.ram_pct_str;
+                document.getElementById("cpu-bar").style.width = d.cpu_pct + "%";
+                document.getElementById("cpu-pct").textContent = d.cpu_pct_str;
+                document.getElementById("disk-val").textContent = d.disk_val;
+                document.getElementById("disk-bar").style.width = d.disk_pct + "%";
+                document.getElementById("disk-pct").textContent = d.disk_pct_str;
+                document.getElementById("net-in").textContent = d.net_in;
+                document.getElementById("net-out").textContent = d.net_out;
+            }} catch (e) {{}}
+        }}
+        setTimeout(refreshHw, 300);
+        setInterval(refreshHw, 2500);
+        </script>
+    </body>
+    </html>
+    """
+    st.iframe(banner_html, height=142)
+
+
+def main() -> None:
+    def _render_home_header() -> None:
+        st.header("Welcome to LLM Eval Lab")
+        st.markdown(
+            "A local, VRAM-safe benchmarking and side-by-side comparison studio for **GGUF**, **Hugging Face**, and **OpenAI-Compatible API** models."
+        )
+
+    render_sidebar(header_fn=_render_home_header)
+
+    gguf_models = discover_gguf_models(BASE_DIR / "models")
+    detected = detect_platform()
+    resolved_plat = detected if st.session_state["platform_choice"] == "auto" else st.session_state["platform_choice"]
+    info = get_installed_info(BASE_DIR / "tools", resolved_plat)
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Local GGUF Models", len(gguf_models))
+    c2.metric("llama.cpp Build", info["tag"] if info else "Not Installed")
+    c3.metric("Data Engine", st.session_state["data_engine"].capitalize())
+    c4.metric("Judge Model", st.session_state["judge_model"])
+
+    st.divider()
+
+    col_left, col_right = st.columns(2)
+    with col_left:
+        st.subheader("⚔️ 1. Side-by-Side A/B Arena")
+        st.markdown(
+            "- Compare any two models (**Base HF vs. Fine-Tuned GGUF**, or **Q6_K vs. Q4_K_M**) on the same prompt.\n"
+            "- Sequential execution ensures zero VRAM contention on single-GPU laptops.\n"
+            "- Inspect latency, token count, throughput (`tok/s`), and optional instant LLM-as-a-Judge verdicts."
+        )
+        if st.button("Open A/B Arena →", type="primary"):
+            st.switch_page("pages/1_Arena.py")
+
+    with col_right:
+        st.subheader("📊 2. Automated Eval & Stress Lab")
+        st.markdown(
+            "- Run multi-dimensional suites: **Dolly Validation**, **Constraint Stress**, and **Hallucination Resistance**.\n"
+            "- Upload custom `.jsonl` or `.csv` test datasets.\n"
+            "- Automatic **ROUGE-1 / ROUGE-L**, deterministic rule checks, and optional **LLM-as-a-Judge** scoring."
+        )
+        if st.button("Open Eval Lab →", type="primary"):
+            # Step-7 cutover (2026-12-21) + rename (2026-12-21): the active Eval
+            # Lab page ships as pages/2_Eval_Lab.py — the `_v2` development suffix
+            # was dropped project-wide. The retired v1 batch runner stays archived
+            # under pages/_archive/ — Streamlit auto-registers every .py directly
+            # inside pages/ as a sidebar entry, so the backup must stay nested
+            # (pages/_archive/README.md).
+            st.switch_page("pages/2_Eval_Lab.py")
+
+    st.divider()
+    st.subheader("Discovered Local Models (`models/`)")
+    if gguf_models:
+        model_rows = [
+            {
+                "File Name": m.name,
+                "Size (GB)": round(m.stat().st_size / (1024**3), 2),
+                "Path": str(m),
+            }
+            for m in gguf_models
+        ]
+        st.dataframe(model_rows, width="stretch", hide_index=True)
+    else:
+        st.info("No `.gguf` files found in `models/`. Place quantized `.gguf` models inside the `models/` directory.")
+
+
+if __name__ == "__main__":
+    main()

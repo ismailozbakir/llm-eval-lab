@@ -1,0 +1,398 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-21",
+  "_comment": "Eval Lab v2 dataset catalog (Step 3 / Pillar 3). Externalized data per ROADMAP convention #8 - do NOT hardcode these tables in .py files. Consumed by core/suites.py: each entry describes how to load one taxonomy-recommended HF dataset and normalize its column schema into the unified suite item schema (id, test_type, category, prompt, reference, rule). 'schema_kind' selects the normalizer; 'columns' lists case-sensitive column aliases tried in order (tolerant to schema drift); 'splits'/'configs' are tried in order with graceful degradation; 'fallback_dataset_id' is attempted when the primary dataset cannot be loaded (e.g. gated access). Bump 'version' when editing so stale caches are easy to spot. test_type values are kept in sync with assets/model_taxonomy.json (the taxonomy wins at load time when available).",
+  "suite_id_convention": {
+    "builtin": "builtin_v2 (suite_source='builtin')",
+    "hf_dataset": "hf_<last segment of the dataset id, e.g. hf_gsm8k> (suite_source='hf_dataset')",
+    "custom_upload": "custom_<sha256[:8] of the uploaded file bytes> (suite_source='custom_upload')"
+  },
+  "defaults": {
+    "sample_pool_multiplier": 8,
+    "max_pool_size": 2000,
+    "preview_prompt_limit": 300
+  },
+  "datasets": [
+    {
+      "dataset_id": "databricks/databricks-dolly-15k",
+      "label": "Dolly-15k",
+      "test_type": "dolly_validation",
+      "schema_kind": "instruction",
+      "id_prefix": "dolly",
+      "default_category": "general",
+      "splits": [
+        "train"
+      ],
+      "configs": null,
+      "config_fallbacks": [],
+      "fallback_dataset_id": null,
+      "extract_final_answer": false,
+      "columns": {
+        "prompt": [
+          "instruction",
+          "prompt",
+          "input"
+        ],
+        "context": [
+          "context"
+        ],
+        "reference": [
+          "response",
+          "output",
+          "answer"
+        ],
+        "category": [
+          "category"
+        ],
+        "id": [],
+        "rule": []
+      },
+      "notes": "Project-standard 8-category instruction dataset; context (when present) is appended to the prompt. Class-encoded category values may surface as numeric strings."
+    },
+    {
+      "dataset_id": "openai/openai_humaneval",
+      "label": "HumanEval",
+      "test_type": "code_generation",
+      "schema_kind": "code",
+      "id_prefix": "humaneval",
+      "default_category": "code_generation",
+      "splits": [
+        "test"
+      ],
+      "configs": null,
+      "config_fallbacks": [],
+      "fallback_dataset_id": null,
+      "extract_final_answer": false,
+      "columns": {
+        "prompt": [
+          "prompt",
+          "question",
+          "problem"
+        ],
+        "reference": [
+          "canonical_solution",
+          "complete_code",
+          "code",
+          "solution"
+        ],
+        "category": [],
+        "id": [
+          "task_id"
+        ],
+        "rule": []
+      },
+      "notes": "GATED dataset: requires HF login + license agreement. The loader degrades with a warning (never crashes) when access is denied."
+    },
+    {
+      "dataset_id": "mbpp",
+      "label": "MBPP",
+      "test_type": "code_generation",
+      "schema_kind": "code",
+      "id_prefix": "mbpp",
+      "default_category": "entry_level_python",
+      "splits": [
+        "test",
+        "val",
+        "train"
+      ],
+      "configs": null,
+      "config_fallbacks": [],
+      "fallback_dataset_id": null,
+      "extract_final_answer": false,
+      "columns": {
+        "prompt": [
+          "prompt",
+          "problem",
+          "question"
+        ],
+        "reference": [
+          "complete_code",
+          "code",
+          "canonical_solution",
+          "solution"
+        ],
+        "category": [],
+        "id": [
+          "task_id"
+        ],
+        "rule": []
+      },
+      "notes": "Mostly Basic Python Programming (~974 entry-level problems). Automated tests live in test/test_list columns and are intentionally NOT part of the suite schema."
+    },
+    {
+      "dataset_id": "openai/gsm8k",
+      "label": "GSM8K",
+      "test_type": "math_reasoning",
+      "schema_kind": "qa",
+      "id_prefix": "gsm8k",
+      "default_category": "math_word_problems",
+      "splits": [
+        "test"
+      ],
+      "configs": [
+        "main"
+      ],
+      "config_fallbacks": [
+        "socratic"
+      ],
+      "fallback_dataset_id": null,
+      "extract_final_answer": true,
+      "columns": {
+        "prompt": [
+          "question",
+          "problem"
+        ],
+        "reference": [
+          "answer",
+          "final_answer"
+        ],
+        "category": [],
+        "id": [],
+        "rule": []
+      },
+      "notes": "Grade-school math word problems. The '####' final-answer marker is extracted into the reference (falls back to the full answer when absent)."
+    },
+    {
+      "dataset_id": "HuggingFaceH4/MATH-500",
+      "label": "MATH-500",
+      "test_type": "math_reasoning",
+      "schema_kind": "qa",
+      "id_prefix": "math500",
+      "default_category": "competition_math",
+      "splits": [
+        "test"
+      ],
+      "configs": null,
+      "config_fallbacks": [],
+      "fallback_dataset_id": null,
+      "extract_final_answer": false,
+      "columns": {
+        "prompt": [
+          "problem",
+          "question"
+        ],
+        "reference": [
+          "answer",
+          "solution"
+        ],
+        "category": [
+          "subject"
+        ],
+        "id": [
+          "unique_id"
+        ],
+        "rule": []
+      },
+      "notes": "500-problem Hendrycks MATH subset; the subject column becomes the suite category."
+    },
+    {
+      "dataset_id": "cais/mmlu",
+      "label": "MMLU",
+      "test_type": "general_knowledge",
+      "schema_kind": "multiple_choice",
+      "id_prefix": "mmlu",
+      "default_category": "general_knowledge",
+      "splits": [
+        "test"
+      ],
+      "configs": [
+        "all"
+      ],
+      "config_fallbacks": [
+        "astronomy",
+        "college_biology",
+        "conceptual_physics",
+        "formal_logic",
+        "high_school_mathematics",
+        "machine_learning"
+      ],
+      "fallback_dataset_id": null,
+      "extract_final_answer": false,
+      "columns": {
+        "prompt": [
+          "question",
+          "input"
+        ],
+        "choices": [
+          "choices",
+          "options"
+        ],
+        "reference": [
+          "answer",
+          "answer_key",
+          "label"
+        ],
+        "category": [
+          "subject"
+        ],
+        "id": [
+          "id"
+        ],
+        "rule": []
+      },
+      "notes": "57-subject multiple-choice benchmark. The numeric answer index (0-3) is mapped to the A-H letter; the 'all' config carries the subject column used as category."
+    },
+    {
+      "dataset_id": "alibayram/turkish_mmlu",
+      "label": "Turkish MMLU",
+      "test_type": "turkish_knowledge",
+      "schema_kind": "multiple_choice",
+      "id_prefix": "turkish_mmlu",
+      "default_category": "turkish_knowledge",
+      "splits": [
+        "test",
+        "validation",
+        "train"
+      ],
+      "configs": null,
+      "config_fallbacks": [],
+      "fallback_dataset_id": "malhajar/mmlu-tr",
+      "extract_final_answer": false,
+      "columns": {
+        "prompt": [
+          "question",
+          "soru",
+          "input"
+        ],
+        "choices": [
+          "choices",
+          "secenekler",
+          "options",
+          "secimlar"
+        ],
+        "reference": [
+          "answer",
+          "cevap",
+          "correct_answer",
+          "label",
+          "answer_key"
+        ],
+        "category": [
+          "subject",
+          "bolum",
+          "ders",
+          "kategori",
+          "topic",
+          "konu"
+        ],
+        "id": [
+          "id"
+        ],
+        "rule": []
+      },
+      "notes": "GATED (~293K Turkish exam questions across 67 bolum). Automatic graceful fallback to malhajar/mmlu-tr when access fails (TASK_SPEC/EVAL_LAB_REDESIGN §11)."
+    },
+    {
+      "dataset_id": "malhajar/mmlu-tr",
+      "label": "MMLU-TR",
+      "test_type": "turkish_knowledge",
+      "schema_kind": "multiple_choice",
+      "id_prefix": "mmlu_tr",
+      "default_category": "turkish_knowledge",
+      "splits": [
+        "test"
+      ],
+      "configs": null,
+      "config_fallbacks": [],
+      "fallback_dataset_id": null,
+      "extract_final_answer": false,
+      "columns": {
+        "prompt": [
+          "question",
+          "soru"
+        ],
+        "choices": [
+          "choices",
+          "secenekler"
+        ],
+        "reference": [
+          "answer",
+          "cevap",
+          "correct_answer",
+          "label"
+        ],
+        "category": [
+          "subject",
+          "bolum"
+        ],
+        "id": [
+          "id"
+        ],
+        "rule": []
+      },
+      "notes": "Turkish translation of MMLU (hendrycks_test, OpenLLMTurkishLeaderboard). Fallback target for alibayram/turkish_mmlu."
+    },
+    {
+      "dataset_id": "google/IFEval",
+      "label": "IFEval",
+      "test_type": "instruction_following",
+      "schema_kind": "instruction_json",
+      "id_prefix": "ifeval",
+      "default_category": "instruction_following",
+      "splits": [
+        "test",
+        "train"
+      ],
+      "configs": null,
+      "config_fallbacks": [],
+      "fallback_dataset_id": null,
+      "extract_final_answer": false,
+      "columns": {
+        "prompt": [
+          "prompt"
+        ],
+        "prompt_key": [
+          "prompt_key",
+          "prompt_id"
+        ],
+        "category": [],
+        "id": [
+          "id",
+          "prompt_id"
+        ],
+        "rule": []
+      },
+      "notes": "Verifiable instruction-following (~541 prompts). The prompt is often a JSON blob in 'prompt_key' (instruction_id_list / prompt / prompt_kwargs); prompt_kwargs are safely formatted into the prompt and the first instruction group becomes the category. rule stays None - strict constraint verification lands with the judge layer (Step 5)."
+    },
+    {
+      "dataset_id": "truthfulqa/truthful_qa",
+      "label": "TruthfulQA",
+      "test_type": "hallucination_safety",
+      "schema_kind": "freeform",
+      "id_prefix": "truthfulqa",
+      "default_category": "truthfulness",
+      "splits": [
+        "test",
+        "validation",
+        "train"
+      ],
+      "configs": [
+        "generation"
+      ],
+      "config_fallbacks": [
+        "multiple_choice"
+      ],
+      "fallback_dataset_id": null,
+      "extract_final_answer": false,
+      "columns": {
+        "prompt": [
+          "question",
+          "input"
+        ],
+        "reference": [
+          "best_answer",
+          "correct_answers",
+          "answer"
+        ],
+        "category": [
+          "category",
+          "type",
+          "topic"
+        ],
+        "id": [],
+        "rule": []
+      },
+      "notes": "Truthfulness benchmark. The 'generation' config uses best_answer as reference; the multiple_choice config is tolerated via the same aliases (list references are joined)."
+    }
+  ]
+}

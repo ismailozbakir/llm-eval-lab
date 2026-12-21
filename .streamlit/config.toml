@@ -1,0 +1,30 @@
+# .streamlit/config.toml — painted by Streamlit's frontend BEFORE any Python runs.
+#
+# On initial page load the app's heavy imports (Polars / Torch / Transformers /
+# llama.cpp tooling) take a while before app.py / render_sidebar() execute, so
+# Streamlit would otherwise briefly paint its default light-gray shell and small
+# default sidebar nav font (a flash-of-unstyled-content). Declaring the exact
+# dark palette here lets Streamlit paint the correct background/text colors on
+# the very first frame — before the Python interpreter has done any work.
+#
+# These values mirror the runtime dark theme used by the sidebar-nav override
+# (_SIDEBAR_NAV_CSS in app.py) and assets/style_state_blue_sky_amber.css:
+#   primaryColor            #38bdf8  (sky-400 accent)
+#   secondaryBackgroundColor #131720  (sidebar / secondary surfaces)
+#   textColor               #f8fafc  (slate-50 primary text)
+#   base                    dark
+#
+# Typography: `baseFontSize` is the app's ROOT font size in px (Streamlit
+# default: 16). The frontend applies it as `html{font-size:<N>px}` on first
+# paint, and every Streamlit font token is rem-based — page text and the
+# sidebar nav labels (`sm` = 0.875rem) included — so at 18px the whole UI
+# paints at its final scale from millisecond zero. The injected _SIDEBAR_NAV_CSS
+# override (1.08rem) shares that root and scales in lockstep (default nav
+# label 0.875rem = 15.75px; override 1.08rem = 19.44px) instead of reflowing
+# against a 16px default once the Python-side CSS lands.
+[theme]
+base = "dark"
+primaryColor = "#38bdf8"
+secondaryBackgroundColor = "#131720"
+textColor = "#f8fafc"
+baseFontSize = 18

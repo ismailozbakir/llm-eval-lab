@@ -1,0 +1,476 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-21",
+  "_comment": "Unified chat-capable model filter rules (ROADMAP convention #8 - data lives OUTSIDE code; never hardcode these lists in .py). Consumed by core/model_filter.py to classify models across ALL THREE sources: OpenAI-compatible API ids (/v1/models), Hugging Face repo ids / local paths (config.json architectures + model_type + pipeline_tag, offline from the local HF cache) and local GGUF files (filename + GGUF header general.architecture). DEFAULT IS KEEP: only models with positive non-chat evidence are hidden. Multimodal chat/VLM families (Qwen-VL, LLaVA, Gemma-3, InternVL, MiniCPM-V, Pixtral...) are explicitly kept - they DO generate chat text. Pattern 'mode': 'substring' = case-insensitive substring match on the lowercased identifier; 'token' = exact match of a token after splitting on - _ / : . and whitespace (short/ambiguous patterns like 'sam', 'clip', 'e5' must be tokens to avoid false positives). Bump 'version' when editing.",
+  "ui": {
+    "_comment": "UI strings live here (convention #8: no UI label tables in .py). {chat}/{hidden}/{total}/{chat_word}/{model}/{category} are format placeholders.",
+    "toggle_label_en": "💬 Chat-only models",
+    "toggle_label_tr": "💬 Sadece sohbet modelleri",
+    "toggle_help_en": "Hides models that cannot generate chat text: embeddings, rerankers, speech/ASR/TTS, image/video diffusion, pure-vision, OCR and reward models. Multimodal chat models (Qwen-VL, LLaVA, Gemma-3, InternVL...) stay visible. Rules live in assets/chat_model_filter.json.",
+    "toggle_help_tr": "Sohbet metni üretemeyen modelleri gizler: embedding, reranker, konuşma/ASR/TTS, görüntü/video diffusion, salt-görüntü, OCR ve reward modelleri. Çok modlu sohbet modelleri (Qwen-VL, LLaVA, Gemma-3, InternVL...) görünür kalır. Kurallar assets/chat_model_filter.json içindedir.",
+    "caption_en": "{chat} chat {chat_word} · {hidden} non-chat hidden",
+    "caption_tr": "{chat} sohbet modeli · {hidden} sohbet dışı gizlendi",
+    "all_hidden_en": "All {total} discovered models are non-chat — turn the 💬 filter off to show them.",
+    "all_hidden_tr": "Bulunan {total} modelin tamamı sohbet dışı — 💬 filtreyi kapatınca hepsi görünür.",
+    "non_chat_typed_en": "⚠️ `{model}` looks like a non-chat model ({category}) — blocked by the chat-only filter. Turn the filter off to select it anyway.",
+    "non_chat_typed_tr": "⚠️ `{model}` sohbet dışı bir model gibi görünüyor ({category}) — chat-only filtresi engelledi. Yine de seçmek için filtreyi kapatın."
+  },
+  "keep_name_patterns": [
+    {
+      "pattern": "llava",
+      "mode": "substring",
+      "family": "llava",
+      "note": "LLaVA / LLaVA-NeXT / LLaVA-OCR: vision chat models."
+    },
+    {
+      "pattern": "internvl",
+      "mode": "substring",
+      "family": "internvl",
+      "note": "InternVL / InternVL2.x / InternVL3 chat models."
+    },
+    {
+      "pattern": "minicpm-v",
+      "mode": "substring",
+      "family": "minicpm-v",
+      "note": "MiniCPM-V / MiniCPM-V-2.6 vision chat."
+    },
+    {
+      "pattern": "minicpmv",
+      "mode": "substring",
+      "family": "minicpm-v",
+      "note": "MiniCPMV (no-hyphen spelling)."
+    },
+    {
+      "pattern": "pixtral",
+      "mode": "substring",
+      "family": "pixtral",
+      "note": "Mistral Pixtral vision chat."
+    },
+    {
+      "pattern": "qwen-vl",
+      "mode": "substring",
+      "family": "qwen-vl",
+      "note": "Qwen-VL family."
+    },
+    {
+      "pattern": "qwen2-vl",
+      "mode": "substring",
+      "family": "qwen-vl",
+      "note": "Qwen2-VL family."
+    },
+    {
+      "pattern": "qwen2.5-vl",
+      "mode": "substring",
+      "family": "qwen-vl",
+      "note": "Qwen2.5-VL family."
+    },
+    {
+      "pattern": "qwen3-vl",
+      "mode": "substring",
+      "family": "qwen-vl",
+      "note": "Qwen3-VL family."
+    },
+    {
+      "pattern": "qwen2_5_vl",
+      "mode": "substring",
+      "family": "qwen-vl",
+      "note": "Underscore spelling (config/HF ids)."
+    },
+    {
+      "pattern": "qwen3_vl",
+      "mode": "substring",
+      "family": "qwen-vl",
+      "note": "Underscore spelling (config/HF ids)."
+    },
+    {
+      "pattern": "gemma-3",
+      "mode": "substring",
+      "family": "gemma-3",
+      "note": "Gemma-3 / Gemma-3n: natively multimodal chat."
+    },
+    {
+      "pattern": "gemma3",
+      "mode": "substring",
+      "family": "gemma-3",
+      "note": "No-hyphen spelling (GGUF/HF ids)."
+    },
+    {
+      "pattern": "paligemma",
+      "mode": "substring",
+      "family": "paligemma",
+      "note": "PaliGemma vision-language chat."
+    },
+    {
+      "pattern": "vlm",
+      "mode": "token",
+      "family": "vlm",
+      "note": "Explicit VLM markers in ids."
+    }
+  ],
+  "non_chat_name_patterns": [
+    {
+      "pattern": "text-embedding",
+      "mode": "substring",
+      "category": "embedding",
+      "note": "OpenAI text-embedding-*."
+    },
+    {
+      "pattern": "embed",
+      "mode": "substring",
+      "category": "embedding",
+      "note": "Covers embed/embedding/embeds (nomic-embed-text, mxbai-embed-large, qwen3-embedding, arctic-embed...)."
+    },
+    {
+      "pattern": "bge-",
+      "mode": "substring",
+      "category": "embedding",
+      "note": "BAAI bge-* embeddings/rerankers."
+    },
+    {
+      "pattern": "bge",
+      "mode": "token",
+      "category": "embedding",
+      "note": "bge-m3 / bge-en-icl (no trailing hyphen)."
+    },
+    {
+      "pattern": "e5",
+      "mode": "token",
+      "category": "embedding",
+      "note": "intfloat/e5-*, e5-mistral-*."
+    },
+    {
+      "pattern": "nomic-embed",
+      "mode": "substring",
+      "category": "embedding",
+      "note": "Explicit per spec."
+    },
+    {
+      "pattern": "mxbai-embed",
+      "mode": "substring",
+      "category": "embedding",
+      "note": "Explicit per spec."
+    },
+    {
+      "pattern": "minilm",
+      "mode": "substring",
+      "category": "embedding",
+      "note": "all-MiniLM-* sentence embeddings."
+    },
+    {
+      "pattern": "mpnet",
+      "mode": "substring",
+      "category": "embedding",
+      "note": "all-mpnet-* sentence embeddings."
+    },
+    {
+      "pattern": "arctic-embed",
+      "mode": "substring",
+      "category": "embedding",
+      "note": "Snowflake arctic-embed-*."
+    },
+    {
+      "pattern": "rerank",
+      "mode": "substring",
+      "category": "reranker",
+      "note": "bge-reranker-*, cohere rerank-*, mxbai-rerank-*."
+    },
+    {
+      "pattern": "cross-encoder",
+      "mode": "substring",
+      "category": "reranker",
+      "note": "Cross-encoder rerankers."
+    },
+    {
+      "pattern": "whisper",
+      "mode": "substring",
+      "category": "audio",
+      "note": "ASR (openai/whisper-*, whisper-large-v3 GGUF)."
+    },
+    {
+      "pattern": "tts",
+      "mode": "substring",
+      "category": "audio",
+      "note": "TTS (tts-1, xtts, f5-tts, parler-tts...)."
+    },
+    {
+      "pattern": "kokoro",
+      "mode": "substring",
+      "category": "audio",
+      "note": "Kokoro-82M TTS."
+    },
+    {
+      "pattern": "bark",
+      "mode": "token",
+      "category": "audio",
+      "note": "Suno bark (token-safe)."
+    },
+    {
+      "pattern": "parler",
+      "mode": "substring",
+      "category": "audio",
+      "note": "Parler-TTS."
+    },
+    {
+      "pattern": "wav2vec",
+      "mode": "substring",
+      "category": "audio",
+      "note": "wav2vec2 ASR."
+    },
+    {
+      "pattern": "vits",
+      "mode": "token",
+      "category": "audio",
+      "note": "VITS TTS models."
+    },
+    {
+      "pattern": "flux",
+      "mode": "substring",
+      "category": "vision",
+      "note": "FLUX.1-* diffusion (black-forest-labs)."
+    },
+    {
+      "pattern": "stable-diffusion",
+      "mode": "substring",
+      "category": "diffusion",
+      "note": "Stable Diffusion SD1.5/SD2/SD3 families."
+    },
+    {
+      "pattern": "diffusion",
+      "mode": "token",
+      "category": "diffusion",
+      "note": "Space/no-hyphen spellings."
+    },
+    {
+      "pattern": "sdxl",
+      "mode": "substring",
+      "category": "diffusion",
+      "note": "SDXL."
+    },
+    {
+      "pattern": "sd3",
+      "mode": "token",
+      "category": "diffusion",
+      "note": "SD3 / sd3.5-*."
+    },
+    {
+      "pattern": "yolo",
+      "mode": "substring",
+      "category": "vision",
+      "note": "YOLO object detection."
+    },
+    {
+      "pattern": "clip",
+      "mode": "token",
+      "category": "vision",
+      "note": "CLIP image-text embeddings (token-safe)."
+    },
+    {
+      "pattern": "siglip",
+      "mode": "substring",
+      "category": "vision",
+      "note": "SigLIP embeddings."
+    },
+    {
+      "pattern": "sam",
+      "mode": "token",
+      "category": "vision",
+      "note": "SAM segmentation (token-safe: never matches 'sama'/'samwise')."
+    },
+    {
+      "pattern": "sam2",
+      "mode": "token",
+      "category": "vision",
+      "note": "SAM2."
+    },
+    {
+      "pattern": "segment-anything",
+      "mode": "substring",
+      "category": "vision",
+      "note": "SAM spelled out."
+    },
+    {
+      "pattern": "got-ocr",
+      "mode": "substring",
+      "category": "ocr",
+      "note": "GOT-OCR2.0."
+    },
+    {
+      "pattern": "ocr",
+      "mode": "token",
+      "category": "ocr",
+      "note": "dots.ocr / *-ocr ids (token-safe)."
+    },
+    {
+      "pattern": "trocr",
+      "mode": "substring",
+      "category": "ocr",
+      "note": "TrOCR."
+    },
+    {
+      "pattern": "dall-e",
+      "mode": "substring",
+      "category": "diffusion",
+      "note": "OpenAI DALL-E image generation."
+    },
+    {
+      "pattern": "dalle",
+      "mode": "substring",
+      "category": "diffusion",
+      "note": "dalle* spellings."
+    },
+    {
+      "pattern": "reward",
+      "mode": "substring",
+      "category": "reward",
+      "note": "Reward models (RLHF judges-as-weights)."
+    }
+  ],
+  "gguf_aux_patterns": [
+    {
+      "pattern": "mmproj",
+      "mode": "substring",
+      "note": "Vision projector sidecar (never a standalone model). Mirrors core.runner._AUX_GGUF_HINTS."
+    },
+    {
+      "pattern": "dflash",
+      "mode": "substring",
+      "note": "Draft-flash sidecar."
+    },
+    {
+      "pattern": "projector",
+      "mode": "substring",
+      "note": "Vision projector sidecar."
+    },
+    {
+      "pattern": "draft",
+      "mode": "substring",
+      "note": "Speculative-decoding draft model."
+    },
+    {
+      "pattern": "assistant",
+      "mode": "substring",
+      "note": "Draft 'assistant' model (Arena _resolve_gguf_filename already skips these)."
+    }
+  ],
+  "non_chat_gguf_architectures": [
+    "bert",
+    "nomic-bert",
+    "jina-bert-v2",
+    "roberta",
+    "xlm-roberta",
+    "electra",
+    "whisper",
+    "wav2vec2",
+    "clip",
+    "siglip",
+    "sam",
+    "t5encoder",
+    "mamba-embed"
+  ],
+  "non_chat_hf_model_types": [
+    "bert",
+    "roberta",
+    "xlm-roberta",
+    "xlm",
+    "electra",
+    "deberta",
+    "deberta-v2",
+    "deberta-v3",
+    "distilbert",
+    "albert",
+    "mpnet",
+    "nomic-bert",
+    "jina-bert-v2",
+    "clip",
+    "siglip",
+    "whisper",
+    "wav2vec",
+    "wav2vec2",
+    "hubert",
+    "vits",
+    "sam",
+    "vit",
+    "swin",
+    "detr",
+    "trocr",
+    "t5encoder",
+    "mamba-embed"
+  ],
+  "non_chat_hf_architectures": [
+    "BertModel",
+    "BertForMaskedLM",
+    "BertForSequenceClassification",
+    "BertForQuestionAnswering",
+    "BertForTokenClassification",
+    "RobertaModel",
+    "RobertaForMaskedLM",
+    "RobertaForSequenceClassification",
+    "RobertaForQuestionAnswering",
+    "XLMRobertaModel",
+    "XLMRobertaForMaskedLM",
+    "XLMRobertaForSequenceClassification",
+    "ElectraModel",
+    "DebertaModel",
+    "DebertaV2Model",
+    "DistilBertModel",
+    "ALBertModel",
+    "MPNetModel",
+    "NomicBertModel",
+    "WhisperForConditionalGeneration",
+    "CLIPModel",
+    "CLIPTextModel",
+    "SiglipModel",
+    "SiglipTextModel",
+    "SAM",
+    "SamModel",
+    "ViTModel",
+    "SwinModel",
+    "Wav2Vec2Model",
+    "Wav2Vec2ForCTC",
+    "VitsModel",
+    "AutoModelForSequenceClassification",
+    "AutoModelForTokenClassification",
+    "AutoModelForQuestionAnswering",
+    "TrOCRForCausalLM"
+  ],
+  "non_chat_hf_arch_suffixes": [
+    "forsequenceclassification",
+    "fortokenclassification",
+    "forquestionanswering"
+  ],
+  "chat_hf_architectures": [
+    "InternVLChatModel",
+    "MiniCPMV",
+    "Qwen2VLForConditionalGeneration",
+    "Qwen2_5_VLForConditionalGeneration",
+    "Qwen3VLForConditionalGeneration",
+    "Gemma3ForConditionalGeneration",
+    "PaliGemmaForConditionalGeneration"
+  ],
+  "chat_hf_arch_suffixes": [
+    "forcausallm",
+    "forconditionalgeneration",
+    "seq2seqlm"
+  ],
+  "chat_hf_arch_substrings": [
+    "lmheadmodel"
+  ],
+  "non_chat_pipeline_tags": [
+    "feature-extraction",
+    "sentence-similarity",
+    "automatic-speech-recognition",
+    "text-to-speech",
+    "text-to-image",
+    "text-to-video",
+    "image-classification",
+    "object-detection",
+    "zero-shot-classification",
+    "image-segmentation",
+    "depth-estimation",
+    "audio-classification"
+  ],
+  "chat_pipeline_tags": [
+    "text-generation",
+    "text2text-generation"
+  ]
+}
