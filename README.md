@@ -102,18 +102,37 @@ Battle any two models on your own hardware — with blind LLM-as-a-Judge verdict
 
 ## 🚀 Installation & Quick Start
 
-**Prerequisites:** [git](https://git-scm.com/) and [uv](https://docs.astral.sh/uv/) — `uv sync` provisions Python 3.12 automatically on all three platforms.
+**Prerequisites:** [git](https://git-scm.com) and [uv](https://astral.sh) (`pip install uv` if not already installed) — `uv sync` provisions Python 3.12 automatically on all three platforms.
+
+### macOS & Linux
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/<your-username>/llm-eval-lab.git
+git clone https://github.com
 cd llm-eval-lab
 
 # 2. Deterministic install (creates .venv from the committed uv.lock)
 uv sync
 
 # 3. Optional: configure cloud API keys
-cp .env.example .env          # Windows (PowerShell): Copy-Item .env.example .env
+cp .env.example .env
+
+# 4. Launch the studio
+uv run streamlit run app.py
+```
+
+### Windows (PowerShell)
+
+```powershell
+# 1. Clone the repository
+git clone https://github.com/ismailozbakir/llm-eval-lab.git
+cd llm-eval-lab
+
+# 2. Deterministic install (creates .venv from the committed uv.lock)
+uv sync
+
+# 3. Optional: configure cloud API keys
+Copy-Item .env.example .env
 
 # 4. Launch the studio
 uv run streamlit run app.py
