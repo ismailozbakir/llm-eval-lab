@@ -134,8 +134,12 @@ st.markdown(_SIDEBAR_NAV_CSS, unsafe_allow_html=True)
 # ONLY st.metric usage (Arena's centered judge scorecards live on another
 # page and keep the theme look) — and carry one extra ancestor testid, so
 # they outrun the theme's !important rules regardless of <style> order.
-# Value font 1.35rem (~24px at baseFontSize=18) vs the theme's 1.05rem label:
-# balanced and comfortably smaller than Streamlit's default metric value.
+# Value font 1.05rem with EXPLICIT wrapping (2026-12-22 overlap fix): the old
+# 1.35rem value relied on Streamlit's default ``white-space: nowrap``, so a
+# multi-word specialty ("Instruction Following") overflowed its narrow column
+# and collided with the adjacent Confidence cell ("Instruction Followin55%"
+# in the 2-column A/B layout). ``white-space: normal`` + ``word-break:
+# break-word`` let the value wrap cleanly at the column edge instead.
 st.markdown(
     """<style>
 [data-testid="stHorizontalBlock"] [data-testid="stMetric"] {
@@ -149,10 +153,11 @@ st.markdown(
     text-align: left !important;
 }
 [data-testid="stHorizontalBlock"] [data-testid="stMetricValue"] {
-    font-size: 1.35rem !important;
+    font-size: 1.05rem !important;
     font-weight: 600 !important;
-    line-height: 1.3 !important;
-    overflow-wrap: anywhere !important;
+    line-height: 1.2 !important;
+    white-space: normal !important;
+    word-break: break-word !important;
 }
 </style>""",
     unsafe_allow_html=True,
@@ -390,15 +395,54 @@ def _judge_config_from_picker(picker: dict) -> ej.JudgeConfig | None:
 
 
 # --- Model-aware profiler card (Pillar 2) -------------------------------------------
+def _canonical_model_key(model_id: str) -> str:
+    """Canonical ``.cache/model_profiles.json`` key for one model id.
+
+    SINGLE source of truth for "which key does this model live under". A local
+    GGUF file — full Windows/POSIX path (``C:\...\models\KTS-Bilge-9B-
+    Sohbet-Q8_0.gguf``), relative path (``models/X.gguf``) or bare file name —
+    canonicalizes to its FILE NAME: that is the key ``mp.profile_model`` /
+    ``mp.cache_profile`` store a GGUF profile under AND the key
+    ``_render_profiler_section`` -> ``_profile_spec`` reads back on rerun.
+    HF repo ids / endpoint model names never end in ``.gguf``
+    (``mp.is_hf_repo_id`` excludes ``.gguf`` ids from the Hub treatment), so
+    they pass through UNCHANGED — canonicalizing can never rewrite an
+    ``org/model`` id.
+
+    Root-cause fix (2026-12-22): a full-path ``spec_b`` flowing into the
+    Tier-2 chain un-normalized cached the Model B analysis under
+    ``C:\...\X.gguf`` while the profiler section read ``X.gguf`` — the two
+    keys never met and Model B's Tier-2 card never rendered. Every leg that
+    turns a spec/target id into a cache key goes through this helper.
+    """
+    s = str(model_id or "").strip()
+    if not s or not s.lower().endswith(".gguf"):
+        return s
+    # Separator-agnostic tail extraction (works for Windows backslash paths on
+    # ANY platform — ``Path(...).name`` alone is platform-bound).
+    tail = s.replace("\\", "/").rstrip("/")
+    name = tail.rsplit("/", 1)[-1].strip()
+    return name or s
+
+
 def _profile_target(spec: dict | None) -> tuple[str, str | None]:
-    """(model_id, gguf_path) for Tier-1 profiling of one ``model_selector`` spec."""
+    """(model_id, gguf_path) for Tier-1 profiling of one ``model_selector`` spec.
+
+    ANY local-GGUF value profiles under the CANONICAL FILE-NAME key
+    (``_canonical_model_key``) WITH the GGUF header evidence from the full
+    path: the "Local GGUF (models/)" selector (``type == "gguf"``, full-path
+    ``value``) AND a full/relative ``.gguf`` path typed into the "Hugging Face
+    ID / Path" field (``type == "hf"``). The same file therefore always
+    resolves to ONE cache entry no matter which selector mode produced the
+    spec — and the Tier-2 chain (same helper) can never drift from it.
+    """
     if not isinstance(spec, dict):
         return "", None
     value = str(spec.get("value") or "").strip()
     if not value:
         return "", None
-    if str(spec.get("type") or "") == "gguf":
-        return Path(value).name, value  # profile by file name + GGUF header evidence
+    if str(spec.get("type") or "") == "gguf" or value.lower().endswith(".gguf"):
+        return _canonical_model_key(value), value  # canonical file name + header evidence
     return value, None
 
 
@@ -798,8 +842,9 @@ def _tier2_judge_target(slot: str) -> dict | None:
 # already be on screen) — with ONE shared judge picker (``_TIER2_JUDGE_SLOT``)
 # and ONE trigger whose label follows the target count. Each column keeps its
 # OWN cached-card expander, so the header + "Target model:" footer attribution
-# stays per-model. The metrics CSS override at the module top (left-aligned
-# 1.35rem values) keeps applying because it is scoped to ``stHorizontalBlock``.
+# stays per-model. The metrics CSS override at the module top (left-aligned,
+# wrapping 1.05rem values) keeps applying because it is scoped to
+# ``stHorizontalBlock``.
 _PROFILER_HEADLINE = "#### 🧭 Model Profile — Tier 1 (Polars taxonomy, offline)"
 _PROFILER_MERGED_HEADLINE = "#### 📦 Recommended HF datasets — Model Profile Tier 1 (merged)"
 
@@ -946,10 +991,18 @@ def _tier2_targets(model_id_a: str, model_id_b: str, *, is_ab: bool) -> list[dic
     ``single`` mode yields at most ONE target and ``ab`` mode at most TWO — the
     trigger reads ``✨ Analyze Both Models with LLM`` and both models are
     analyzed sequentially (A first — the worker mirrors the benchmark's order).
+
+    Cache-key canonicalization (2026-12-22 fix): every target id passes through
+    :func:`_canonical_model_key`, so a full local-GGUF path
+    (``C:\...\models\KTS-...-Q8_0.gguf``) becomes the FILE NAME — the exact
+    key ``_render_profiler_section`` -> ``_profile_spec`` reads on rerun. The
+    worker's ``analyze_and_cache`` / ``cache_profile`` write and the profiler
+    section's read can never drift apart again (the old full-path-vs-filename
+    mismatch silently orphaned Model B's Tier-2 card).
     """
-    ids = [str(model_id_a or "").strip()]
+    ids = [_canonical_model_key(model_id_a)]
     if is_ab:
-        ids.append(str(model_id_b or "").strip())
+        ids.append(_canonical_model_key(model_id_b))
     return [{"model_id": mid} for mid in ids if mid]
 
 
@@ -993,16 +1046,40 @@ def _tier2_file_facts(model_id: str) -> dict[str, str]:
     return {"quant": quant, "size_hint": size_hint}
 
 
+def _tier2_gguf_path_for(model_id: str) -> str | None:
+    """On-disk GGUF file for one target id (None when there is no such file).
+
+    Target ids are canonical FILE NAMES, so the file is looked up under the
+    project ``models/`` dir; an id that is itself an existing path (absolute or
+    relative — e.g. a target built before canonicalization) resolves directly.
+    Missing/unreadable locations degrade to None (the profiler logs a warning
+    and skips header evidence — never raises).
+    """
+    mid = str(model_id or "").strip()
+    if not mid:
+        return None
+    try:
+        direct = Path(mid)
+        if direct.is_file():
+            return str(direct)
+        candidate = BASE_DIR / "models" / Path(mid).name
+        return str(candidate) if candidate.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
 def _tier2_profile_for(model_id: str) -> dict:
     """Tier-1 profile for one Tier-2 target — cache FIRST, recompute only on a miss.
 
     Cache-first is a correctness rule, not an optimization: the profiler section
     profiled a local GGUF file WITH its header evidence (``gguf_path`` ->
     ``gguf_info``), while a bare ``mp.profile_model(<file name>)`` recompute
-    would drop that evidence and OVERWRITE the richer cached entry. A miss
-    recomputes offline (``allow_network=False`` default). Never raises
-    (convention #8) — an unusable profile degrades to ``{}`` and the synthetic
-    card simply carries fewer details.
+    would drop that evidence and OVERWRITE the richer cached entry. The miss
+    path therefore re-resolves the GGUF file (:func:`_tier2_gguf_path_for`) and
+    recomputes WITH the header evidence too — offline (``allow_network=False``
+    default) and never losing ``gguf_info``. Never raises (convention #8) — an
+    unusable profile degrades to ``{}`` and the synthetic card simply carries
+    fewer details.
     """
     mid = str(model_id or "").strip()
     if not mid:
@@ -1011,7 +1088,7 @@ def _tier2_profile_for(model_id: str) -> dict:
         cached = mp.get_cached_profile(mid)
         if isinstance(cached, dict) and cached:
             return cached
-        fresh = mp.profile_model(mid)
+        fresh = mp.profile_model(mid, gguf_path=_tier2_gguf_path_for(mid))
         return fresh if isinstance(fresh, dict) else {}
     except Exception:
         return {}
@@ -1192,10 +1269,18 @@ def _tier2_worker(state: dict, ctx: dict) -> None:
         state["current_label"] = label
 
     try:
-        for tgt in targets:
-            model_id = str((tgt or {}).get("model_id") or "").strip()
-            label = str((tgt or {}).get("label") or model_id or "?")
+        for idx, tgt in enumerate(targets, start=1):
+            # Defensive canonicalization: targets normally arrive canonical from
+            # ``_tier2_targets``, but a full-path id here would cache the
+            # analysis under the PATH while the profiler section reads the FILE
+            # NAME — the Model B Tier-2 card would never render (2026-12-22
+            # root-cause fix).
+            model_id = _canonical_model_key((tgt or {}).get("model_id"))
+            label = str((tgt or {}).get("label") or model_id or f"target #{idx}")
             if not model_id:
+                # Never fail SILENTLY: an unusable target is surfaced as a note
+                # (rendered below the Tier-2 panel via ``eval2_tier2_notes``).
+                notes.append(f"{label}: empty model id — skipped")
                 continue
             # ⏹️ gate BETWEEN models: a cancel lands BEFORE the next model's
             # fetch/judge call — the completed models stay cached on disk.
@@ -1453,10 +1538,13 @@ def _render_tier2_panel(targets: list[dict]) -> None:
             "Model B in ``ab`` mode) above; every source works (HF repo id, local "
             "GGUF, OpenAI-compatible endpoint)."
         )
+        _render_tier2_notes()
         return
     judge = _tier2_judge_target(_TIER2_JUDGE_SLOT)
     if judge is None:
-        return  # _tier2_judge_target already rendered the missing-config caption
+        # _tier2_judge_target already rendered the missing-config caption.
+        _render_tier2_notes()  # a previous job's failure notes must still surface
+        return
     n = len(targets)
     names = ", ".join(f"`{t.get('model_id')}`" for t in targets)
     if st.button(
@@ -1476,6 +1564,30 @@ def _render_tier2_panel(targets: list[dict]) -> None:
         ),
     ):
         _start_tier2_job(targets, judge)
+    _render_tier2_notes()  # below the panel: the finalize contract's render side
+
+
+def _render_tier2_notes() -> None:
+    """Surface the worker's per-model failure/skip notes BELOW the Tier-2 panel.
+
+    ``_finalize_tier2`` parks the notes in ``eval2_tier2_notes`` and flashes
+    "notes below" — this is the render side of that contract. The key used to
+    be written but NEVER read, so a failed or skipped model (e.g. a local GGUF
+    Model B whose judge call errored) vanished silently while the panel claimed
+    success. One localized ``st.warning`` per note, consumed on render (the
+    app's flash pattern — the top ``eval2_error_msg`` banner still carries the
+    truncated copy).
+    """
+    notes = st.session_state.get("eval2_tier2_notes")
+    if not isinstance(notes, list) or not notes:
+        return
+    st.session_state["eval2_tier2_notes"] = None  # consume once
+    tr = _active_ui_lang() == "tr"
+    head = "⚠️ Tier-2 analizi" if tr else "⚠️ Tier-2 analysis"
+    for note in notes:
+        note = " ".join(str(note or "").split())
+        if note:
+            st.warning(f"{head} — {note}")
 
 
 def _render_profiler_section(

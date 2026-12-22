@@ -87,7 +87,7 @@ load_dotenv(ENV_FILE, override=True)
 # PackageNotFoundError in normal dev/CI runs — the fallback constant keeps the
 # sidebar version caption honest without requiring an editable install. Bump
 # APP_VERSION_FALLBACK together with pyproject.toml on every release.
-APP_VERSION_FALLBACK = "0.3.0"
+APP_VERSION_FALLBACK = "0.3.1"
 
 
 def get_app_version() -> str:

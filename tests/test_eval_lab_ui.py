@@ -14,7 +14,13 @@ visibility + local-GGUF Tier-2 parity fix (2026-12-22: the Tier-1 Model A/B
 cards render BEFORE the blocking Tier-2 panel while ``eval2_tier2_state`` is
 active; an HF Model A + local ``.gguf`` Model B yield TWO targets — the Hub
 README for A, the synthetic Tier-1 card for B; a failed README fetch degrades
-to the synthetic card, never to a "fetch failed" note).
+to the synthetic card, never to a "fetch failed" note) and the full-path
+local-GGUF Model B cache-key regression (2026-12-22: a full-path ``spec_b``
+canonicalizes to the FILE-NAME key through ``_tier2_targets`` →
+``_tier2_worker`` → ``mp.analyze_and_cache`` → ``mp.cache_profile`` so the
+Tier-2 expander renders inside ``col_b`` on rerun, and worker failure/skip
+notes render below the Tier-2 panel instead of vanishing into the never-read
+``eval2_tier2_notes`` key).
 
 Fully offline and hermetic:
 
@@ -29,6 +35,7 @@ Fully offline and hermetic:
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -648,7 +655,7 @@ def _load_page_module():
 
 
 class _FakeSession:
-    """Minimal ``st.session_state`` stand-in (dict ``get``/``in`` semantics only)."""
+    """Minimal ``st.session_state`` stand-in (dict ``get``/``in``/``[]=`` semantics)."""
 
     def __init__(self, state: dict):
         self._state = dict(state)
@@ -658,6 +665,9 @@ class _FakeSession:
 
     def __contains__(self, key):
         return key in self._state
+
+    def __setitem__(self, key, value):
+        self._state[key] = value
 
 
 class _FakeSt:
@@ -1471,6 +1481,350 @@ def test_tier2_worker_readme_fetch_failure_falls_back_to_synthetic_card(
     assert hf_model in mp.load_profile_cache(profile_cache_file)
     # The soft-failure still leaves a debuggable trace (logging, not UI notes).
     assert any("README fetch failed" in r.getMessage() for r in caplog.records)
+
+
+# --- Local-GGUF Model B full-path cache-key regression (2026-12-22 task) -------------------
+# The bug: ``model_selector`` hands a Local GGUF pick to the profiler section as a
+# FULL-PATH spec value (``C:\...\models\KTS-Bilge-9B-Sohbet-Q8_0.gguf``), while the
+# profile cache is keyed by FILE NAME — the key ``_render_profiler_section`` ->
+# ``_profile_spec`` reads back on rerun. If any leg of ``_tier2_targets`` ->
+# ``_tier2_worker`` -> ``mp.analyze_and_cache`` -> ``mp.cache_profile`` used the
+# raw path (or ``spec_b.label``) as the cache key, Model B's Tier-2 analysis
+# landed under a key nothing ever reads — the ``🧠 Tier-2 LLM model-card analysis
+# — KTS-Bilge-9B-Sohbet-Q8_0.gguf`` expander never rendered inside ``col_b`` and
+# any worker failure/skip vanished silently (``eval2_tier2_notes`` was written
+# but NEVER rendered). The fix canonicalizes every id through
+# ``_canonical_model_key`` (file name for local GGUF, untouched for HF ids) and
+# renders the notes below the Tier-2 panel. These tests pin the whole chain
+# end to end, offline.
+
+_GGUF_B = "KTS-Bilge-9B-Sohbet-Q8_0.gguf"  # the exact file from the issue
+
+
+class _ColumnAwareSt:
+    """Render-recording ``st`` stand-in that attributes each element call to the
+    INNERMOST open column (``with col_b:`` blocks).
+
+    The flat ``_RecordingSt`` above cannot tell WHICH column a Tier-2 expander
+    landed in — the issue's contract is precisely "the Model B card renders
+    inside ``col_b``", so this recorder tags every event with the column id
+    (``None`` = outside any column) and keeps the column objects so a test can
+    address ``col_a``/``col_b`` directly. Unknown element calls degrade to
+    no-ops (convention #8); ``radio`` drives the Tier-2 judge picker to "cloud"
+    WITHOUT an API key (the panel exits at the missing-config caption — no
+    worker is ever launched by these renders).
+    """
+
+    def __init__(self, state: dict | None = None):
+        self.events: list[tuple[str | None, str, str]] = []  # (column id, kind, text)
+        self.session_state = _FakeSession(state or {})
+        self.column_calls: list[list] = []
+        self._stack: list[str] = []
+        self._counter = 0
+
+    def _new_column(self):
+        self._counter += 1
+        cid = f"col{self._counter}"
+        outer = self
+
+        class _Col:
+            def __enter__(self):
+                outer._stack.append(cid)
+                return self
+
+            def __exit__(self, *exc) -> bool:
+                outer._stack.pop()
+                return False
+
+            def metric(self, label, value, **kwargs) -> None:
+                outer.events.append((cid, "metric", f"{label}={value}"))
+
+        col = _Col()
+        col.cid = cid
+        return col
+
+    def _rec(self, kind: str, text: str) -> None:
+        self.events.append((self._stack[-1] if self._stack else None, kind, str(text)))
+
+    def markdown(self, body, **kwargs) -> None:
+        self._rec("markdown", body)
+
+    def caption(self, body, **kwargs) -> None:
+        self._rec("caption", body)
+
+    def warning(self, msg, **kwargs) -> None:
+        self._rec("warning", msg)
+
+    def columns(self, spec, **kwargs) -> list:
+        n = int(spec) if isinstance(spec, int) else len(spec)
+        cols = [self._new_column() for _ in range(n)]
+        self.column_calls.append(cols)
+        return cols
+
+    def button(self, label, **kwargs) -> bool:
+        self._rec("button", label)
+        return False  # the trigger is NEVER clicked in these renders
+
+    def expander(self, label, **kwargs):
+        self._rec("expander", label)
+        return nullcontext()
+
+    def radio(self, label, options=None, **kwargs):
+        if options and "cloud" in options:
+            return "cloud"   # Tier-2 judge source picker
+        return "openai"      # cloud provider picker
+
+    def selectbox(self, *args, **kwargs):
+        return (kwargs.get("options") or ["x"])[0]
+
+    def text_input(self, *args, **kwargs):
+        return ""
+
+    def __getattr__(self, name):
+        def _noop(*args, **kwargs):
+            return None
+        return _noop
+
+
+def test_canonical_model_key_maps_local_gguf_paths_to_file_names():
+    """Pure canonicalization contract (2026-12-22 root-cause fix).
+
+    Local GGUF ids — full Windows path, POSIX path, relative path, bare name —
+    canonicalize to the FILE NAME (the cache key ``_render_profiler_section``
+    reads); HF repo ids / endpoint names pass through UNCHANGED; junk degrades
+    to "" (never raises). ``_profile_target`` resolves the Local-GGUF selector
+    spec AND a full ``.gguf`` path pasted into the "Hugging Face ID / Path"
+    field to the SAME canonical key, so one file = one cache entry.
+    """
+    page = _load_page_module()
+    win = r"C:\Users\dev\projects\models\KTS-Bilge-9B-Sohbet-Q8_0.gguf"
+    posix = "/home/dev/projects/models/KTS-Bilge-9B-Sohbet-Q8_0.gguf"
+    assert page._canonical_model_key(win) == _GGUF_B
+    assert page._canonical_model_key(posix) == _GGUF_B
+    assert page._canonical_model_key(f"models/{_GGUF_B}") == _GGUF_B
+    assert page._canonical_model_key(_GGUF_B) == _GGUF_B
+    # HF repo ids / endpoint names are NEVER rewritten (no ".gguf" suffix).
+    assert page._canonical_model_key("Qwen/Qwen3.5-9B") == "Qwen/Qwen3.5-9B"
+    assert page._canonical_model_key("  Qwen/Qwen3.5-9B  ") == "Qwen/Qwen3.5-9B"
+    assert page._canonical_model_key("AlperKTS/KTS-Bilge-9B-Sohbet-GGUF") == "AlperKTS/KTS-Bilge-9B-Sohbet-GGUF"
+    # Junk degrades safely (convention #8).
+    assert page._canonical_model_key("") == ""
+    assert page._canonical_model_key(None) == ""
+    assert page._canonical_model_key("   ") == ""
+
+    # ``_profile_target``: both selector shapes for the SAME file -> one key.
+    assert page._profile_target({"type": "gguf", "value": win, "label": _GGUF_B}) == (_GGUF_B, win)
+    assert page._profile_target({"type": "hf", "value": posix, "label": posix}) == (_GGUF_B, posix)
+    assert page._profile_target(
+        {"type": "hf", "value": "Qwen/Qwen3.5-9B", "label": "Qwen/Qwen3.5-9B"}
+    ) == ("Qwen/Qwen3.5-9B", None)
+    assert page._profile_target(None) == ("", None)
+    assert page._profile_target({"type": "gguf", "value": "", "label": "None"}) == ("", None)
+
+
+def test_tier2_targets_and_worker_canonicalize_full_path_gguf_b(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Full-path Model B ids canonicalize in BOTH the targets AND the worker.
+
+    ``_tier2_targets`` canonicalizes the resolved id, and the worker
+    canonicalizes DEFENSIVELY — a target dict that still carries the full path
+    (e.g. a job record built before the fix) must STILL persist the analysis
+    under the file-name key the profiler section reads (never under
+    ``C:\\...\\X.gguf``). An empty-id target is never skipped silently: it
+    produces a visible note.
+    """
+    page = _load_page_module()
+    full_path = r"C:\Users\dev\projects\models\KTS-Bilge-9B-Sohbet-Q8_0.gguf"
+    # Targets canonicalize a full-path Model B (A first — benchmark order).
+    targets = page._tier2_targets("Qwen/Qwen3.5-9B", full_path, is_ab=True)
+    assert targets == [{"model_id": "Qwen/Qwen3.5-9B"}, {"model_id": _GGUF_B}]
+
+    # The worker's own ``cache_profile`` write lands under the FILE NAME even
+    # when the target dict carries the raw full path (fake analyze -> the
+    # worker persists the returned profile itself).
+    _hermetic_cached_profile(monkeypatch, profile_cache_file, {_GGUF_B: {
+        "model_id": _GGUF_B, "generated_at": "2026-12-22T00:00:00", "tier": 1,
+        "taxonomy_version": mp.load_taxonomy()["version"],
+        "specialty": "turkish", "specialty_label": "Türkçe Sohbet", "confidence": 0.72,
+        "specialty_scores": {"turkish": 5.5}, "language_scores": {}, "hf_languages": ["tr"],
+        "detected_benchmarks": [], "evidence_sources": ["name"],
+        "recommended_datasets": [], "llm_analysis": None,
+    }})
+    monkeypatch.setattr(
+        mp, "analyze_and_cache",
+        lambda model_id, readme_text, **kw: {"model_id": model_id, "tier": 2, "llm_analysis": {"summary": "x"}},
+    )
+    state: dict = {"active": True, "stop_event": threading.Event(),
+                   "status": "", "progress": 0.0, "done_n": 0}
+    ctx = {"targets": [{"model_id": full_path}], "lang": "tr", "client": object(),
+           "model_name": "smoke-judge", "hf_token": None}
+    page._tier2_worker(state, ctx)
+    assert state["done"] and state["done_n"] == 1 and state["status_final"] == "completed"
+    final_cache = mp.load_profile_cache(profile_cache_file)
+    assert _GGUF_B in final_cache, "full-path target must persist under the canonical file-name key"
+    assert full_path not in final_cache, "the raw full path must NEVER become a cache key"
+
+    # An unusable target is NEVER skipped silently — it surfaces as a note.
+    state2: dict = {"active": True, "stop_event": threading.Event(),
+                    "status": "", "progress": 0.0, "done_n": 0}
+    ctx2 = {"targets": [{"model_id": ""}, {"model_id": "   "}], "lang": "tr",
+            "client": object(), "model_name": "smoke-judge", "hf_token": None}
+    page._tier2_worker(state2, ctx2)
+    assert state2["done"] and state2["done_n"] == 0
+    assert len(state2["notes"]) == 2 and all("empty model id" in n for n in state2["notes"])
+
+
+def test_full_path_local_gguf_spec_b_renders_tier2_card_in_col_b_on_rerun(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Full-chain regression for the issue: full-path local-GGUF ``spec_b``.
+
+    Simulates the EXACT production shape — ``spec_b`` = ``{"type": "gguf",
+    "value": "<full path>/models/KTS-Bilge-9B-Sohbet-Q8_0.gguf",
+    "label": "KTS-Bilge-9B-Sohbet-Q8_0.gguf"}`` (the file need not exist on
+    disk) — through ``_profile_spec`` -> ``_tier2_targets`` -> ``_tier2_worker``
+    -> the REAL ``mp.analyze_and_cache`` (only the judge completion is faked) ->
+    ``mp.cache_profile``, then RERUNS ``_render_profiler_section`` and asserts
+    Model B's ``🧠 Tier-2 LLM model-card analysis — KTS-Bilge-9B-Sohbet-Q8_0.gguf
+    (cached)`` expander renders INSIDE ``col_b`` (column-attributed recorder),
+    with Model A's card staying in ``col_a`` and no event carrying the full path.
+    """
+    from core import runner as cr
+
+    page = _load_page_module()
+    full_path = str(tmp_path / "models" / _GGUF_B)  # native full path; file may be absent
+    spec_a = {"type": "hf", "value": "Qwen/Qwen3.5-9B", "label": "Qwen/Qwen3.5-9B"}
+    spec_b = {"type": "gguf", "value": full_path, "label": _GGUF_B}
+
+    # Hermetic Tier-1 seeds: A under the repo id, B under the FILE NAME (the
+    # shape the profiler section produced before the Tier-2 run).
+    _hermetic_cached_profile(monkeypatch, profile_cache_file, {
+        "Qwen/Qwen3.5-9B": {
+            "model_id": "Qwen/Qwen3.5-9B", "generated_at": "2026-12-22T00:00:00", "tier": 1,
+            "taxonomy_version": mp.load_taxonomy()["version"],
+            "specialty": "coding", "specialty_label": "Coding", "confidence": 0.9,
+            "specialty_scores": {"coding": 6.0}, "language_scores": {}, "hf_languages": ["en"],
+            "detected_benchmarks": ["mmlu"], "evidence_sources": ["name"],
+            "recommended_datasets": [], "llm_analysis": None,
+        },
+        _GGUF_B: {
+            "model_id": _GGUF_B, "generated_at": "2026-12-22T00:00:00", "tier": 1,
+            "taxonomy_version": mp.load_taxonomy()["version"],
+            "specialty": "turkish", "specialty_label": "Türkçe Sohbet", "confidence": 0.72,
+            "specialty_scores": {"turkish": 5.5, "general_chat": 1.2}, "language_scores": {},
+            "hf_languages": ["tr", "en"], "detected_benchmarks": ["mmlu_tr"],
+            "evidence_sources": ["name", "gguf_header"],
+            "recommended_datasets": [{"dataset_id": "odulu/mmlu-tr", "label": "MMLU-TR"}],
+            "gguf_info": {"parameter_count": 9_031_693_312, "size_gb": 9.6},
+            "llm_analysis": None,
+        },
+    })
+
+    # Fake judge: the REAL ``analyze_and_cache`` runs end to end (normalize +
+    # profile_model + cache_profile); only the completion is canned.
+    judge_payload = json.dumps({
+        "specialty_scores": {"instruction_following": 3, "general_chat": 2},
+        "capabilities": ["Talimat uyumu", "Kod üretimi"],
+        "recommended_tests": [{"test_type": "ifeval", "why": "Kart talimat uyumunu beyan ediyor."}],
+        "summary": "Yerli GGUF Model B kartının özeti.",
+    })
+
+    class _Msg:
+        content = judge_payload
+
+    class _Choice:
+        message = _Msg()
+
+    class _Resp:
+        choices = [_Choice()]
+
+    monkeypatch.setattr(
+        cr, "_create_completion",
+        lambda client, model_name, messages, max_tokens, temperature, stream, should_stop=None: _Resp(),
+    )
+    monkeypatch.setattr(mp, "fetch_readme_text", lambda model_id, hf_token=None, **kw: "# README body")
+
+    # 1) Resolve BOTH specs exactly the way the profiler section does.
+    profile_a, model_id_a = page._profile_spec(spec_a)
+    profile_b, model_id_b = page._profile_spec(spec_b)
+    assert model_id_a == "Qwen/Qwen3.5-9B"
+    assert model_id_b == _GGUF_B, "full-path spec_b must canonicalize to the file-name key"
+    assert profile_b is not None
+
+    # 2) Unified trigger -> ONE worker -> both models analyzed + persisted.
+    targets = page._tier2_targets(model_id_a, model_id_b, is_ab=True)
+    assert [t["model_id"] for t in targets] == ["Qwen/Qwen3.5-9B", _GGUF_B]
+    state: dict = {"active": True, "stop_event": threading.Event(),
+                   "status": "", "progress": 0.0, "done_n": 0}
+    ctx = {"targets": targets, "lang": "tr", "client": object(),
+           "model_name": "smoke-judge", "hf_token": None}
+    page._tier2_worker(state, ctx)
+    assert state["done"] and state["done_n"] == 2 and state["status_final"] == "completed"
+    assert not state["notes"]
+
+    # 3) Model B's write landed under the EXACT canonical key the section reads.
+    final_cache = mp.load_profile_cache(profile_cache_file)
+    assert _GGUF_B in final_cache and full_path not in final_cache
+    entry_b = final_cache[_GGUF_B]
+    assert entry_b["tier"] == 2
+    by_lang = entry_b.get("llm_analyses_by_lang")
+    assert isinstance(by_lang, dict) and by_lang.get("tr", {}).get("summary") == "Yerli GGUF Model B kartının özeti."
+
+    # 4) RERUN the section: Model B's expander renders INSIDE col_b.
+    rec = _ColumnAwareSt()
+    monkeypatch.setattr(page, "st", rec)
+    page._render_profiler_section(spec_a, spec_b, is_ab=True)
+
+    col_a, col_b = rec.column_calls[0]  # the FIRST st.columns(2) is the A/B pair
+
+    def _expanders(cid: str) -> list[str]:
+        return [t for c, k, t in rec.events if c == cid and k == "expander"]
+
+    card_b = f"🧠 Tier-2 LLM model-card analysis — {_GGUF_B} (cached)"
+    assert any(card_b in t for t in _expanders(col_b.cid)), \
+        f"Model B's Tier-2 expander missing from col_b: {rec.events}"
+    assert any("Qwen/Qwen3.5-9B (cached)" in t for t in _expanders(col_a.cid))
+    # The card CONTENT (summary/badges/footer) rendered under Model B's column.
+    col_b_texts = [t for c, _k, t in rec.events if c == col_b.cid]
+    assert any("Yerli GGUF Model B kartının özeti." in t for t in col_b_texts)
+    assert any(t.startswith("Target model: " + _GGUF_B) for t in col_b_texts)
+    # Nothing anywhere carries the full path (the orphaned-key shape) — the
+    # expander header, footers and captions all use the canonical file name.
+    assert not any(full_path in t for _c, _k, t in rec.events)
+
+
+def test_tier2_panel_renders_worker_notes_below_and_consumes_them(monkeypatch: pytest.MonkeyPatch):
+    """The finalize contract's render side (2026-12-22): worker notes surface.
+
+    ``_finalize_tier2`` parks per-model failure/skip reasons in
+    ``eval2_tier2_notes`` and flashes "notes below" — the panel must render one
+    localized warning per note BELOW the panel headline and consume the key
+    (no duplicates on the next rerun). Blank notes are dropped; the top
+    ``eval2_error_msg`` banner keeps its truncated copy.
+    """
+    page = _load_page_module()
+    rec = _ColumnAwareSt(state={"eval2_tier2_notes": [
+        f"{_GGUF_B}: JSONDecodeError: bad judge output", "   ", "uni/model-a: no usable analysis result",
+    ]})
+    monkeypatch.setattr(page, "st", rec)
+    page._render_tier2_panel([{"model_id": "Qwen/Qwen3.5-9B"}, {"model_id": _GGUF_B}])
+
+    warnings = [t for _c, k, t in rec.events if k == "warning"]
+    assert any("JSONDecodeError" in w for w in warnings)
+    assert any("no usable analysis result" in w for w in warnings)
+    assert all(w.strip() for w in warnings)  # the blank note was dropped
+    assert any("⚠️ Tier-2 analizi" in w for w in warnings)  # TR is the sidebar default
+    # BELOW the panel headline ...
+    i_head = next(i for i, (_c, k, t) in enumerate(rec.events)
+                  if k == "markdown" and "Tier-2 LLM model-card analysis" in t)
+    i_warn = next(i for i, (_c, k, _t) in enumerate(rec.events) if k == "warning")
+    assert i_head < i_warn
+    # ... and consumed once (a second render does not repeat them).
+    assert rec.session_state.get("eval2_tier2_notes") is None
+    rec.events.clear()
+    page._render_tier2_panel([{"model_id": _GGUF_B}])
+    assert not any(k == "warning" for _c, k, _t in rec.events)
 
 
 # --- "🔎 List models" loading feedback (2026-12-21): shared Arena picker in the v2 judge panel ---

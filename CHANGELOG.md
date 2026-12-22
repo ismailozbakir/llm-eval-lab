@@ -8,6 +8,20 @@ Versions are tagged `v<version>` and published automatically as GitHub Releases
 (`.github/workflows/release.yml`) whenever `pyproject.toml` or this file changes
 on `main`/`master`.
 
+## [v0.3.1] - 2026-12-22
+
+### Added
+
+- TODO: describe notable additions
+
+### Changed
+
+- TODO: describe notable changes
+
+### Fixed
+- Align canonical `.gguf` cache keys across `_profile_target`, `_tier2_targets`, and `_tier2_worker` so local GGUF Model B Tier-2 analyses render properly inside their A/B column (`pages/2_Eval_Lab.py`).
+- Render `eval2_tier2_notes` warnings visibly below the Tier-2 panel and fix horizontal metric text overlap (`Instruction Following` / `Confidence`) in narrow two-column A/B layouts.
+
 ## [v0.3.0] - 2026-12-22
 
 ### Added
@@ -53,6 +67,8 @@ on `main`/`master`.
   - `hf_token` forwarded into the transformers eval path (gated/private repos download),
   - telemetry server binds directly on port 0 (no TOCTOU rebind race), degrades to an empty URL on `OSError`, and serves **no CORS header**,
   - cloud-judge credentials pre-validated with localized TR/EN errors before any SDK client is constructed; malformed judge catalogs degrade gracefully (sanitized, never a crash).
+
+[v0.3.1]: https://github.com/ismailozbakir/llm-eval-lab/releases/tag/v0.3.1
 
 [v0.3.0]: https://github.com/ismailozbakir/llm-eval-lab/releases/tag/v0.3.0
 
