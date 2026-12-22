@@ -9,7 +9,12 @@ sidebar ``judge_lang`` resolution + forwarding to ``analyze_and_cache`` (the
 dead ``ui_lang`` key is gone), the per-question judge progress callback
 (Fix 1 & 3, 2026-12-21) and the UNIFIED Tier-2 panel (2026-12-22: sequential
 daemon worker + ``render_progress_bar`` stage contract + mid-run cancel keeps
-each completed model cached while skipping the rest).
+each completed model cached while skipping the rest), plus the Tier-1
+visibility + local-GGUF Tier-2 parity fix (2026-12-22: the Tier-1 Model A/B
+cards render BEFORE the blocking Tier-2 panel while ``eval2_tier2_state`` is
+active; an HF Model A + local ``.gguf`` Model B yield TWO targets — the Hub
+README for A, the synthetic Tier-1 card for B; a failed README fetch degrades
+to the synthetic card, never to a "fetch failed" note).
 
 Fully offline and hermetic:
 
@@ -24,13 +29,14 @@ Fully offline and hermetic:
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 os.environ.setdefault("POLARS_SKIP_CPU_CHECK", "1")
@@ -988,10 +994,11 @@ def test_tier2_panel_header_and_footer_attribute_each_model(profile_cache_file: 
 
 
 def test_tier2_ab_columns_carry_per_column_tier2_expanders(profile_cache_file: Path):
-    """The ``ab`` layout: the unified panel sits ABOVE the columns and each
-    column (walked via ``at.columns``) carries EXACTLY ONE Tier-2 expander for
-    its own model — A's card in col_a, B's card in col_b, no cross-column
-    duplicates.
+    """The ``ab`` layout: the unified panel sits BELOW the columns (2026-12-22
+    UX fix — the panel's progress poller blocks the script run, so the Tier-1
+    Model A/B cards must already be on screen when it renders) and each column
+    (walked via ``at.columns``) carries EXACTLY ONE Tier-2 expander for its own
+    model — A's card in col_a, B's card in col_b, no cross-column duplicates.
     """
     _seed_tier2_card(profile_cache_file, _UNI_MODEL_A, {"tr": _TIER2_LLM_TR},
                      specialty="coding", specialty_label="Coding", confidence=0.82)
@@ -1015,9 +1022,17 @@ def test_tier2_ab_columns_carry_per_column_tier2_expanders(profile_cache_file: P
     assert len(tier2_cols) == 2, "each ab column must carry its own Tier-2 card"
     assert all(len(labs) == 1 for labs in tier2_cols)  # exactly one per column
     assert _UNI_MODEL_A in tier2_cols[0][0] and _UNI_MODEL_B in tier2_cols[1][0]
-    # And the panel itself stays OUTSIDE the columns (rendered once, above).
+    # And the panel itself stays OUTSIDE the columns (rendered once, BELOW
+    # them — 2026-12-22 UX fix: both Tier-1 column cards precede the single
+    # panel headline in the document, so the blocking progress poller can
+    # never wipe the model context off screen).
     md = [m.value for m in at.markdown]
     assert sum("🧠 Tier-2 LLM model-card analysis" in v for v in md) == 1
+    i_a = next((i for i, v in enumerate(md) if "🅰️ Model A (Baseline)" in v), -1)
+    i_b = next((i for i, v in enumerate(md) if "🅱️ Model B (Candidate)" in v), -1)
+    i_panel = next((i for i, v in enumerate(md) if v.startswith("#### 🧠 Tier-2")), -1)
+    assert min(i_a, i_b, i_panel) >= 0, "card + panel headlines must all render"
+    assert i_a < i_panel and i_b < i_panel, "Tier-1 cards must render BEFORE the panel"
 
 
 def test_tier2_unified_cancel_mid_run_keeps_model_a_skips_model_b(
@@ -1096,6 +1111,366 @@ def test_tier2_unified_cancel_mid_run_keeps_model_a_skips_model_b(
     assert at.session_state.get("eval2_tier2_job") is None
     assert at.session_state.get("eval2_tier2_state") is None
     assert any("1/2" in s.value for s in at.success)
+
+
+# --- Tier-1 visibility + local-GGUF Tier-2 parity (2026-12-22 UX fix) --------------------------
+# Three contracts pinned here:
+#   (a) ``_render_profiler_section`` renders the Tier-1 Model A/B cards BEFORE
+#       the unified Tier-2 panel / progress poller even while
+#       ``eval2_tier2_state`` is active (the poller blocks the script run —
+#       a panel above the columns used to wipe the model context off screen);
+#   (b) ``_tier2_targets`` keeps BOTH sources (HF repo id + local ``.gguf`` —
+#       the old ``mp.is_hf_repo_id`` filter silently dropped the GGUF candidate)
+#       and the trigger label goes plural at 2 targets;
+#   (c) ``_tier2_worker`` resolves a model card PER TARGET: the Hub README for
+#       an HF repo, the synthetic Tier-1 card for a local GGUF — and a FAILED
+#       README fetch degrades to the synthetic card, NEVER to a "fetch failed"
+#       note (the old contract; no test may expect that note anymore).
+
+
+class _StopPolling(Exception):
+    """Sentinel — the recording ``render_progress_bar`` raises it to break the
+    Tier-2 poll loop after the first recorded tick (no real sleep/rerun)."""
+
+
+class _NullSlot:
+    """Stand-in for the ``st.empty()`` slot handed to ``render_progress_bar``."""
+
+    def markdown(self, *args, **kwargs) -> None:
+        pass
+
+
+class _RecordingColumn:
+    """One ``st.columns`` column: a context manager (``with col_a:``) whose
+    ``metric`` calls land in the SHARED ordered event list — the page calls
+    module-level ``st.*`` inside column blocks (exactly like real Streamlit),
+    so a single flat recorder captures the true render order."""
+
+    def __init__(self, events: list):
+        self._events = events
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+    def metric(self, label, value, **kwargs) -> None:
+        self._events.append(("metric", f"{label}={value}"))
+
+
+class _RecordingSt:
+    """Order-recording ``streamlit`` stand-in for the Tier-1-visibility test.
+
+    Every element call appends ``(kind, text)`` to ONE flat list (document
+    order); ``session_state`` reuses the minimal ``_FakeSession``. Unknown
+    element calls degrade to silent no-ops (convention #8 — the test only pins
+    the contract for the calls the section actually makes).
+    """
+
+    def __init__(self, events: list, state: dict | None = None):
+        self._events = events
+        self.session_state = _FakeSession(state or {})
+
+    def markdown(self, body, **kwargs) -> None:
+        self._events.append(("markdown", str(body)))
+
+    def caption(self, body, **kwargs) -> None:
+        self._events.append(("caption", str(body)))
+
+    def columns(self, spec, **kwargs) -> list:
+        n = int(spec) if isinstance(spec, int) else len(spec)
+        return [_RecordingColumn(self._events) for _ in range(n)]
+
+    def empty(self, **kwargs) -> _NullSlot:
+        return _NullSlot()
+
+    def button(self, label, **kwargs) -> bool:
+        self._events.append(("button", str(label)))
+        return False  # the ⏹️ cancel is NOT clicked
+
+    def expander(self, label, **kwargs):
+        self._events.append(("expander", str(label)))
+        return nullcontext()
+
+    def warning(self, msg, **kwargs) -> None:
+        self._events.append(("warning", str(msg)))
+
+    def __getattr__(self, name):
+        # Defensive fallback: an element call the section has not anticipated
+        # degrades to a silent no-op instead of exploding the ordering test.
+        def _noop(*args, **kwargs):
+            return None
+        return _noop
+
+
+def _hermetic_cached_profile(
+    monkeypatch: pytest.MonkeyPatch, cache_file: Path, entries: dict[str, dict]
+) -> None:
+    """Seed the hermetic profiler cache AND route ``mp.get_cached_profile`` to it.
+
+    Hermeticity shim for the Tier-2 worker tests: ``get_cached_profile``'s
+    ``path`` default is bound at DEF time (``PROFILE_CACHE_FILE`` — the REAL
+    ``.cache/model_profiles.json``, which really does carry GGUF entries), so
+    monkeypatching ``mp.PROFILE_CACHE_FILE`` alone would NOT redirect the
+    worker's ``_tier2_profile_for`` cache-first read — it would leak to the
+    real cache on disk. Routing the read through the hermetic file keeps the
+    test offline + deterministic; ``cache_profile`` inside the worker already
+    receives ``mp.PROFILE_CACHE_FILE`` explicitly (call-time attribute read).
+    """
+    cache = mp.load_profile_cache(cache_file)
+    cache.update(entries)
+    mp.save_profile_cache(cache, cache_file)
+    monkeypatch.setattr(
+        mp,
+        "get_cached_profile",
+        lambda model_id, path=None: mp.load_profile_cache(cache_file).get(str(model_id)),
+    )
+
+
+def test_render_profiler_section_orders_tier1_cards_before_active_tier2_panel(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """(a) Tier-1 visibility contract (2026-12-22 UX fix), pinned at the unit level.
+
+    ``_render_profiler_section`` in ``ab`` mode renders the Tier-1 Model A /
+    Model B cards FIRST and the unified Tier-2 panel LAST — even while
+    ``eval2_tier2_state`` is ACTIVE (the panel degrades to the BLOCKING
+    progress poller). A panel ABOVE the columns used to wipe both Tier-1 cards
+    off screen for the whole analysis; the fixed order is card A -> card B ->
+    panel headline -> ⏹️ cancel -> progress bar.
+
+    The recording fake ``st`` flattens every element call into ONE ordered
+    list; the monkeypatched ``render_progress_bar`` records the live tick and
+    raises ``_StopPolling`` to break the poll loop after its first bar — no
+    real sleeping, rerun or worker thread needed.
+    """
+    page = _load_page_module()
+    # Tier-2 cards for BOTH models -> each column also renders its expander.
+    _seed_tier2_card(profile_cache_file, _UNI_MODEL_A, {"tr": _TIER2_LLM_TR},
+                     specialty="coding", specialty_label="Coding", confidence=0.82)
+    _seed_tier2_card(profile_cache_file, _UNI_MODEL_B,
+                     {"tr": {**_TIER2_LLM_TR, "summary": "İkinci model kartının özeti."}},
+                     specialty="turkish", specialty_label="Turkish", confidence=0.61)
+
+    events: list[tuple[str, str]] = []
+    fake_st = _RecordingSt(events, state={
+        # The job is LIVE: the panel must degrade to the poller, not the trigger.
+        "eval2_tier2_job": {
+            "targets": [{"model_id": _UNI_MODEL_A}, {"model_id": _UNI_MODEL_B}],
+            "judge_model": "smoke-judge", "judge_label": "cloud judge `smoke-judge`",
+            "lang": "tr",
+        },
+        "eval2_tier2_state": {
+            "active": True, "stop_event": threading.Event(), "thread": None,
+            "status": f"🧠 Model 1/2 — README alınıyor · {_UNI_MODEL_A}",
+            "progress": 0.125, "stage": "fetch", "current_label": _UNI_MODEL_A,
+            "done_n": 0, "notes": [], "cancelled": False, "error": "", "exc_type": "",
+            "status_final": "", "done": False, "t0": time.monotonic(), "timed_out": False,
+        },
+    })
+    monkeypatch.setattr(page, "st", fake_st)
+
+    bar_ticks: list[tuple[float, str]] = []
+
+    def spy_bar(slot, frac, text):
+        bar_ticks.append((float(frac), str(text)))
+        raise _StopPolling  # break the poll loop after the FIRST recorded tick
+
+    monkeypatch.setattr(page, "render_progress_bar", spy_bar)
+
+    spec_a = {"type": "hf", "value": _UNI_MODEL_A, "label": _UNI_MODEL_A}
+    spec_b = {"type": "hf", "value": _UNI_MODEL_B, "label": _UNI_MODEL_B}
+    with pytest.raises(_StopPolling):
+        page._render_profiler_section(spec_a, spec_b, is_ab=True)
+
+    def _first_event(kind: str, needle: str) -> int:
+        for i, (k, text) in enumerate(events):
+            if k == kind and needle in text:
+                return i
+        return -1
+
+    i_head = _first_event("markdown", "Model Profile — Tier 1")
+    i_a = _first_event("markdown", f"🅰️ Model A (Baseline): {_UNI_MODEL_A}")
+    i_b = _first_event("markdown", f"🅱️ Model B (Candidate): {_UNI_MODEL_B}")
+    i_exp_a = _first_event("expander", f"🧠 Tier-2 LLM model-card analysis — {_UNI_MODEL_A} (cached)")
+    i_exp_b = _first_event("expander", f"🧠 Tier-2 LLM model-card analysis — {_UNI_MODEL_B} (cached)")
+    i_panel = _first_event("markdown", "#### 🧠 Tier-2 LLM model-card analysis")
+    i_cancel = _first_event("button", "İptal Et")
+    assert -1 not in (i_head, i_a, i_b, i_exp_a, i_exp_b, i_panel, i_cancel), \
+        f"missing render marker in {events}"
+    # THE contract: both Tier-1 cards — headings, stat metrics AND their
+    # per-column Tier-2 expanders — render BEFORE the panel/poller elements.
+    assert i_head < i_a < i_b < i_panel < i_cancel
+    assert i_exp_a < i_panel and i_exp_b < i_panel
+    metric_idx = [i for i, (k, _t) in enumerate(events) if k == "metric"]
+    assert len(metric_idx) == 6  # 3 stats x 2 columns, all Tier-1 card content
+    assert all(i < i_panel for i in metric_idx)
+    # The poller rendered the LIVE tick (Model 1/2 + the worker's status copy)
+    # and the ⏹️ cancel button was the last element before the bar raised.
+    assert bar_ticks and "Model 1/2" in bar_ticks[0][1]
+    assert 0.0 <= bar_ticks[0][0] <= 1.0
+    assert events[-1][0] == "button"
+
+
+def test_tier2_targets_hf_a_plus_local_gguf_b_yield_both_targets_and_plural_label():
+    """(b) Local-GGUF parity (2026-12-22 UX fix): ``ab`` targets no longer need
+    an HF repo id. An HF Model A + local ``.gguf`` Model B yields TWO ordered
+    targets (the old ``mp.is_hf_repo_id`` filter silently dropped the GGUF
+    candidate, keeping the trigger singular) and the trigger label follows the
+    count -> "✨ Analyze Both Models with LLM".
+    """
+    page = _load_page_module()
+    hf_a = "Qwen/Qwen2.5-Coder-7B-Instruct"
+    gguf_b = "KTS-Bilge-9B-Sohbet-Q8_0.gguf"  # the exact file the old filter dropped
+    # Sanity: the GGUF file name is NOT an HF repo id (the old filter's blind spot).
+    assert mp.is_hf_repo_id(hf_a) and not mp.is_hf_repo_id(gguf_b)
+
+    targets = page._tier2_targets(hf_a, gguf_b, is_ab=True)
+    assert targets == [{"model_id": hf_a}, {"model_id": gguf_b}]  # A first (benchmark order)
+    assert page._tier2_button_label(len(targets)) == "✨ Analyze Both Models with LLM"
+    assert page._tier2_button_label(2) == "✨ Analyze Both Models with LLM"
+
+    # Degradations: ``single`` ignores B; a missing half yields at most one
+    # target (and the SINGULAR label); nothing resolves -> no targets.
+    assert page._tier2_targets(hf_a, gguf_b, is_ab=False) == [{"model_id": hf_a}]
+    assert page._tier2_targets("", gguf_b, is_ab=True) == [{"model_id": gguf_b}]
+    assert page._tier2_targets("", "", is_ab=True) == []
+    assert page._tier2_button_label(1) == "✨ Analyze Model Card with LLM"
+    assert page._tier2_button_label(0) == "✨ Analyze Model Card with LLM"
+
+
+def test_tier2_worker_hf_readme_plus_local_gguf_synthetic_card_caches_both(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """(c) Mixed-source worker run: HF Model A contributes its Hub README
+    (``fetch_readme_text`` resolves EXACTLY once, for A only) while local GGUF
+    Model B — no Hub page — gets the SYNTHETIC Tier-1 card (file-name facts
+    ``Quantization: Q8_0`` / ``9B`` + the seeded Tier-1 specialty evidence).
+    Both models are analyzed and persisted; zero failure notes.
+    """
+    page = _load_page_module()
+    gguf_b = "KTS-Bilge-9B-Sohbet-Q8_0.gguf"
+    # The Tier-1 profile the profiler section already cached for the GGUF file
+    # (production ``gguf_info`` shape: header-derived parameter_count/size_gb).
+    _hermetic_cached_profile(monkeypatch, profile_cache_file, {gguf_b: {
+        "model_id": gguf_b, "generated_at": "2026-12-22T00:00:00", "tier": 1,
+        "taxonomy_version": mp.load_taxonomy()["version"],
+        "specialty": "turkish", "specialty_label": "Türkçe Sohbet", "confidence": 0.72,
+        "specialty_scores": {"turkish": 5.5, "general_chat": 1.2},
+        "language_scores": {}, "hf_languages": ["tr", "en"],
+        "detected_benchmarks": ["mmlu_tr"], "evidence_sources": ["name", "gguf_header"],
+        "recommended_datasets": [{"dataset_id": "odulu/mmlu-tr", "label": "MMLU-TR"}],
+        "gguf_info": {"parameter_count": 9_031_693_312, "size_gb": 9.6},
+        "llm_analysis": None,
+    }})
+
+    fetch_calls: list[str] = []
+
+    def fake_fetch(model_id, hf_token=None, **kw):
+        fetch_calls.append(str(model_id))
+        return "# README body"
+
+    analyze_calls: list[tuple[str, str]] = []
+
+    def fake_analyze(model_id, readme_text, **kw):
+        analyze_calls.append((str(model_id), str(readme_text)))
+        return {"model_id": model_id, "tier": 2, "llm_analysis": {"summary": "x"}}
+
+    monkeypatch.setattr(mp, "fetch_readme_text", fake_fetch)
+    monkeypatch.setattr(mp, "analyze_and_cache", fake_analyze)
+
+    state: dict = {"active": True, "stop_event": threading.Event(),
+                   "status": "", "progress": 0.0, "done_n": 0}
+    ctx = {
+        "targets": [{"model_id": _UNI_MODEL_A}, {"model_id": gguf_b}],
+        "lang": "tr", "client": object(), "model_name": "smoke-judge", "hf_token": None,
+    }
+    page._tier2_worker(state, ctx)
+
+    # HF Model A: the Hub README resolved exactly once — and ONLY for A.
+    assert fetch_calls == [_UNI_MODEL_A]
+    assert analyze_calls[0] == (_UNI_MODEL_A, "# README body")
+    # Local GGUF Model B: the synthetic Tier-1 card went to the judge instead.
+    assert analyze_calls[1][0] == gguf_b
+    card = analyze_calls[1][1]
+    assert card.startswith(f"# {gguf_b}")
+    assert "_No Hugging Face Hub README exists" in card
+    assert f"- File name: `{gguf_b}`" in card
+    assert "- Quantization: `Q8_0`" in card                 # file-name fact
+    assert "- Size hint (from file name): `9B`" in card     # file-name fact
+    assert "- Parameters: 9,031,693,312" in card            # gguf_info (Tier-1 cache)
+    assert "- File size: 9.6 GB" in card
+    assert "- Detected specialty: Türkçe Sohbet (confidence 72%)" in card
+    assert "- Specialty scores: `turkish` 5.50" in card
+    assert "- HF languages: `tr`, `en`" in card
+    assert "- Detected benchmarks: `mmlu_tr`" in card
+    assert "- Evidence sources: `name`, `gguf_header`" in card  # backticked, like langs/benchmarks
+    assert "- Tier-1 recommended HF datasets: `odulu/mmlu-tr`" in card
+    # Clean completion: BOTH analyzed, BOTH persisted, zero failure notes.
+    assert state["done"] and state["done_n"] == 2 and state["status_final"] == "completed"
+    assert not state["notes"] and not state.get("error") and not state.get("cancelled")
+    final_cache = mp.load_profile_cache(profile_cache_file)
+    assert _UNI_MODEL_A in final_cache and gguf_b in final_cache
+    assert final_cache[_UNI_MODEL_A].get("tier") == 2 and final_cache[gguf_b].get("tier") == 2
+
+
+def test_tier2_worker_readme_fetch_failure_falls_back_to_synthetic_card(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """The OLD "fetch failed" note contract is GONE (2026-12-22 UX fix).
+
+    A Hub model whose README fetch RAISES is no longer degraded to a
+    ``"<model>: fetch failed — ..."`` note: the worker logs a soft warning and
+    falls back to the synthetic Tier-1 card, analyzing the model anyway (one
+    unfetchable source never fails the whole job). No test may expect a
+    "fetch failed" note in ``state["notes"]`` anymore.
+    """
+    page = _load_page_module()
+    hf_model = "uni/model-unfetchable"
+    _hermetic_cached_profile(monkeypatch, profile_cache_file, {hf_model: {
+        "model_id": hf_model, "generated_at": "2026-12-22T00:00:00", "tier": 1,
+        "taxonomy_version": mp.load_taxonomy()["version"],
+        "specialty": "coding", "specialty_label": "Coding", "confidence": 0.9,
+        "specialty_scores": {"coding": 6.0}, "language_scores": {},
+        "hf_languages": ["en"], "detected_benchmarks": [], "evidence_sources": ["hf_config"],
+        "recommended_datasets": [], "llm_analysis": None,
+    }})
+
+    def boom(model_id, hf_token=None, **kw):
+        raise ConnectionError("hub unreachable")
+
+    analyze_calls: list[tuple[str, str]] = []
+
+    def fake_analyze(model_id, readme_text, **kw):
+        analyze_calls.append((str(model_id), str(readme_text)))
+        return {"model_id": model_id, "tier": 2, "llm_analysis": {"summary": "x"}}
+
+    monkeypatch.setattr(mp, "fetch_readme_text", boom)
+    monkeypatch.setattr(mp, "analyze_and_cache", fake_analyze)
+
+    state: dict = {"active": True, "stop_event": threading.Event(),
+                   "status": "", "progress": 0.0, "done_n": 0}
+    ctx = {
+        "targets": [{"model_id": hf_model}],
+        "lang": "tr", "client": object(), "model_name": "smoke-judge", "hf_token": None,
+    }
+    with caplog.at_level(logging.WARNING, logger="llm_eval_lab.eval2"):
+        page._tier2_worker(state, ctx)
+
+    # The fetch WAS attempted, failed soft, and the SYNTHETIC card went to the judge:
+    assert len(analyze_calls) == 1
+    assert analyze_calls[0][0] == hf_model
+    assert analyze_calls[0][1].startswith(f"# {hf_model}")
+    assert "_No Hugging Face Hub README exists" in analyze_calls[0][1]
+    assert "- Detected specialty: Coding (confidence 90%)" in analyze_calls[0][1]
+    # NO failure note — the old "fetch failed — ConnectionError: ..." contract is gone.
+    assert state["notes"] == []
+    assert state["done"] and state["done_n"] == 1 and state["status_final"] == "completed"
+    assert not state.get("error") and not state.get("cancelled")
+    assert hf_model in mp.load_profile_cache(profile_cache_file)
+    # The soft-failure still leaves a debuggable trace (logging, not UI notes).
+    assert any("README fetch failed" in r.getMessage() for r in caplog.records)
 
 
 # --- "🔎 List models" loading feedback (2026-12-21): shared Arena picker in the v2 judge panel ---
