@@ -1043,7 +1043,7 @@ def probe_timeout_text(label: str, *, lang: str = "tr", budget: float | None = N
     """Localized wall-clock timeout copy for a wedged model-list probe.
 
     Pure string helper (TR/EN via the sidebar ``judge_lang``) — unit-tested in
-    ``tests/test_eval_lab_v2_ui.py``. ``budget`` defaults to the CURRENT
+    ``tests/test_eval_lab_ui.py``. ``budget`` defaults to the CURRENT
     ``PROBE_WATCHDOG_SEC`` (read at call time so monkeypatched budgets and the
     threshold the poll loop used can never disagree).
     """

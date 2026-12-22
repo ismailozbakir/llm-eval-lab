@@ -50,6 +50,7 @@ import json
 import re
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -100,8 +101,10 @@ from core.installer import detect_platform, server_binary_name
 from core.model_filter import classify_api_model, format_non_chat_typed_note
 from core.runner import (
     ANTHROPIC_BASE_URL,
+    RunStopped,
     discover_gguf_models,
     load_anthropic_model_catalog,
+    make_stop_check,
     resolve_local_api_key,
 )
 
@@ -174,6 +177,16 @@ def _init_state() -> None:
         "eval2_error_msg": None,
         "eval2_suite": None,          # prepared-suite cache: {sig, items, suite_info, warnings}
         "eval2_upload_parsed": None,  # {name, raw, items} of the current upload
+        # Unified Tier-2 model-card analysis (2026-12-22 task): ONE shared judge
+        # picker + ONE trigger button drive a single daemon worker that analyzes
+        # the selected models SEQUENTIALLY. ``eval2_tier2_job`` is the queued job
+        # (targets + resolved judge), ``eval2_tier2_state`` the plain dict the
+        # worker writes into (the worker NEVER touches session_state — the Arena
+        # probe contract) and ``eval2_tier2_notes`` carries per-model failure
+        # reasons across the finalize ``st.rerun()``.
+        "eval2_tier2_job": None,
+        "eval2_tier2_state": None,
+        "eval2_tier2_notes": None,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -192,7 +205,7 @@ def _flash(msg: str | None) -> None:
 # Localized "stopped" FALLBACK copies (2026-12-22 audit, task 2) — byte-identical
 # to pages/1_Arena.py's _STOPPED_FLASH_TR/_EN, used ONLY when the Arena module
 # cannot load (the bridge inside ``_stopped_flash_text`` below is the single
-# source of truth). Unit-tested in tests/test_eval_lab_v2_ui.py (consistency
+# source of truth). Unit-tested in tests/test_eval_lab_ui.py (consistency
 # with the Arena originals is locked there).
 _STOPPED_FLASH_FALLBACK_TR = (
     "⏹ Benchmark durduruldu — sayfa yeniden yükleniyor; koşu yarıda kaldı "
@@ -438,6 +451,30 @@ _DOMAIN_LABELS: dict[str, tuple[str, str]] = {
 }
 
 
+# --- Unified Tier-2 panel constants (2026-12-22 task) --------------------------------------
+# ONE shared judge picker + ONE trigger button drive a single SEQUENTIAL daemon
+# worker (the function block before ``_render_profiler_section``). The card
+# headline decorates each cached-model expander; the panel headline is the
+# section header rendered ONCE per profiler section (above the ``ab`` columns).
+# The stage weights/text drive the convention-#1 progress bar
+# (``_tier2_fraction`` / ``_tier2_progress_text``): fetch < analyze keeps the
+# bar monotone inside one model's slice. The poll interval + watchdog mirror
+# Arena's probe contract — a wedged judge call must never keep the poll loop
+# alive forever (``_TIER2_WATCHDOG_SEC`` stamps + ``timed_out`` finalize).
+# ``_TIER2_JUDGE_SLOT`` pins the ONE shared picker to the historical slot "a"
+# widget keys (``eval2_tier2_src_a`` …) — the old per-slot "b" picker is gone.
+_TIER2_CARD_HEADLINE = "🧠 Tier-2 LLM model-card analysis"
+_TIER2_PANEL_HEADLINE = "#### 🧠 Tier-2 LLM model-card analysis"
+_TIER2_POLL_SEC = 0.2
+_TIER2_WATCHDOG_SEC = 900.0
+_TIER2_JUDGE_SLOT = "a"
+_TIER2_STAGE_WEIGHTS: dict[str, float] = {"fetch": 0.25, "analyze": 0.75}
+_TIER2_STAGE_TEXT: dict[str, dict[str, str]] = {
+    "fetch": {"tr": "README alınıyor", "en": "Fetching README"},
+    "analyze": {"tr": "Model kartı analiz ediliyor", "en": "Analyzing model card"},
+}
+
+
 def _active_ui_lang() -> str:
     """Active UI language for Tier-2 analysis/rendering — normalized ``"tr"``/``"en"``.
 
@@ -549,8 +586,21 @@ def _recommended_test_bullet(item: Any, lang: str) -> str | None:
     return f"- {icon} **{bold}:** {why}" if why else f"- {icon} **{bold}**"
 
 
-def _render_llm_analysis(profile: dict) -> None:
-    """Render a cached Tier-2 ``llm_analysis`` block (if the profiler carries one).
+def _tier2_model_label(profile: dict, model_label: str | None = None) -> str:
+    """Display label used for Tier-2 card attribution — never empty.
+
+    Prefers the human label the profiler section resolved for the model
+    (``_spec_label``); falls back to the profile's ``model_id`` and finally to
+    an em dash so a card can never render an anonymous header/footer.
+    """
+    label = " ".join(str(model_label or "").split())
+    if not label or label.lower() == "none":
+        label = " ".join(str((profile or {}).get("model_id") or "").split())
+    return label or "—"
+
+
+def _render_llm_analysis(profile: dict, model_label: str | None = None) -> None:
+    """Render ONE model's cached Tier-2 ``llm_analysis`` block.
 
     Clean UX (2026-12-21): recommended tests render as domain-icon bullets
     (``- 💻 **Kodlama (`humaneval_mbpp`):** …``) instead of raw ``str(dict)``
@@ -558,12 +608,20 @@ def _render_llm_analysis(profile: dict) -> None:
     for the ACTIVE UI language (the sidebar ``judge_lang`` selector) is
     preferred — Tier-2 results are cached per ``(model_id, lang)`` so TR and
     EN cards never collide.
+
+    Attribution (2026-12-22 task): in ``ab`` mode BOTH columns render a card of
+    the very same shape, so the model it describes is named TWICE — in the
+    expander header (``🧠 Tier-2 LLM model-card analysis — <model> (cached)``)
+    and in the footer (``Target model: <model> · Analysis language: … ·
+    Analyzed by …``). A card can therefore never be mistaken for the other
+    model's, wherever it is rendered.
     """
     lang = _active_ui_lang()
     llm = _llm_analysis_for_lang(profile, lang)
     if not isinstance(llm, dict) or not llm:
         return
-    with st.expander("🤖 Tier-2 LLM model-card analysis (cached)", expanded=False):
+    label = _tier2_model_label(profile, model_label)
+    with st.expander(f"{_TIER2_CARD_HEADLINE} — {label} (cached)", expanded=False):
         if llm.get("summary"):
             st.markdown(str(llm["summary"]))
         badges = [b for b in (_capability_badge(c) for c in (llm.get("capabilities") or [])[:12]) if b]
@@ -573,7 +631,7 @@ def _render_llm_analysis(profile: dict) -> None:
         bullets = [b for b in (_recommended_test_bullet(t, lang) for t in tests[:8]) if b]
         if bullets:
             st.markdown("**Recommended tests:**\n\n" + "\n".join(bullets))
-        footer: list[str] = []
+        footer: list[str] = [f"Target model: {label}"]  # explicit model attribution
         if llm.get("lang"):
             footer.append(
                 "Analysis language: "
@@ -712,34 +770,78 @@ def _tier2_judge_target(slot: str) -> dict | None:
     }
 
 
-def _render_profiler_card(spec: dict | None, slot: str) -> dict | None:
-    """Tier-1 profiler card (auto, offline, cache-aware) + optional Tier-2 LLM button.
+# --- Tier-1 Model Profile section (single card OR dual A/B columns) --------------------
+# Model attribution (2026-12-22): this section used to render the SAME
+# "Model Profile — Tier 1 (Polars taxonomy, offline)" heading twice in ``ab``
+# mode with no model name anywhere on the card, so nothing told the user WHICH
+# profile belonged to Model A and which to Model B. The section now
+#
+# * always NAMES the model it profiles — a ``Model: <label>`` sub-caption right
+#   under the heading in ``single`` mode — and
+# * in ``ab`` mode profiles BOTH specs up front and renders them side by side
+#   in two columns (``Model A (Baseline): …`` / ``Model B (Candidate): …``),
+#   each carrying its detected specialty, confidence, evidence sources,
+#   specialty scores and detected benchmarks, followed by ONE merged
+#   "Recommended HF datasets" list that highlights what BOTH models recommend
+#   vs. what only one of them does.
+#
+# Tier-2 is UNIFIED (2026-12-22 task): the per-card "✨ Analyze Model Card
+# with LLM" buttons are replaced by ONE panel (``_render_tier2_panel``) that
+# renders ONCE per section — above the two ``ab`` columns — with ONE shared
+# judge picker (``_TIER2_JUDGE_SLOT``) and ONE trigger whose label follows the
+# target count. Each column keeps its OWN cached-card expander, so the header +
+# "Target model:" footer attribution stays per-model. The metrics CSS override
+# at the module top (left-aligned 1.35rem values) keeps applying because it is
+# scoped to ``stHorizontalBlock``.
+_PROFILER_HEADLINE = "#### 🧭 Model Profile — Tier 1 (Polars taxonomy, offline)"
+_PROFILER_MERGED_HEADLINE = "#### 📦 Recommended HF datasets — Model Profile Tier 1 (merged)"
 
-    Returns the profile dict (or None) so the caller can feed
-    ``mp.to_meta_profile`` into ``run_evaluation``'s ``model_*_meta``.
+
+def _spec_label(spec: dict | None, fallback: str = "—") -> str:
+    """Single-line human label for one ``model_selector`` spec (fallback: model id).
+
+    ``model_selector`` returns ``label="None"`` for the empty/placeholder specs;
+    rendering that as "Model: None" would be noise, so those fall through to
+    ``fallback`` (the resolved model id, or an em dash when there is none).
+    """
+    if isinstance(spec, dict):
+        label = " ".join(str(spec.get("label") or "").split())
+        if label and label.lower() != "none":
+            return label
+    return fallback
+
+
+def _profile_spec(spec: dict | None) -> tuple[dict | None, str]:
+    """Tier-1 profile for one spec → ``(profile | None, model_id)``; never raises.
+
+    Profiling is split out of the renderer so the ``ab`` view can resolve BOTH
+    models BEFORE choosing a layout (dual columns vs. a single attributed card)
+    without profiling twice or emitting widgets in a mode-dependent order.
     """
     model_id, gguf_path = _profile_target(spec)
     if not model_id:
-        return None
-    st.markdown("#### 🧭 Model Profile — Tier 1 (Polars taxonomy, offline)")
+        return None, ""
     try:
         profile = mp.profile_model(model_id, gguf_path=gguf_path)
     except Exception as exc:  # profiler must never break the page (convention #8)
         st.warning(f"Profiler could not analyze `{model_id}`: {type(exc).__name__}: {exc}")
-        return None
-    if not isinstance(profile, dict):
-        return None
+        return None, model_id
+    return (profile if isinstance(profile, dict) else None), model_id
 
-    # Comfortable proportions: the specialty column gets 2.2x the width of the
-    # numeric ones so long labels ("Instruction Following") never crowd
-    # "Confidence"/"Evidence sources" (typography + left alignment to the card
-    # content margin: see the metrics CSS override at the module top).
+
+def _render_profile_stats(profile: dict) -> None:
+    """Detected specialty / Confidence / Evidence sources + specialty scores + benchmarks.
+
+    Comfortable proportions: the specialty column gets 2.2x the width of the
+    numeric ones so long labels ("Instruction Following") never crowd
+    "Confidence"/"Evidence sources" (typography + left alignment to the card
+    content margin: see the metrics CSS override at the module top).
+    """
     c1, c2, c3 = st.columns([2.2, 1, 1])
     c1.metric("Detected specialty", str(profile.get("specialty_label") or profile.get("specialty") or "—"))
     conf = profile.get("confidence")
     c2.metric("Confidence", f"{float(conf) * 100:.0f}%" if isinstance(conf, (int, float)) else "—")
     c3.metric("Evidence sources", str(len(profile.get("evidence_sources") or [])))
-
     scores = profile.get("specialty_scores") or {}
     top = [(k, v) for k, v in sorted(scores.items(), key=lambda kv: -float(kv[1]))[:3] if float(v) > 0]
     if top:
@@ -747,58 +849,515 @@ def _render_profiler_card(spec: dict | None, slot: str) -> dict | None:
     benchmarks = profile.get("detected_benchmarks") or []
     if benchmarks:
         st.caption("🏁 Detected benchmarks: " + ", ".join(f"`{b}`" for b in benchmarks))
-    recs = profile.get("recommended_datasets") or []
-    if recs:
-        st.caption("📦 Recommended HF datasets (used by the suite selector below):")
-        for r in recs[:4]:
-            if isinstance(r, dict):
-                st.caption(f"• `{r.get('dataset_id')}` — {r.get('reason') or r.get('label') or ''}")
-    _render_llm_analysis(profile)
 
-    # Tier 2 — optional LLM deep analysis of the model card (smart truncation 15K).
-    # Judge source: cloud (sidebar key + judge model) OR a local OpenAI-compatible
-    # endpoint (Fix 2, 2026-12-21). Failures surface their CONCISE reason (Fix 2).
-    if mp.is_hf_repo_id(model_id):
-        target = _tier2_judge_target(slot)
-        if target is not None and st.button(
-            "✨ Analyze Model Card with LLM",
-            key=f"eval2_tier2_{slot}",
-            help=(
-                "Sends the README.md to the active judge for a structured capability analysis. "
-                "Smart truncation: full text when ≤ 15,000 chars, otherwise first 10,000 + last 5,000. "
-                "Free text follows the UI language (TDK-strict Turkish for TR). Result is cached "
-                "per model + UI language in .cache/model_profiles.json."
-            ),
-        ):
-            # ONE localized spinner for the WHOLE action (README fetch + judge
-            # call): Tier-2 analyses — especially reasoning models — can take
-            # minutes, and the user must see immediate feedback (Fix 3).
-            ui_lang = _active_ui_lang()
-            with st.spinner(_tier2_spinner_text(target["label"], ui_lang)):
-                readme = mp.fetch_readme_text(
-                    model_id, hf_token=str(st.session_state.get("hf_token", "") or "").strip() or None
+
+def _recs_of(profile: dict | None) -> list[dict]:
+    """Usable ``recommended_datasets`` entries of one profile (junk items dropped)."""
+    out: list[dict] = []
+    for rec in ((profile or {}).get("recommended_datasets") or []):
+        if isinstance(rec, dict) and str(rec.get("dataset_id") or "").strip():
+            out.append(rec)
+    return out
+
+
+def _render_single_recs(profile: dict | None) -> None:
+    """``single``-mode recommendation list (unchanged look: caption header + bullets)."""
+    recs = _recs_of(profile)
+    if not recs:
+        return
+    st.caption("📦 Recommended HF datasets (used by the suite selector below):")
+    for rec in recs[:4]:
+        st.caption(f"• `{rec.get('dataset_id')}` — {rec.get('reason') or rec.get('label') or ''}")
+
+
+def _render_merged_recs(columns: list[tuple[str, dict | None]]) -> None:
+    """Merged recommendation list for the dual-column ``ab`` view.
+
+    ``columns`` is ``[(short_name, profile), ...]``. Entries are merged by
+    ``dataset_id`` and grouped so the overlap is obvious at a glance:
+
+    * 🟩 **Both models** — every profile recommends it (the high-signal picks);
+    * 🔹 **<name> only** — a single profile recommends it (the differentiating
+      picks the A/B run should put under the microscope).
+
+    The reason text of the first recommending model wins; a dataset repeated
+    inside one model's own list collapses into a single entry.
+    """
+    by_id: dict[str, dict] = {}
+    order: list[str] = []
+    owners: dict[str, set[int]] = {}
+    for idx, (_name, profile) in enumerate(columns):
+        for rec in _recs_of(profile):
+            ds_id = str(rec["dataset_id"]).strip()
+            if ds_id not in by_id:
+                by_id[ds_id] = rec
+                owners[ds_id] = set()
+                order.append(ds_id)
+            owners[ds_id].add(idx)
+    if not order:
+        return
+    total = len(columns)
+    shared = [d for d in order if len(owners[d]) == total]
+    only_one = [d for d in order if len(owners[d]) != total]
+
+    def _tail(ds_id: str) -> str:
+        rec = by_id[ds_id]
+        return f"`{ds_id}` — {rec.get('reason') or rec.get('label') or ''}"
+
+    st.caption(
+        f"Merged from both profiles above — 🟩 recommended by **both**: {len(shared)}, "
+        f"🔹 recommended by **either** model only: {len(only_one)}."
+    )
+    for ds_id in shared:
+        st.caption(f"🟩 **Both models** — {_tail(ds_id)}")
+    for ds_id in only_one:
+        names = " + ".join(columns[i][0] for i in sorted(owners[ds_id]))
+        st.caption(f"🔹 **{names} only** — {_tail(ds_id)}")
+
+
+# --- Unified Tier-2 panel (2026-12-22 task): ONE picker + ONE trigger + ONE worker -----------
+# A click queues ``eval2_tier2_job`` and launches ONE sequential daemon worker
+# (``_tier2_worker``) that analyzes the targets in order (Model A then Model
+# B), persists EVERY completed model immediately (``mp.cache_profile``) and
+# writes its progress into a PLAIN dict (``eval2_tier2_state``) — the Arena
+# probe contract: the worker NEVER touches ``st.session_state``. The
+# script-thread poller (``_render_tier2_progress``) renders the convention-#1
+# progress bar + the ⏹️ İptal Et / ⏹️ Cancel button (key ``eval2_tier2_cancel``)
+# BEFORE the poll loop, guards a wedged worker with the ``_TIER2_WATCHDOG_SEC``
+# wall-clock watchdog and finalizes on the script thread (``_finalize_tier2``
+# -> localized flash + ``st.rerun()``).
+def _tier2_targets(model_id_a: str, model_id_b: str, *, is_ab: bool) -> list[dict]:
+    """Ordered HF-repo-id Tier-2 targets for the unified panel: Model A, then Model B.
+
+    Local GGUF paths / bare names are NOT HF repos — ``mp.is_hf_repo_id``
+    filters them out (Tier-2 needs a fetchable README.md), so ``single`` mode
+    yields at most ONE target and ``ab`` mode at most TWO (A first — the
+    sequential worker mirrors the benchmark's A-then-B order).
+    """
+    ids = [str(model_id_a or "").strip()]
+    if is_ab:
+        ids.append(str(model_id_b or "").strip())
+    return [{"model_id": mid} for mid in ids if mid and mp.is_hf_repo_id(mid)]
+
+
+def _tier2_button_label(n_targets: int) -> str:
+    """Unified trigger copy: singular for <2 targets, "Both Models" for >=2.
+
+    Pure helper (unit-tested): the label NEVER reverts to the singular form as
+    the target count grows — 0/1 -> "✨ Analyze Model Card with LLM",
+    2+ -> "✨ Analyze Both Models with LLM".
+    """
+    return (
+        "✨ Analyze Both Models with LLM"
+        if int(n_targets or 0) >= 2
+        else "✨ Analyze Model Card with LLM"
+    )
+
+
+def _tier2_progress_text(done: int, total: int, stage: str, lang: str) -> str:
+    """Convention-#1 progress copy for ONE unified Tier-2 worker tick (TR/EN).
+
+    The poller feeds this straight into ``render_progress_bar``: the sequential
+    ``Model i/n`` counter + the localized stage copy (``_TIER2_STAGE_TEXT``).
+    ``done`` counts the models ALREADY completed, so the CURRENT model reads
+    ``min(done, n-1) + 1`` — the ticks run ``Model 1/2`` -> ``Model 2/2`` as
+    the worker moves A -> B, and ``Model 1/1`` in ``single`` mode. Unknown
+    stages degrade to the analyze copy (never raise — convention #8).
+    """
+    n = max(int(total or 0), 1)
+    current = min(max(int(done or 0), 0), n - 1) + 1
+    entry = _TIER2_STAGE_TEXT.get(str(stage or "").strip().lower()) or _TIER2_STAGE_TEXT["analyze"]
+    copy = entry["tr"] if mp.normalize_lang(lang) == "tr" else entry["en"]
+    return f"🧠 Model {current}/{n} — {copy}"
+
+
+def _tier2_fraction(done: int, total: int, stage: str | None = None) -> float:
+    """Monotonic overall progress [0, 1]: completed models + the stage weight.
+
+    ``_TIER2_STAGE_WEIGHTS`` splits one model's slice (fetch < analyze), so the
+    bar never goes backwards: ``(done + weight(stage)) / total`` clamped to
+    [0, 1]. Junk inputs degrade safely (``total<=0`` -> n=1; done clamped).
+    """
+    n = max(int(total or 0), 1)
+    d = float(max(0, min(int(done or 0), n)))
+    w = float(_TIER2_STAGE_WEIGHTS.get(str(stage or ""), 0.0))
+    w = max(0.0, min(1.0, w))
+    return max(0.0, min(1.0, (d + w) / n))
+
+
+def _tier2_worker(state: dict, ctx: dict) -> None:
+    """Unified Tier-2 worker — runs inside the DAEMON thread (script thread polls).
+
+    Writes ONLY into the plain ``state`` dict (the poller reads it between
+    reruns) and NEVER touches ``st.session_state`` or calls any Streamlit
+    element function — the Arena probe contract. Everything UI-facing (the
+    resolved judge client + model, the UI language, the HF token, the ordered
+    targets) was captured on the script thread in ``ctx`` by
+    :func:`_start_tier2_job`.
+
+    The targets run SEQUENTIALLY (Model A then Model B). Cancellation
+    (convention #2): ``stop_check = make_stop_check(state["stop_event"])``
+    gates EVERY boundary (between models, between fetch and judge call) AND is
+    forwarded to ``mp.analyze_and_cache(should_stop=...)`` for token-level
+    stops; a ``RunStopped`` escaping the core marks the job cancelled. Each
+    COMPLETED model is persisted immediately (``mp.cache_profile``), so a
+    mid-run ⏹️ keeps everything already analyzed on disk and skips the rest —
+    the partial-result guarantee the old per-card buttons never had.
+    """
+    targets = list(ctx.get("targets") or [])
+    n = len(targets)
+    lang = str(ctx.get("lang") or "tr")
+    hf_token = ctx.get("hf_token") or None
+    client = ctx.get("client")
+    model_name = str(ctx.get("model_name") or "")
+    stop_event = state.get("stop_event")
+    stop_check = make_stop_check(stop_event)
+    done_n = 0
+    notes: list[str] = []
+    status = "stopped" if stop_event is not None and stop_event.is_set() else "completed"
+
+    def _tick(stage: str, label: str) -> None:
+        state["stage"] = stage
+        state["progress"] = _tier2_fraction(done_n, n, stage)
+        state["status"] = f"{_tier2_progress_text(done_n, n, stage, lang)} · {label}"
+        state["current_label"] = label
+
+    try:
+        for tgt in targets:
+            model_id = str((tgt or {}).get("model_id") or "").strip()
+            label = str((tgt or {}).get("label") or model_id or "?")
+            if not model_id:
+                continue
+            # ⏹️ gate BETWEEN models: a cancel lands BEFORE the next model's
+            # fetch/judge call — the completed models stay cached on disk.
+            if stop_check():
+                status = "stopped"
+                break
+            _tick("fetch", label)
+            try:
+                readme = mp.fetch_readme_text(model_id, hf_token=hf_token)
+            except RunStopped:
+                raise  # user's ⏹️ — the outer handler marks the job cancelled
+            except Exception as exc:
+                notes.append(f"{label}: fetch failed — {type(exc).__name__}: {str(exc)[:120]}")
+                readme = None
+            if stop_check():
+                status = "stopped"
+                break
+            _tick("analyze", label)
+            error_out: dict = {}
+            profile = None
+            try:
+                profile = mp.analyze_and_cache(
+                    model_id, readme,
+                    client=client, model_name=model_name,
+                    lang=lang, error_out=error_out, should_stop=stop_check,
                 )
-                error_out: dict = {}
-                updated: dict | None = None
-                if (readme or "").strip():
-                    updated = mp.analyze_and_cache(
-                        model_id, readme, client=target["client"], model_name=target["model"],
-                        lang=ui_lang, error_out=error_out,
-                    )
-            if not (readme or "").strip():
-                st.warning("No README.md found (local HF cache or Hub) — nothing to analyze.")
-            elif updated is None:
+            except RunStopped:
+                raise  # judge call aborted mid-flight — nothing partial is persisted
+            except Exception as exc:
+                error_out.setdefault("reason", f"{type(exc).__name__}: {str(exc)[:160]}")
+            stopped_now = stop_check()
+            if isinstance(profile, dict) and profile:
+                # Persist IMMEDIATELY per completed model (disk-first cache) —
+                # even when the stop landed right at the finish line.
+                mp.cache_profile(profile, mp.PROFILE_CACHE_FILE)
+                done_n += 1
+                state["done_n"] = done_n
+            elif not stopped_now:
                 reason = str(error_out.get("reason") or "").strip()
-                if reason:
-                    st.warning(f"Tier-2 analysis failed — {reason}")
-                else:
-                    st.warning(
-                        "Tier-2 analysis returned no usable result (judge error or unparseable output)."
-                    )
-            else:
-                _flash("✨ Model-card analysis cached (Tier 2).")
-                st.rerun()
-    return profile
+                notes.append(f"{label}: {reason or 'no usable analysis result'}")
+            if stopped_now:
+                status = "stopped"
+                break
+    except RunStopped:
+        state["cancelled"] = True
+        status = "stopped"
+    except Exception as exc:
+        state["error"] = str(exc)
+        state["exc_type"] = type(exc).__name__
+        status = "error"
+    finally:
+        state["notes"] = notes
+        state["done_n"] = done_n
+        state["status_final"] = status
+        state["done"] = True
+
+
+def _start_tier2_job(targets: list[dict], judge: dict) -> None:
+    """Queue the unified Tier-2 job + launch the sequential daemon worker.
+
+    Script-thread ONLY: captures everything the worker needs (the resolved
+    judge client + model, the UI language, the HF token) into the plain-dict
+    ``ctx``/``state`` pair, stamps the watchdog start (``t0``), starts the
+    daemon thread and reruns — from the next script run the poller
+    (``_render_tier2_progress``) takes over.
+    """
+    lang = _active_ui_lang()
+    stop_event = threading.Event()
+    state: dict = {
+        "active": True,
+        "stop_event": stop_event,
+        "thread": None,
+        "status": "",            # latest localized tick (worker writes)
+        "progress": 0.0,         # latest monotonic fraction (worker writes)
+        "stage": "",             # latest stage key (worker writes)
+        "current_label": "",     # model the worker is on (worker writes)
+        "done_n": 0,             # completed models (worker writes)
+        "notes": [],             # per-model failure reasons (worker writes)
+        "cancelled": False,      # RunStopped escaped the core (worker writes)
+        "error": "",             # unexpected worker crash (worker writes)
+        "exc_type": "",          # crash type name (worker writes)
+        "status_final": "",      # completed / stopped / error (worker writes)
+        "done": False,           # worker finished (worker writes)
+        "t0": time.monotonic(),  # wall-clock watchdog stamp (this function)
+        "timed_out": False,      # watchdog expiry flag (the poller writes)
+    }
+    st.session_state["eval2_tier2_job"] = {
+        "targets": [dict(t) for t in targets],
+        "judge_model": str(judge.get("model") or ""),
+        "judge_label": str(judge.get("label") or ""),
+        "lang": lang,
+    }
+    st.session_state["eval2_tier2_state"] = state
+    st.session_state["eval2_tier2_notes"] = None
+    ctx = {
+        "targets": [dict(t) for t in targets],
+        "lang": lang,
+        "client": judge.get("client"),
+        "model_name": str(judge.get("model") or ""),
+        "hf_token": str(st.session_state.get("hf_token", "") or "").strip() or None,
+    }
+    th = threading.Thread(target=_tier2_worker, args=(state, ctx), daemon=True)
+    state["thread"] = th
+    th.start()
+    st.rerun()
+
+
+def _render_tier2_progress(state: dict) -> None:
+    """Live progress + ⏹️ cancel for the unified Tier-2 job (script-thread poller).
+
+    The same poll-the-plain-dict contract Arena's probe/bulk-judge use:
+
+    * the **⏹️ İptal Et / ⏹️ Cancel** button (key ``eval2_tier2_cancel``)
+      renders BEFORE the poll loop so the click is consumed on this very run —
+      setting ``state['stop_event']`` is its ONLY job (the worker's
+      ``make_stop_check`` turns it into a clean abort at the next boundary);
+    * a convention-#1 ``render_progress_bar`` mirrors the worker's latest tick
+      (``Model i/n`` + TR/EN stage copy + model label) and monotonic fraction;
+    * a wall-clock watchdog (``_TIER2_WATCHDOG_SEC``) expires a wedged worker:
+      stop_event set + ``timed_out`` flag -> the timeout finalize (the daemon
+      thread dies with the process; its late state writes go nowhere).
+    """
+    tr = _active_ui_lang() == "tr"
+    p = st.empty()
+    cancel_label = "⏹️ İptal Et" if tr else "⏹️ Cancel"
+    if not state.get("done") and st.button(
+        cancel_label,
+        key="eval2_tier2_cancel",
+        width="stretch",
+        help=(
+            "Tier-2 model kartı analizlerini durdur — tamamlanan modeller önbellekte kalır"
+            if tr
+            else "Stop the Tier-2 model-card analyses — completed models stay cached"
+        ),
+    ):
+        state["stop_event"].set()
+    t0 = float(state.get("t0") or time.monotonic())
+    while True:
+        if state.get("done"):
+            break
+        # Wall-clock watchdog: never let a wedged judge call keep this loop alive.
+        if not state.get("timed_out") and (time.monotonic() - t0) > _TIER2_WATCHDOG_SEC:
+            state["stop_event"].set()
+            state["timed_out"] = True
+            break
+        frac = float(state.get("progress") or 0.0)
+        text = str(state.get("status") or "").strip() or (
+            "🧠 Tier-2 hazırlanıyor ..." if tr else "🧠 Preparing Tier-2 ..."
+        )
+        render_progress_bar(p, frac, text)
+        time.sleep(_TIER2_POLL_SEC)
+        st.rerun()
+    _finalize_tier2(state)
+
+
+def _finalize_tier2(state: dict) -> None:
+    """Script-thread finalize for the unified Tier-2 job (the worker is done).
+
+    Purges ``eval2_tier2_job`` + ``eval2_tier2_state``, carries the per-model
+    failure reasons across the finalize ``st.rerun()`` via
+    ``eval2_tier2_notes`` (the contract in ``_init_state``) and flashes the
+    localized outcome. Cancel/timeout keep everything already cached on disk.
+    """
+    job = st.session_state.get("eval2_tier2_job")
+    job = job if isinstance(job, dict) else {}
+    total = max(len(job.get("targets") or []), 1)
+    done_n = int(state.get("done_n") or 0)
+    notes = [str(x).strip() for x in (state.get("notes") or []) if str(x).strip()]
+    tr = _active_ui_lang() == "tr"
+    st.session_state["eval2_tier2_job"] = None
+    st.session_state["eval2_tier2_state"] = None
+    st.session_state["eval2_tier2_notes"] = notes or None
+    if state.get("timed_out"):
+        _flash(
+            (f"⏱️ Tier-2 analizi zaman aşımına uğradı — worker durduruldu "
+             f"({done_n}/{total} model önbellekte).")
+            if tr
+            else (f"⏱️ Tier-2 analysis timed out — the worker was stopped "
+                  f"({done_n}/{total} model(s) cached).")
+        )
+    elif state.get("cancelled") or str(state.get("status_final") or "") == "stopped":
+        _flash(
+            (f"⏹ Tier-2 analizi durduruldu — {done_n}/{total} model önbelleğe alındı; "
+             "kalanlar atlandı.")
+            if tr
+            else (f"⏹ Tier-2 analysis stopped — {done_n}/{total} model(s) cached; "
+                  "the rest were skipped.")
+        )
+    elif str(state.get("error") or "").strip():
+        st.session_state["eval2_error_msg"] = (
+            f"Tier-2 analysis failed: {state.get('exc_type') or 'Error'}: {state['error']}"
+        )
+    elif done_n and not notes:
+        _flash(
+            (f"✨ {done_n} model kartı analizi önbelleğe alındı (Tier 2 — {done_n}/{total}).")
+            if tr
+            else (f"✨ {done_n} model-card analysis(es) cached (Tier 2 — {done_n}/{total}).")
+        )
+    elif done_n:
+        _flash(
+            (f"✨ {done_n}/{total} model kartı analizi önbelleğe alındı (Tier 2) — "
+             "bazıları başarısız (notlar aşağıda).")
+            if tr
+            else (f"✨ {done_n}/{total} model-card analysis(es) cached (Tier 2) — "
+                  "some failed (notes below).")
+        )
+    else:
+        _flash(
+            ("⚠️ Tier-2 analizi sonuç üretmedi — jury yapılandırmasını kontrol edin.")
+            if tr
+            else ("⚠️ Tier-2 analysis produced no result — check the judge configuration.")
+        )
+    if notes:
+        tail = f" (+{len(notes) - 2} more)" if len(notes) > 2 else ""
+        st.session_state["eval2_error_msg"] = "Tier-2 — " + " | ".join(notes[:2]) + tail
+    st.rerun()
+
+
+def _render_tier2_panel(targets: list[dict]) -> None:
+    """The ONE unified Tier-2 panel: judge picker + trigger — or the live poller.
+
+    ``ab`` mode calls this ONCE above the two columns (ONE shared judge picker
+    on ``_TIER2_JUDGE_SLOT`` — the old per-slot ``eval2_tier2_a``/``_b``
+    buttons are gone); ``single`` mode calls it under the profile stats. While
+    the job is active the panel degrades to the poller (cancel + progress bar
+    + watchdog) until :func:`_finalize_tier2` takes over.
+    """
+    st.markdown(_TIER2_PANEL_HEADLINE)
+    job = st.session_state.get("eval2_tier2_job")
+    state = st.session_state.get("eval2_tier2_state")
+    if isinstance(job, dict) and isinstance(state, dict) and state.get("active"):
+        _render_tier2_progress(state)  # polls until done, then finalizes (reruns)
+        return
+    if isinstance(job, dict) or isinstance(state, dict):
+        # Stale job/state without an active worker -> clean up (convention #8).
+        st.session_state["eval2_tier2_job"] = None
+        st.session_state["eval2_tier2_state"] = None
+    if not targets:
+        st.caption(
+            "✨ Tier-2 model-card analysis needs an HF repo model (``org/model`` id) — "
+            "local GGUF files only get the Tier-1 profile above."
+        )
+        return
+    judge = _tier2_judge_target(_TIER2_JUDGE_SLOT)
+    if judge is None:
+        return  # _tier2_judge_target already rendered the missing-config caption
+    n = len(targets)
+    names = ", ".join(f"`{t.get('model_id')}`" for t in targets)
+    if st.button(
+        _tier2_button_label(n),
+        key="eval2_tier2_run",
+        type="primary",
+        width="stretch",
+        help=(
+            f"Sends the README.md of {names} to the active judge for a structured "
+            "capability analysis — models run SEQUENTIALLY and each completed model "
+            "is cached immediately (a ⏹️ cancel keeps the finished ones). Smart "
+            "truncation: full text when ≤ 15,000 chars, otherwise first 10,000 + "
+            "last 5,000. Free text follows the UI language (TDK-strict Turkish for "
+            "TR). Results are cached per model + UI language in "
+            ".cache/model_profiles.json."
+        ),
+    ):
+        _start_tier2_job(targets, judge)
+
+
+def _render_profiler_section(
+    spec_a: dict | None, spec_b: dict | None, *, is_ab: bool
+) -> tuple[dict | None, dict | None]:
+    """Render the Tier-1 Model Profile section → ``(profile_a, profile_b)``.
+
+    ``single`` mode renders ONE attributed card (a ``Model: <label>`` sub-caption
+    under the heading): stats, recommendations, the UNIFIED Tier-2 panel and the
+    model's cached Tier-2 expander. ``ab`` mode profiles BOTH specs and renders
+    them side by side in two columns plus one merged recommendation list, with
+    the ONE Tier-2 panel rendered ABOVE the columns and each model's cached
+    Tier-2 expander inside its OWN column (per-model header/footer attribution).
+    When only one of the two ``ab`` specs resolves to a model id (fresh clone /
+    empty selector / profiling failure) the section degrades to a single
+    attributed card instead of drawing an empty half-column.
+
+    Returns the profiles so the caller can feed ``mp.to_meta_profile`` into
+    ``run_evaluation``'s ``model_*_meta`` — exactly like the old per-card helper.
+    """
+    profile_a, model_id_a = _profile_spec(spec_a)
+    profile_b, model_id_b = _profile_spec(spec_b) if is_ab else (None, "")
+    if not model_id_a and not model_id_b:
+        return profile_a, profile_b  # nothing to profile -> no section at all
+
+    st.markdown(_PROFILER_HEADLINE)
+    label_a = _spec_label(spec_a, model_id_a)
+    label_b = _spec_label(spec_b, model_id_b)
+
+    if not (is_ab and profile_a and profile_b):
+        # single mode — or an ``ab`` run whose other half has no usable profile.
+        pick = next(
+            (
+                cand for cand in (
+                    (profile_a, model_id_a, label_a),
+                    (profile_b, model_id_b, label_b),
+                ) if cand[0] is not None
+            ),
+            None,
+        )
+        if pick is None:
+            return profile_a, profile_b
+        profile, model_id, label = pick
+        st.caption(f"Model: {label}")  # explicit attribution (the whole point)
+        _render_profile_stats(profile)
+        _render_single_recs(profile)
+        _render_tier2_panel(_tier2_targets(model_id, "", is_ab=False))
+        _render_llm_analysis(profile, label)
+        return profile_a, profile_b
+
+    # Unified Tier-2 panel (ONE shared judge picker + ONE trigger) ABOVE the two
+    # columns; each column keeps its OWN cached-card expander so the attribution
+    # (headline + "Target model:" footer) stays per-model.
+    _render_tier2_panel(_tier2_targets(model_id_a, model_id_b, is_ab=True))
+    col_a, col_b = st.columns(2)
+    with col_a:
+        st.markdown(f"##### 🅰️ Model A (Baseline): {label_a}")
+        _render_profile_stats(profile_a)
+        _render_llm_analysis(profile_a, label_a)
+    with col_b:
+        st.markdown(f"##### 🅱️ Model B (Candidate): {label_b}")
+        _render_profile_stats(profile_b)
+        _render_llm_analysis(profile_b, label_b)
+
+    st.markdown(_PROFILER_MERGED_HEADLINE)
+    _render_merged_recs([("Model A", profile_a), ("Model B", profile_b)])
+    return profile_a, profile_b
 
 
 # --- Suite configuration (Pillar 3) ---------------------------------------------------
@@ -1063,8 +1622,9 @@ def _render_run_view() -> None:
             spec_b = model_selector("Model B", "eval2_b", gguf_files, default_idx=1)
 
     st.divider()
-    profile_a = _render_profiler_card(spec_a, "a")
-    profile_b = _render_profiler_card(spec_b, "b") if is_ab else None
+    # ONE section renderer for both modes: ``single`` -> one attributed card,
+    # ``ab`` -> both models side by side + a merged dataset recommendation list.
+    profile_a, profile_b = _render_profiler_section(spec_a, spec_b, is_ab=is_ab)
 
     st.divider()
     st.subheader("🧪 Dataset & Sampling Config")
@@ -1283,7 +1843,7 @@ def _pagination_label(page_info: dict) -> str:
     Markdown bold markers are NOT parsed there — the old
     ``Page **1** / 1`` template leaked literal asterisks into the UI. This
     helper therefore returns plain text (``Page 1 / 1 · 16 question(s)``);
-    unit-tested in ``tests/test_eval_lab_v2_ui.py``.
+    unit-tested in ``tests/test_eval_lab_ui.py``.
     """
     return (
         f"Page {page_info['page']} / {page_info['total_pages']}"
@@ -1532,7 +2092,7 @@ def _delete_error_text(target: str, error: BaseException, *, lang: str = "tr") -
     pane, antivirus) is the common case on Windows; every ``OSError`` variant
     (missing path, disk failure) gets the same actionable copy. ``lang``
     follows the sidebar language (``_active_ui_lang``). Pure string helper —
-    unit-tested in ``tests/test_eval_lab_v2_ui.py``.
+    unit-tested in ``tests/test_eval_lab_ui.py``.
     """
     template = (
         _DELETE_ERROR_TR

@@ -77,7 +77,7 @@ EVAL_PY = BASE_DIR / "pages" / "2_Eval_Lab.py"
 # --- Helpers ---------------------------------------------------------------------------
 
 def _app_module():
-    """``app.py`` as a module (same lazy bridge pattern as test_eval_lab_v2_ui).
+    """``app.py`` as a module (same lazy bridge pattern as test_eval_lab_ui).
 
     ``main()`` is ``__name__``-guarded, so importing app.py only runs the light
     top level (constants + defs); it reuses ``sys.modules["app"]`` once any

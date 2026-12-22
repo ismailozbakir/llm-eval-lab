@@ -1391,7 +1391,7 @@ def unsloth_studio_setup_text(base_url: str, *, lang: str = "tr", auth_rejected:
 
     ``lang`` follows the sidebar ``judge_lang`` ("tr" → Turkish, anything else
     → English); an empty URL falls back to ``?`` so the copy stays readable.
-    Unit-tested in ``tests/test_runner.py`` / ``tests/test_eval_lab_v2_ui.py``.
+    Unit-tested in ``tests/test_runner.py`` / ``tests/test_eval_lab_ui.py``.
     """
     url = str(base_url or "").strip() or "?"
     if auth_rejected:
@@ -1557,7 +1557,7 @@ def resolve_local_api_key(
     boundary. The picker/probe paths in ``app.py`` and ``pages/1_Arena.py`` call this so the
     ".env already has the key" case just works; :func:`fetch_openai_models` and
     :func:`run_openai_compatible_batch` apply the same resolution for empty explicit
-    keys. Unit-tested in ``tests/test_runner.py`` / ``tests/test_eval_lab_v2_ui.py`` /
+    keys. Unit-tested in ``tests/test_runner.py`` / ``tests/test_eval_lab_ui.py`` /
     ``tests/test_anthropic_integration.py``.
     """
     explicit = (explicit or "").strip()

@@ -24,7 +24,7 @@ if str(BASE_DIR) not in sys.path:
 
 
 def _app_module():
-    """``app.py`` as a module (same lazy bridge pattern as test_eval_lab_v2_ui).
+    """``app.py`` as a module (same lazy bridge pattern as test_eval_lab_ui).
 
     ``main()`` is ``__name__``-guarded, so importing app.py only runs the light
     top level (constants + defs); reuses ``sys.modules["app"]`` once any other

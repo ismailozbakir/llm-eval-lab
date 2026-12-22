@@ -1417,7 +1417,7 @@ _LOCAL_PROBE_FAIL_EN = (
 
 
 # Localized "stopped" flash for a RerunException interrupt (2026-12-22 audit,
-# task 2) — exact TR/EN templates, unit-tested in tests/test_eval_lab_v2_ui.py.
+# task 2) — exact TR/EN templates, unit-tested in tests/test_eval_lab_ui.py.
 _STOPPED_FLASH_TR = (
     "⏹ Benchmark durduruldu — sayfa yeniden yükleniyor; koşu yarıda kaldı "
     "(kısmi oturumlar diskte, judge aşaması atlandı)."
@@ -1464,7 +1464,7 @@ def _local_probe_error_text(
     (keyless) request — so the copy distinguishes auth-rejected from connection
     refused and offers both fixes (.env ``UNSLOTH_API_KEY`` or in-app **Keyless
     API access → Chat and inference**). Unit-tested in
-    ``tests/test_eval_lab_v2_ui.py``.
+    ``tests/test_eval_lab_ui.py``.
     """
     label = str(server_label or "").strip() or "?"
     url = str(base_url or "").strip() or "?"

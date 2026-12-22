@@ -6,8 +6,10 @@ present (P0#2) and on the Pillar-4 leaderboard — **without exceptions**.
 Also covers the Tier-2 model-card UX (2026-12-21): clean domain-icon bullets +
 badge tags (never raw dict reprs), per-(model_id, lang) analysis selection and
 sidebar ``judge_lang`` resolution + forwarding to ``analyze_and_cache`` (the
-dead ``ui_lang`` key is gone), the localized Tier-2 spinner and the per-question
-judge progress callback (Fix 1 & 3, 2026-12-21).
+dead ``ui_lang`` key is gone), the per-question judge progress callback
+(Fix 1 & 3, 2026-12-21) and the UNIFIED Tier-2 panel (2026-12-22: sequential
+daemon worker + ``render_progress_bar`` stage contract + mid-run cancel keeps
+each completed model cached while skipping the rest).
 
 Fully offline and hermetic:
 
@@ -217,6 +219,179 @@ def test_run_view_ab_mode_shows_model_b(runs_dir: Path):
     assert not at.exception
     assert any("Model B (Candidate)" in s.value for s in at.subheader)
     assert sum("Model Profile" in m.value for m in at.markdown) >= 2
+
+
+# --- Tier-1 Model Profile attribution (2026-12-22) ---------------------------------------
+# The section used to render the SAME "Model Profile — Tier 1" heading twice in
+# ``ab`` mode with no model name on either card. It now attributes every profile
+# (``Model: <label>`` in ``single``) and renders BOTH models side by side with a
+# merged recommendation list in ``ab``. These tests pin that contract with SEEDED
+# Tier-1 profiles (hermetic cache) so the rendered copy is deterministic and the
+# suite stays fully offline — no HF Hub, no model execution.
+
+_ATTRIB_MODEL_A = "attrib/model-a"
+_ATTRIB_MODEL_B = "attrib/model-b"
+
+# Two profiles with a deliberate overlap: ``shared/dolly`` is recommended by BOTH
+# models, ``shared/coder`` only by A and ``shared/chat`` only by B.
+_ATTRIB_SPECS: dict[str, dict] = {
+    _ATTRIB_MODEL_A: {
+        "specialty": "coding", "specialty_label": "Coding", "confidence": 0.82,
+        "specialty_scores": {"coding": 6.0, "math_reasoning": 2.0},
+        "detected_benchmarks": ["humaneval"],
+        "evidence_sources": ["model_id", "hf_config"],
+        "recommended_datasets": [
+            {"dataset_id": "shared/dolly", "label": "Dolly", "reason": "A wants dolly."},
+            {"dataset_id": "shared/coder", "label": "Coder", "reason": "A wants coder."},
+        ],
+    },
+    _ATTRIB_MODEL_B: {
+        "specialty": "turkish", "specialty_label": "Turkish", "confidence": 0.61,
+        "specialty_scores": {"turkish": 5.0, "general_chat": 1.0},
+        "detected_benchmarks": ["mmlu"],
+        "evidence_sources": ["model_id"],
+        "recommended_datasets": [
+            {"dataset_id": "shared/dolly", "label": "Dolly", "reason": "B wants dolly."},
+            {"dataset_id": "shared/chat", "label": "Chat", "reason": "B wants chat."},
+        ],
+    },
+}
+
+
+@pytest.fixture
+def profile_cache_file(runs_dir: Path) -> Path:
+    """The hermetic profiler cache path patched by the ``runs_dir`` fixture."""
+    return mp.PROFILE_CACHE_FILE
+
+
+def _seed_tier1_profiles(cache_file: Path, specs: dict[str, dict]) -> None:
+    """Write deterministic Tier-1 profiles so the section renders without any I/O.
+
+    ``profile_model`` returns a cached entry verbatim when its
+    ``taxonomy_version`` matches, so seeding the hermetic cache pins the exact
+    specialty/confidence/dataset copy the UI must display.
+    """
+    tax_version = mp.load_taxonomy()["version"]
+    entries: dict[str, dict] = {}
+    for model_id, cfg in specs.items():
+        entries[model_id] = {
+            "model_id": model_id, "generated_at": "2026-12-22T00:00:00", "tier": 1,
+            "taxonomy_version": tax_version,
+            "specialty": cfg["specialty"], "specialty_label": cfg["specialty_label"],
+            "confidence": cfg["confidence"], "specialty_scores": cfg["specialty_scores"],
+            "language_scores": {}, "hf_languages": [],
+            "detected_benchmarks": cfg["detected_benchmarks"],
+            "recommended_datasets": cfg["recommended_datasets"],
+            "evidence_sources": cfg["evidence_sources"], "llm_analysis": None,
+        }
+    mp.save_profile_cache(entries, cache_file)
+
+
+def _open_run_view(model_a: str, *, mode: str = erun.MODE_SINGLE, model_b: str = "") -> AppTest:
+    """Run the benchmark view with both HF specs pinned (machine-independent)."""
+    at = _app()
+    at.session_state["eval2_mode"] = mode
+    at.session_state["eval2_a_hf"] = model_a
+    if mode == erun.MODE_AB:
+        at.session_state["eval2_b_hf"] = model_b
+    at.run()
+    return at
+
+
+def test_single_mode_shows_model_attribution_caption(profile_cache_file: Path):
+    """``single`` mode names the profiled model right under the Tier-1 heading."""
+    _seed_tier1_profiles(profile_cache_file, {_ATTRIB_MODEL_A: _ATTRIB_SPECS[_ATTRIB_MODEL_A]})
+    at = _open_run_view(_ATTRIB_MODEL_A)
+    assert not at.exception
+    md = [m.value for m in at.markdown]
+    assert any("Model Profile — Tier 1" in v for v in md)
+    # THE attribution: a caption directly naming the active model.
+    caps = [c.value for c in at.caption]
+    assert f"Model: {_ATTRIB_MODEL_A}" in caps
+    # The caption must not pretend a second model is on the card.
+    assert not any("Model B (Candidate)" in v for v in md)
+    # Single-mode recommendation list keeps its historical look.
+    assert any(
+        "Recommended HF datasets (used by the suite selector below)" in c for c in caps
+    )
+    assert any("`shared/dolly`" in c and "A wants dolly." in c for c in caps)
+
+
+def test_ab_mode_profiles_and_shows_both_models_side_by_side(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """``ab`` mode profiles BOTH specs and labels each column with its own model."""
+    _seed_tier1_profiles(
+        profile_cache_file, {_ATTRIB_MODEL_A: _ATTRIB_SPECS[_ATTRIB_MODEL_A],
+                             _ATTRIB_MODEL_B: _ATTRIB_SPECS[_ATTRIB_MODEL_B]}
+    )
+    calls: list[str] = []
+    real_profile_model = mp.profile_model
+
+    def _spy(model_id: str, *args, **kwargs) -> dict:
+        calls.append(str(model_id))
+        return real_profile_model(model_id, *args, **kwargs)
+
+    monkeypatch.setattr(mp, "profile_model", _spy)
+    at = _open_run_view(_ATTRIB_MODEL_A, mode=erun.MODE_AB, model_b=_ATTRIB_MODEL_B)
+    assert not at.exception
+    # Both models really go through profile_model (A first, then B).
+    assert calls == [_ATTRIB_MODEL_A, _ATTRIB_MODEL_B]
+    md = [m.value for m in at.markdown]
+    # Side-by-side column headers, each naming its own model.
+    assert any(f"Model A (Baseline): {_ATTRIB_MODEL_A}" in v for v in md)
+    assert any(f"Model B (Candidate): {_ATTRIB_MODEL_B}" in v for v in md)
+    # Both columns carry the full stat block (specialty / confidence / evidence).
+    metric_labels = [m.label for m in at.metric]
+    for label in ("Detected specialty", "Confidence", "Evidence sources"):
+        assert metric_labels.count(label) == 2, f"{label} missing from one of the columns"
+    # Per-column copy: A is Coding @82%, B is Turkish @61% — proving the two
+    # columns really hold two DIFFERENT profiles, not the same one twice.
+    specialties = [m.value for m in at.metric if m.label == "Detected specialty"]
+    assert "Coding" in specialties and "Turkish" in specialties
+    confidences = [m.value for m in at.metric if m.label == "Confidence"]
+    assert "82%" in confidences and "61%" in confidences
+    evidence = [m.value for m in at.metric if m.label == "Evidence sources"]
+    assert evidence == ["2", "1"]  # A has 2 evidence sources, B has 1
+    # Confidence + evidence + benchmarks are rendered for BOTH models.
+    caps = [c.value for c in at.caption]
+    assert sum(1 for c in caps if c.startswith("Specialty scores:")) == 2
+    assert sum(1 for c in caps if c.startswith("🏁 Detected benchmarks:")) == 2
+    assert any("`humaneval`" in c for c in caps) and any("`mmlu`" in c for c in caps)
+    # Dual view replaces the per-card dataset list with ONE merged block.
+    assert any("Model Profile Tier 1 (merged)" in v for v in md)
+    assert not any("used by the suite selector below" in c for c in caps)
+
+
+def test_ab_mode_merged_datasets_highlight_both_vs_either(profile_cache_file: Path):
+    """The merged list separates datasets recommended by BOTH vs. by ONE model only."""
+    _seed_tier1_profiles(
+        profile_cache_file, {_ATTRIB_MODEL_A: _ATTRIB_SPECS[_ATTRIB_MODEL_A],
+                             _ATTRIB_MODEL_B: _ATTRIB_SPECS[_ATTRIB_MODEL_B]}
+    )
+    at = _open_run_view(_ATTRIB_MODEL_A, mode=erun.MODE_AB, model_b=_ATTRIB_MODEL_B)
+    assert not at.exception
+    caps = [c.value for c in at.caption]
+    # Overlap counter (1 shared of 3 distinct datasets, 2 single-owner).
+    assert any("recommended by **both**: 1" in c and "**either** model only: 2" in c for c in caps)
+    # shared/dolly -> "Both models"; the A-only and B-only datasets stay attributed.
+    assert any("Both models" in c and "`shared/dolly`" in c for c in caps)
+    assert any("Model A only" in c and "`shared/coder`" in c for c in caps)
+    assert any("Model B only" in c and "`shared/chat`" in c for c in caps)
+    # The single-owner rows never claim both.
+    assert not any("Both models" in c and "`shared/coder`" in c for c in caps)
+
+
+def test_ab_mode_with_unresolvable_model_b_falls_back_to_single_card(profile_cache_file: Path):
+    """Degraded ``ab`` (no Model B) still attributes the one profile it can show."""
+    _seed_tier1_profiles(profile_cache_file, {_ATTRIB_MODEL_A: _ATTRIB_SPECS[_ATTRIB_MODEL_A]})
+    at = _open_run_view(_ATTRIB_MODEL_A, mode=erun.MODE_AB, model_b="")
+    assert not at.exception
+    md = [m.value for m in at.markdown]
+    caps = [c.value for c in at.caption]
+    assert f"Model: {_ATTRIB_MODEL_A}" in caps
+    assert not any("Model B (Candidate):" in v for v in md)
+    assert not any("Model Profile Tier 1 (merged)" in v for v in md)
 
 
 # --- View 2: 📊 Evaluation Run Results -------------------------------------------------------
@@ -571,51 +746,356 @@ def test_judge_progress_cb_renders_per_question_progress(monkeypatch):
     assert calls[5] == (slot, 1.0, "⚖️ Run r1: judged 10/10 questions")
 
 
-def test_tier2_analyze_action_runs_inside_localized_spinner(
-    tier2_cache_file: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """Fix 3: the WHOLE ✨ Analyze action (fetch + judge call) runs inside ONE
-    ``st.spinner`` whose copy follows the sidebar language (TR/EN).
+def test_tier2_progress_bar_stage_contract_tr_en():
+    """Replaces the old per-card spinner test (2026-12-22 unified Tier-2 task).
 
-    AppTest has no spinner accessor, so ``streamlit.spinner`` is spied on (the
-    real spinner still runs — only the text is recorded).
+    The ✨ action no longer blocks inside ``st.spinner``: ONE sequential daemon
+    worker writes stage ticks into the plain state dict and the script-thread
+    poller mirrors them through ``render_progress_bar`` (convention #1) via
+    ``_tier2_progress_text`` — localized TR/EN stage copy (``_TIER2_STAGE_TEXT``)
+    + the ``Model i/n`` sequential counter. Pure-helper pin of that contract.
+    """
+    page = _load_page_module()
+    # TR (the app's session default): both stages + the A -> B counter contract.
+    tr_fetch = page._tier2_progress_text(0, 2, "fetch", "tr")
+    tr_analyze = page._tier2_progress_text(1, 2, "analyze", "tr")
+    assert "Model 1/2" in tr_fetch and "README alınıyor" in tr_fetch
+    assert "Model 2/2" in tr_analyze and "Model kartı analiz ediliyor" in tr_analyze
+    # EN sidebar language -> EN stage copy, same counter contract (loose spellings OK).
+    assert "Model 1/2" in page._tier2_progress_text(0, 2, "fetch", "en")
+    assert "Fetching README" in page._tier2_progress_text(0, 2, "fetch", "en")
+    assert "Model 1/2" in page._tier2_progress_text(0, 2, "analyze", "EN")
+    assert "Analyzing model card" in page._tier2_progress_text(0, 2, "analyze", "EN")
+    # single mode counts 1/1; the final tick still reads the LAST model; unknown
+    # stages degrade to the analyze copy (never raise — convention #8).
+    assert "Model 1/1" in page._tier2_progress_text(0, 1, "fetch", "tr")
+    assert "Model 2/2" in page._tier2_progress_text(2, 2, "analyze", "tr")
+    assert "Model kartı analiz ediliyor" in page._tier2_progress_text(0, 1, "bogus", "tr")
+    # The stage tables the helpers read are TR/EN-complete + fetch < analyze.
+    for stage, texts in page._TIER2_STAGE_TEXT.items():
+        assert texts["tr"] and texts["en"], stage
+    assert page._TIER2_STAGE_WEIGHTS["fetch"] < page._TIER2_STAGE_WEIGHTS["analyze"]
+
+
+# --- Unified Tier-2 panel (2026-12-22 task): sequential worker + poller contract -------------
+# The per-card "✨ Analyze Model Card with LLM" buttons are replaced by ONE panel
+# (ONE shared judge picker on ``_TIER2_JUDGE_SLOT`` + ONE trigger whose label
+# follows the target count). A click queues ``eval2_tier2_job`` and launches ONE
+# sequential daemon worker that writes into the PLAIN ``eval2_tier2_state`` dict
+# (Arena probe contract — never ``st.session_state``); the script-thread poller
+# renders the convention-#1 progress bar + the ⏹️ İptal Et / ⏹️ Cancel button
+# (key ``eval2_tier2_cancel``) BEFORE its poll loop and guards a wedged worker
+# with the ``_TIER2_WATCHDOG_SEC`` wall-clock watchdog. Every completed model is
+# persisted IMMEDIATELY (``mp.cache_profile``), so a mid-run cancel keeps the
+# finished models on disk and skips the rest. All tests below are fully offline:
+# the judge + README fetch are fakes, the profiler cache is hermetic.
+
+_UNI_MODEL_A = "uni/model-a"
+_UNI_MODEL_B = "uni/model-b"
+
+
+def _seed_tier2_card(
+    cache_file: Path, model_id: str, llm_by_lang: dict[str, dict],
+    *, specialty: str = "coding", specialty_label: str = "Coding", confidence: float = 0.9,
+) -> None:
+    """Merge ONE model's Tier-2 profile (Tier-1 stats + cached card) into the cache.
+
+    Mirrors ``_seed_tier2_profile``'s shape but MERGES into whatever is already
+    cached (so both ``ab`` models keep their own attribution + card) and lets
+    the caller override the Tier-1 stat fields (two DIFFERENT profiles).
+    """
+    latest = next(iter(llm_by_lang))
+    profile = {
+        "model_id": model_id, "generated_at": "2026-12-22T00:00:00", "tier": 2,
+        "taxonomy_version": mp.load_taxonomy()["version"],
+        "specialty": specialty, "specialty_label": specialty_label, "confidence": confidence,
+        "specialty_scores": {specialty: 6.0}, "language_scores": {}, "hf_languages": [],
+        "detected_benchmarks": [], "recommended_datasets": [], "evidence_sources": [],
+        "llm_analysis": llm_by_lang[latest],
+        "llm_analysis_lang": latest,
+        "llm_analyses_by_lang": llm_by_lang,
+    }
+    cache = mp.load_profile_cache(cache_file)
+    cache[model_id] = profile
+    mp.save_profile_cache(cache, cache_file)
+
+
+def test_tier2_button_label_and_fraction_helpers_are_monotonic():
+    """Pure-helper contract: the unified button label never reverts to the
+    singular form as targets grow, and the progress fraction is clamped to
+    [0, 1] + strictly monotone along the worker's real tick sequence
+    (completed models, then the fetch < analyze stage order).
+    """
+    page = _load_page_module()
+    one = "✨ Analyze Model Card with LLM"
+    both = "✨ Analyze Both Models with LLM"
+    assert page._tier2_button_label(0) == one
+    assert page._tier2_button_label(1) == one
+    assert page._tier2_button_label(2) == both
+    # Monotone: once "Both Models", NEVER back to the singular label.
+    assert all(page._tier2_button_label(n) == both for n in range(2, 64))
+    # Fraction: strictly increasing along the worker's real tick sequence.
+    seq = [
+        page._tier2_fraction(0, 2, "fetch"),
+        page._tier2_fraction(0, 2, "analyze"),
+        page._tier2_fraction(1, 2, "fetch"),
+        page._tier2_fraction(1, 2, "analyze"),
+        page._tier2_fraction(2, 2, "analyze"),
+    ]
+    assert all(0.0 <= v <= 1.0 for v in seq)
+    assert seq == sorted(seq) and len(set(seq)) == len(seq)
+    # Junk/degenerate inputs stay in bounds (convention #8 — never raise).
+    assert page._tier2_fraction(0, 2) == 0.0
+    assert page._tier2_fraction(99, 2, "analyze") == 1.0
+    assert page._tier2_fraction(3, 2, None) == 1.0
+    assert 0.0 <= page._tier2_fraction(-5, 0, "fetch") <= 1.0
+
+
+def test_tier2_worker_sequential_ticks_and_caches_both(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Unified trigger -> ONE worker -> targets run SEQUENTIALLY (A then B) with
+    ``Model 1/2`` -> ``Model 2/2`` ticks; each completed model is persisted
+    immediately, so BOTH end up in the hermetic profiler cache.
+
+    Drives ``_tier2_worker`` directly (the worker is pure script-thread-free:
+    it only writes the plain ``state`` dict), so the tick snapshots are exact —
+    no thread-timing races.
+    """
+    page = _load_page_module()
+    calls: list[str] = []
+    ticks: list[str] = []
+    stop_cbs: list = []
+    stop_event = threading.Event()
+    state: dict = {"active": True, "stop_event": stop_event,
+                   "status": "", "progress": 0.0, "done_n": 0}
+
+    def fake_analyze(model_id, readme_text, **kw):
+        calls.append(str(model_id))
+        ticks.append(str(state.get("status") or ""))  # the tick the poller would render
+        stop_cbs.append(kw.get("should_stop"))
+        return {"model_id": model_id, "tier": 2, "llm_analysis": {"summary": "x"}}
+
+    monkeypatch.setattr(mp, "analyze_and_cache", fake_analyze)
+    monkeypatch.setattr(mp, "fetch_readme_text", lambda *a, **k: "# README body")
+    ctx = {
+        "targets": [{"model_id": _UNI_MODEL_A}, {"model_id": _UNI_MODEL_B}],
+        "lang": "tr", "client": object(), "model_name": "smoke-judge", "hf_token": None,
+    }
+    page._tier2_worker(state, ctx)
+
+    # Sequential execution: A first, then B — exactly one call each.
+    assert calls == [_UNI_MODEL_A, _UNI_MODEL_B]
+    # The tick visible to the poller when each judge call starts:
+    assert "Model 1/2" in ticks[0] and "Model 2/2" in ticks[1]
+    # Convention #2 wiring: every analyze_and_cache got the worker's stop_check.
+    assert all(callable(cb) for cb in stop_cbs)
+    assert stop_cbs[0]() is False        # event unset -> no stop
+    stop_event.set()
+    assert stop_cbs[0]() is True         # ⏹️ -> the predicate flips
+    # Clean completion + BOTH models persisted per-model (disk-first cache).
+    assert state["done"] and state["done_n"] == 2 and state["status_final"] == "completed"
+    assert not state.get("cancelled") and not state.get("error")
+    cache = mp.load_profile_cache(profile_cache_file)
+    assert _UNI_MODEL_A in cache and _UNI_MODEL_B in cache
+
+
+def test_tier2_unified_button_runs_both_models_sequentially(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """End-to-end (AppTest): the unified "✨ Analyze Both Models with LLM" button
+    queues ONE job; the sequential worker analyzes ``uni/model-a`` ->
+    ``uni/model-b`` (``Model 1/2`` -> ``Model 2/2`` ticks through the
+    convention-#1 progress bar) and BOTH models land in the hermetic profiler
+    cache; the finalize flashes the "cached" outcome and purges the job.
+    """
+    # Ensure sys.modules["app"] exists so the page (re-)imported by AppTest binds
+    # the SPIED render_progress_bar (``from app import ...`` at page top).
+    app_mod = _app_module()
+    bar_calls: list[tuple] = []
+    monkeypatch.setattr(
+        app_mod, "render_progress_bar",
+        lambda slot, frac, text: bar_calls.append((float(frac), str(text))),
+    )
+    calls: list[str] = []
+
+    def fake_analyze(model_id, readme_text, **kw):
+        calls.append(str(model_id))
+        # Hold each judge call long enough that >=1 poll iteration (page rerun +
+        # _TIER2_POLL_SEC sleep) lands inside EACH model's tick window — the
+        # worker overwrites state["status"], so a too-fast fake would let the
+        # first render miss "Model 1/2" entirely.
+        time.sleep(1.5)
+        return {"model_id": model_id, "tier": 2, "llm_analysis": {"summary": "x"}}
+
+    monkeypatch.setattr(mp, "analyze_and_cache", fake_analyze)
+    monkeypatch.setattr(mp, "fetch_readme_text", lambda *a, **k: "# README body")
+    at = _open_run_view(_UNI_MODEL_A, mode=erun.MODE_AB, model_b=_UNI_MODEL_B)
+    assert not at.exception
+    at.session_state["openai_api_key"] = "sk-test"   # cloud-judge gate: key + judge model
+    at.session_state["judge_model"] = "smoke-judge"
+    at.run()
+    btn = next(b for b in at.button if "Analyze Both Models" in (b.label or ""))
+    btn.click()
+    at.run()  # AppTest auto-reruns on st.rerun: poll loop -> finalize -> flash
+    assert not at.exception
+    # Sequential execution: A first, then B — exactly once each.
+    assert calls == [_UNI_MODEL_A, _UNI_MODEL_B]
+    # Convention-#1 bar mirrored the worker's ticks (TR sidebar default): the
+    # sequential counter AND the localized analyze-stage copy. (The fetch tick
+    # is microsecond-fast with the fake fetch — its TR/EN contract is pinned
+    # deterministically by test_tier2_progress_bar_stage_contract_tr_en.)
+    texts = [t for _, t in bar_calls]
+    assert any("Model 1/2" in t for t in texts)
+    assert any("Model 2/2" in t for t in texts)
+    assert any("Model kartı analiz ediliyor" in t for t in texts)
+    # Both models cached (per-model persistence) + the success flash + clean reset.
+    cache = mp.load_profile_cache(profile_cache_file)
+    assert _UNI_MODEL_A in cache and _UNI_MODEL_B in cache
+    assert any(("cached" in s.value.lower()) or ("önbelleğe alındı" in s.value)
+               for s in at.success)
+    assert at.session_state.get("eval2_tier2_job") is None
+    assert at.session_state.get("eval2_tier2_state") is None
+
+
+def test_tier2_panel_header_and_footer_attribute_each_model(profile_cache_file: Path):
+    """Unified panel (``ab`` mode): each cached card names its model TWICE — the
+    expander HEADLINE (``🧠 Tier-2 LLM model-card analysis — <model> (cached)``)
+    and the FOOTER (``Target model: <model> · …``) — so neither card can ever be
+    mistaken for the other's.
+    """
+    _seed_tier2_card(profile_cache_file, _UNI_MODEL_A, {"tr": _TIER2_LLM_TR},
+                     specialty="coding", specialty_label="Coding", confidence=0.82)
+    _seed_tier2_card(profile_cache_file, _UNI_MODEL_B,
+                     {"tr": {**_TIER2_LLM_TR, "summary": "İkinci model kartının özeti."}},
+                     specialty="turkish", specialty_label="Turkish", confidence=0.61)
+    at = _open_run_view(_UNI_MODEL_A, mode=erun.MODE_AB, model_b=_UNI_MODEL_B)
+    assert not at.exception
+    # The panel headline renders ONCE (unified — not once per column).
+    md = [m.value for m in at.markdown]
+    assert sum("🧠 Tier-2 LLM model-card analysis" in v for v in md) == 1
+    # HEADLINE attribution: one expander per model, each naming its own model.
+    labels = [e.label for e in at.expander]
+    assert any(f"🧠 Tier-2 LLM model-card analysis — {_UNI_MODEL_A} (cached)" in l for l in labels)
+    assert any(f"🧠 Tier-2 LLM model-card analysis — {_UNI_MODEL_B} (cached)" in l for l in labels)
+    # FOOTER attribution: "Target model:" + the analysis language/judge per card.
+    caps = [c.value for c in at.caption]
+    assert any(f"Target model: {_UNI_MODEL_A}" in c and "Analysis language: Türkçe" in c
+               for c in caps)
+    assert any(f"Target model: {_UNI_MODEL_B}" in c for c in caps)
+    # The two cards carry DIFFERENT summaries (not the same card twice).
+    assert any("İkinci model kartının özeti." in v for v in md)
+
+
+def test_tier2_ab_columns_carry_per_column_tier2_expanders(profile_cache_file: Path):
+    """The ``ab`` layout: the unified panel sits ABOVE the columns and each
+    column (walked via ``at.columns``) carries EXACTLY ONE Tier-2 expander for
+    its own model — A's card in col_a, B's card in col_b, no cross-column
+    duplicates.
+    """
+    _seed_tier2_card(profile_cache_file, _UNI_MODEL_A, {"tr": _TIER2_LLM_TR},
+                     specialty="coding", specialty_label="Coding", confidence=0.82)
+    _seed_tier2_card(profile_cache_file, _UNI_MODEL_B,
+                     {"tr": {**_TIER2_LLM_TR, "summary": "İkinci model kartının özeti."}},
+                     specialty="turkish", specialty_label="Turkish", confidence=0.61)
+    at = _open_run_view(_UNI_MODEL_A, mode=erun.MODE_AB, model_b=_UNI_MODEL_B)
+    assert not at.exception
+
+    def _tier2_labels_under(block) -> list[str]:
+        out: list[str] = []
+        for child in (getattr(block, "children", None) or {}).values():
+            if getattr(child, "type", "") == "expander":
+                label = str(getattr(child, "label", "") or "")
+                if "🧠 Tier-2" in label:
+                    out.append(label)
+            out.extend(_tier2_labels_under(child))
+        return out
+
+    tier2_cols = [labs for labs in (_tier2_labels_under(col) for col in at.columns) if labs]
+    assert len(tier2_cols) == 2, "each ab column must carry its own Tier-2 card"
+    assert all(len(labs) == 1 for labs in tier2_cols)  # exactly one per column
+    assert _UNI_MODEL_A in tier2_cols[0][0] and _UNI_MODEL_B in tier2_cols[1][0]
+    # And the panel itself stays OUTSIDE the columns (rendered once, above).
+    md = [m.value for m in at.markdown]
+    assert sum("🧠 Tier-2 LLM model-card analysis" in v for v in md) == 1
+
+
+def test_tier2_unified_cancel_mid_run_keeps_model_a_skips_model_b(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """⏹️ mid-run: Model A (already analyzed) STAYS cached, Model B is SKIPPED.
+
+    The fake judge call for A blocks until the cancel lands (bounded — never
+    wedges); the ⏹️ İptal Et button (key ``eval2_tier2_cancel``) is simulated at
+    the widget-FUNCTION level (the same spy technique the "List models" cancel
+    test uses). Everything the cancel drives — the button label + key, the
+    ``stop_event``, the worker's between-model gate and the per-model
+    persistence — is the REAL production code path.
     """
     import streamlit as st_real
 
-    seen: list[str] = []
-    real_spinner = st_real.spinner
+    calls: list[str] = []
+    cancel_labels: list[str] = []
+    waited: list[bool] = []
 
-    def spy(*args, **kwargs):
-        if args:
-            seen.append(str(args[0]))
-        return real_spinner(*args, **kwargs)
+    def fake_analyze(model_id, readme_text, **kw):
+        calls.append(str(model_id))
+        should_stop = kw.get("should_stop")
+        if str(model_id) == _UNI_MODEL_A:
+            # Hold A's judge call until the ⏹️ cancel lands (bounded: ~10 s).
+            saw_stop = False
+            for _ in range(400):
+                if should_stop is not None and should_stop():
+                    saw_stop = True
+                    break
+                time.sleep(0.025)
+            waited.append(saw_stop)
+        return {"model_id": model_id, "tier": 2, "llm_analysis": {"summary": "x"}}
 
-    monkeypatch.setattr(mp, "analyze_and_cache",
-                        lambda model_id, readme_text, **kw: {"model_id": model_id, "tier": 2})
+    monkeypatch.setattr(mp, "analyze_and_cache", fake_analyze)
     monkeypatch.setattr(mp, "fetch_readme_text", lambda *a, **k: "# README body")
-    monkeypatch.setattr(st_real, "spinner", spy)
-    _seed_tier2_profile(tier2_cache_file, {"tr": _TIER2_LLM_TR})
 
-    at = _app()
-    at.session_state["eval2_a_hf"] = _TIER2_MODEL
-    at.session_state["openai_api_key"] = "sk-test"   # cloud-judge gate: key + judge model
+    # Simulate the user clicking ⏹️: return True for the Tier-2 cancel key
+    # (every other button still registers through the real st.button).
+    real_button = st_real.button
+
+    def fake_button(label, *args, **kwargs):
+        if str(kwargs.get("key", "")) == "eval2_tier2_cancel":
+            cancel_labels.append(str(label))
+            return True
+        return real_button(label, *args, **kwargs)
+
+    monkeypatch.setattr(st_real, "button", fake_button)
+
+    at = _open_run_view(_UNI_MODEL_A, mode=erun.MODE_AB, model_b=_UNI_MODEL_B)
+    at.session_state["openai_api_key"] = "sk-test"
     at.session_state["judge_model"] = "smoke-judge"
-    at.session_state["judge_lang"] = "tr"
-    at.session_state["sidebar_judge_lang"] = "tr"
     at.run()
-    next(b for b in at.button if "Analyze Model Card" in (b.label or "")).click()
-    at.run()
+    btn = next(b for b in at.button if "Analyze Both Models" in (b.label or ""))
+    btn.click()
+    at.run()  # auto-rerun: poll loop hits the (simulated) ⏹️ -> abort after A
     assert not at.exception
-    assert any("Model kartı analiz ediliyor" in s for s in seen)   # TR spinner copy
-
-    # flip the sidebar selector -> the next click spins with the EN copy
-    seen.clear()
-    at.radio(key="sidebar_judge_lang").set_value("en")
-    at.run()
-    next(b for b in at.button if "Analyze Model Card" in (b.label or "")).click()
-    at.run()
-    assert not at.exception
-    assert any("Analyzing model card with" in s for s in seen)     # EN spinner copy
+    # The ⏹️ İptal Et button rendered + was "clicked" (TR sidebar default).
+    assert cancel_labels and "İptal Et" in cancel_labels[0]
+    # Model A's judge call observed the stop predicate flip (convention #2).
+    assert waited == [True]
+    # Model B was SKIPPED entirely; Model A was persisted (per-model cache).
+    assert calls == [_UNI_MODEL_A]
+    cache = mp.load_profile_cache(profile_cache_file)
+    entry_a = cache.get(_UNI_MODEL_A) or {}
+    entry_b = cache.get(_UNI_MODEL_B) or {}
+    # Model A carries the Tier-2 card the worker persisted; Model B never
+    # reached the judge (the page's own profiler section may have written B's
+    # Tier-1 profile — that's fine; the contract is the ABSENCE of any Tier-2
+    # signal on B: no tier bump, no llm_analysis).
+    assert entry_a.get("tier") == 2 and entry_a.get("llm_analysis"), \
+        "Model A's Tier-2 card must be cached"
+    assert entry_b.get("tier") != 2 and not entry_b.get("llm_analysis"), \
+        "Model B must never be analyzed after the cancel"
+    # Clean reset + the localized stopped flash (TR: "1/2 ... önbelleğe alındı").
+    assert at.session_state.get("eval2_tier2_job") is None
+    assert at.session_state.get("eval2_tier2_state") is None
+    assert any("1/2" in s.value for s in at.success)
 
 
 # --- "🔎 List models" loading feedback (2026-12-21): shared Arena picker in the v2 judge panel ---
@@ -1244,7 +1724,7 @@ def _hermetic_env(monkeypatch: pytest.MonkeyPatch):
 
 
 _DRIVER_PRELUDE = '''\
-# --- Phase-2 probe driver prelude (generated by tests/test_eval_lab_v2_ui.py) ---
+# --- Phase-2 probe driver prelude (generated by tests/test_eval_lab_ui.py) ---
 import importlib.util
 import sys
 import threading
