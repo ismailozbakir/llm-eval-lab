@@ -33,9 +33,9 @@ Steps
 
 Note
 ----
-``tests/test_app_version.py`` deliberately HARD-PINS the version literals
-(the pin is the drift guard). After a genuine bump, update those literals in
-the test file by hand; step 5 fails loudly until you do.
+``tests/test_app_version.py`` reads its expectations DYNAMICALLY from
+``pyproject.toml`` (tomllib) — never hardcoded — so a bump needs no test
+edits there; step 5 fails loudly only if a fallback constant drifts.
 
 Exit codes: ``0`` success · ``1`` bad version argument · ``2`` step failure.
 """
@@ -226,9 +226,9 @@ def main(argv: list[str] | None = None) -> int:
     rc = run_verification()
     if rc != 0:
         fail(
-            f"verification failed — remember tests/test_app_version.py "
-            f"hard-pins the version literals; update them for v{ver} and "
-            "re-run this script",
+            f"verification failed — tests/test_app_version.py expects every "
+            f"version surface to match pyproject.toml (v{ver}); fix the "
+            "drift and re-run this script",
             code=rc or 2,
         )
     print(f"\n[ok] v{ver} finalized: pyproject.toml + uv.lock + fallback constants "

@@ -1,19 +1,27 @@
 """Unit tests for the app version helper + sidebar version caption (v0.2.0 bump).
 
-Covers ``app.get_app_version()`` (dist-metadata lookup with the ``0.3.0``
-fallback) and pins the subtle ``v<version>`` caption at the foot of
-``render_sidebar()``. Also pins the v0.2.0 follow-up: the ``core/`` outbound
-User-Agent strings resolve dynamically via ``core/version.py`` (zero hardcoded
-``llm-eval-lab/0.1.0`` literals remain in ``core/``). Offline and static where
-possible; the live helper call exercises the real ``importlib.metadata`` path
-(the project runs un-installed via ``[tool.uv] package = false``, so the
-fallback is what ships in dev/CI).
+Covers ``app.get_app_version()`` (dist-metadata lookup with the
+``pyproject.toml``-derived fallback) and pins the subtle ``v<version>`` caption
+at the foot of ``render_sidebar()``. Also pins the v0.2.0 follow-up: the
+``core/`` outbound User-Agent strings resolve dynamically via
+``core/version.py`` (zero hardcoded ``llm-eval-lab/0.1.0`` literals remain in
+``core/``). Offline and static where possible; the live helper call exercises
+the real ``importlib.metadata`` path (the project runs un-installed via
+``[tool.uv] package = false``, so the fallback is what ships in dev/CI).
+
+Every expectation here is DYNAMIC: the expected version is always read from
+``pyproject.toml`` via :func:`_declared_version` (tomllib) — version literals
+are never hardcoded in this file, so a future bump needs no test edits (the
+project rule: "dynamic version assertions in tests — never hardcode version
+literals in version-sync tests").
 """
 from __future__ import annotations
 
 import importlib.metadata
 import os
+import re
 import sys
+import tomllib
 from pathlib import Path
 
 os.environ.setdefault("POLARS_SKIP_CPU_CHECK", "1")
@@ -21,6 +29,17 @@ os.environ.setdefault("POLARS_SKIP_CPU_CHECK", "1")
 BASE_DIR = Path(__file__).resolve().parents[1]
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
+
+
+def _declared_version() -> str:
+    """The version ``pyproject.toml`` declares — the single source of truth.
+
+    Every assertion in this module compares against this DYNAMIC read (tomllib)
+    instead of a hardcoded literal, so ``scripts/bump.py`` releases never need
+    test edits — a drifted fallback constant is the only thing that can fail.
+    """
+    data = tomllib.loads((BASE_DIR / "pyproject.toml").read_text(encoding="utf-8"))
+    return str(data["project"]["version"])
 
 
 def _app_module():
@@ -47,13 +66,14 @@ def _app_module():
     return mod
 
 
-def test_get_app_version_returns_030():
-    """The version helper resolves to "0.3.0": with the project un-installed
-    (package = false) the dist-metadata lookup misses and the fallback
-    constant — kept in sync with pyproject.toml — is what ships."""
+def test_get_app_version_matches_declared_version():
+    """The version helper resolves to the version pyproject.toml declares: with
+    the project un-installed (package = false) the dist-metadata lookup misses
+    and the fallback constant — kept in sync with pyproject.toml — is what ships."""
     app = _app_module()
-    assert app.get_app_version() == "0.3.0"
-    assert app.APP_VERSION_FALLBACK == "0.3.0"
+    declared = _declared_version()
+    assert app.get_app_version() == declared
+    assert app.APP_VERSION_FALLBACK == declared
 
 
 def test_get_app_version_prefers_installed_metadata(monkeypatch):
@@ -65,17 +85,18 @@ def test_get_app_version_prefers_installed_metadata(monkeypatch):
 
 def test_get_app_version_falls_back_on_missing_or_empty_metadata(monkeypatch):
     """PackageNotFoundError (uninstalled) and an empty/garbage metadata value
-    both degrade to the "0.3.0" fallback instead of raising."""
+    both degrade to the pyproject-declared fallback instead of raising."""
     app = _app_module()
+    declared = _declared_version()
 
     def _missing(name):
         raise importlib.metadata.PackageNotFoundError(name)
 
     monkeypatch.setattr(importlib.metadata, "version", _missing)
-    assert app.get_app_version() == "0.3.0"
+    assert app.get_app_version() == declared
 
     monkeypatch.setattr(importlib.metadata, "version", lambda name: "   ")
-    assert app.get_app_version() == "0.3.0"
+    assert app.get_app_version() == declared
 
 
 def test_sidebar_renders_version_caption_at_bottom():
@@ -103,14 +124,16 @@ def test_no_stale_hardcoded_user_agent_left_in_core():
 
 def test_core_user_agent_is_dynamic_with_fallback(monkeypatch):
     """``core.version`` resolves the UA token from dist metadata when present
-    and falls back to ``llm-eval-lab/0.3.0`` when the project runs un-installed
-    (this venv). The cache is restored so no patched value leaks between tests."""
+    and falls back to the pyproject-declared version when the project runs
+    un-installed (this venv). The cache is restored so no patched value leaks
+    between tests."""
     import core.version as cv
 
+    declared = _declared_version()
     saved = cv._VERSION_CACHE
     try:
-        assert cv.get_package_version(refresh=True) == "0.3.0"
-        assert cv.user_agent() == "llm-eval-lab/0.3.0"
+        assert cv.get_package_version(refresh=True) == declared
+        assert cv.user_agent() == f"llm-eval-lab/{declared}"
 
         monkeypatch.setattr(importlib.metadata, "version", lambda name: "9.9.9-test")
         assert cv.get_package_version(refresh=True) == "9.9.9-test"
@@ -124,7 +147,12 @@ def test_core_http_modules_build_user_agent_dynamically():
     the header through the shared ``core.version.user_agent()`` resolver."""
     for name in ("installer.py", "runner.py"):
         src = (BASE_DIR / "core" / name).read_text(encoding="utf-8")
-        assert "llm-eval-lab/0." not in src, f"hardcoded UA version literal in {name}"
+        # Any numeric UA literal is stale (e.g. ``llm-eval-lab/0.1.0``) — the
+        # header must always come from the dynamic resolver, whatever the
+        # current version is.
+        assert not re.search(r"llm-eval-lab/\d", src), (
+            f"hardcoded UA version literal in {name}"
+        )
         assert "user_agent()" in src, f"{name} does not use the dynamic resolver"
 
 
@@ -132,13 +160,8 @@ def test_version_constants_match_pyproject():
     """pyproject.toml is the single source of truth: both fallback constants
     (``app.APP_VERSION_FALLBACK`` + ``core.version.VERSION_FALLBACK``) must
     track it, so a future version bump cannot silently drift."""
-    import tomllib
-
     import core.version as cv
 
-    declared = tomllib.loads(
-        (BASE_DIR / "pyproject.toml").read_text(encoding="utf-8")
-    )["project"]["version"]
-    assert declared == "0.3.0"
+    declared = _declared_version()
     assert _app_module().APP_VERSION_FALLBACK == declared
     assert cv.VERSION_FALLBACK == declared
