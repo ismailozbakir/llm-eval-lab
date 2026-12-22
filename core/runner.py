@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -38,6 +39,7 @@ class _ServerDied(RuntimeError):
 
 
 from core.exceptions import DownloadCancelled, RunStopped  # N8: tek paylasilan tanim
+from core.version import user_agent  # dynamic "llm-eval-lab/<version>" UA (v0.2.0 bump)
 
 
 REQUIRED_ITEM_KEYS = ("id", "prompt")
@@ -130,15 +132,38 @@ def _validate_causal_lm_config(model_id_or_path: str, local_only: bool = False) 
         )
 
 
+# One-time warning latch for _streamlit_has_pending_rerun (2026-12-22 audit):
+# when the installed Streamlit exposes NEITHER queue attribute, Stop polling is
+# silently dead — surface it once per process instead of on every poll.
+_NO_SCRIPT_REQUESTS_WARNED = False
+
+
 def _streamlit_has_pending_rerun() -> bool:
-    """Return True if Streamlit queued a rerun (e.g., user clicked Stop)."""
+    """Return True if Streamlit queued a rerun (e.g., user clicked Stop).
+
+    Streamlit 1.68 renamed the private ``ScriptRunContext._script_requests``
+    queue to the public ``script_requests`` field; BOTH are polled so Stop
+    keeps working across versions (polling only the private attribute silently
+    disabled Stop polling on 1.68+). When neither attribute exists — a future
+    rename or a non-Streamlit caller — a one-time ``logger.warning`` fires and
+    polling degrades to "no pending rerun".
+    """
+    global _NO_SCRIPT_REQUESTS_WARNED
     try:
         from streamlit.runtime.scriptrunner import get_script_run_ctx
 
         ctx = get_script_run_ctx()
         if ctx is None:
             return False
-        req = getattr(ctx, "_script_requests", None)
+        req = getattr(ctx, "script_requests", None) or getattr(ctx, "_script_requests", None)
+        if req is None:
+            if not _NO_SCRIPT_REQUESTS_WARNED:
+                _NO_SCRIPT_REQUESTS_WARNED = True
+                logger.warning(
+                    "Streamlit ScriptRunContext exposes neither 'script_requests' nor "
+                    "'_script_requests'; Stop-rerun polling is disabled for this session."
+                )
+            return False
         state = getattr(req, "_state", None)
         return str(state).endswith("RERUN") if state is not None else False
     except Exception:
@@ -161,6 +186,60 @@ def make_stop_check(stop_event) -> Callable[[], bool]:
             pass
         return _streamlit_has_pending_rerun()
     return _check
+
+
+def _size_sidecar_path(dest: Path) -> Path:
+    """Sidecar file holding the verified byte count of a downloaded artifact."""
+    return dest.with_name(dest.name + ".size")
+
+
+def _write_size_sidecar(dest: Path, size: int) -> None:
+    """Record the verified size of ``dest`` right after promoting its .part file."""
+    try:
+        _size_sidecar_path(dest).write_text(f"{int(size)}", encoding="utf-8")
+    except OSError:
+        logger.warning("Could not write size sidecar for %s", dest)
+
+
+def _read_size_sidecar(dest: Path) -> int | None:
+    """Return the sidecar-recorded size of ``dest``, or None when absent/unparsable."""
+    try:
+        return int(_size_sidecar_path(dest).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _downloaded_file_is_stale(dest: Path, expected_size: int) -> bool:
+    """True when an existing download must be re-fetched instead of reused.
+
+    Cache hits are validated against the ``<dest>.size`` sidecar written
+    post-promotion (the verified byte count): a mismatch against the file's
+    own size — or against the manifest ``expected_size`` when it reports one —
+    means the cached artifact is stale/truncated and gets re-downloaded.
+    Sidecar-less caches (written by older versions) keep the legacy rule: the
+    on-disk size must equal the manifest size whenever the manifest reports
+    one.
+    """
+    try:
+        actual = dest.stat().st_size
+    except OSError:
+        return True
+    recorded = _read_size_sidecar(dest)
+    if recorded is not None:
+        if recorded != actual:
+            logger.warning(
+                "Cached file '%s' (on-disk %d bytes) disagrees with its .size sidecar "
+                "(%d); re-downloading.", dest.name, actual, recorded,
+            )
+            return True
+        if expected_size > 0 and recorded != expected_size:
+            logger.warning(
+                "Cached file '%s' (%d bytes) disagrees with the manifest size (%d); "
+                "re-downloading.", dest.name, actual, expected_size,
+            )
+            return True
+        return False
+    return expected_size > 0 and actual != expected_size
 
 
 def _ensure_hf_model_cached(
@@ -219,7 +298,7 @@ def _ensure_hf_model_cached(
     snapshot_dir.mkdir(parents=True, exist_ok=True)
     refs_dir.mkdir(parents=True, exist_ok=True)
 
-    headers = {"User-Agent": "llm-eval-lab/0.1.0"}
+    headers = {"User-Agent": user_agent()}
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
 
@@ -229,7 +308,7 @@ def _ensure_hf_model_cached(
             raise DownloadCancelled("Model download cancelled by user.")
 
         dest_path = snapshot_dir / filename
-        if dest_path.exists() and (expected_size <= 0 or dest_path.stat().st_size == expected_size):
+        if dest_path.exists() and not _downloaded_file_is_stale(dest_path, expected_size):
             continue
 
         dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -285,7 +364,20 @@ def _ensure_hf_model_cached(
                 if _aborted():
                     raise DownloadCancelled("Model download cancelled by user.")
 
+            # Size integrity (2026-12-22 audit): a short read must never be
+            # promoted into the snapshot cache — delete the .part and fail
+            # loudly instead of poisoning every later cache hit with a
+            # truncated file.
+            if expected_size > 0 and downloaded != expected_size:
+                tmp_file.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"Truncated download: {repo_id}/{filename} is reported as "
+                    f"{expected_size} bytes on the Hub but only {downloaded} arrived. "
+                    "The partial .part file was removed; please retry the download."
+                )
+
             tmp_file.replace(dest_path)
+            _write_size_sidecar(dest_path, downloaded)
             if cb is not None:
                 cb(f"{file_prefix}Completed {filename} | 100.0%", idx / total_files)
         except BaseException:
@@ -340,16 +432,29 @@ def ensure_hf_gguf_downloaded(
     models_dir.mkdir(parents=True, exist_ok=True)
     local_name = Path(filename).name
     dest_path = models_dir / local_name
-    if dest_path.exists() and dest_path.stat().st_size > 0:
-        if progress_cb is not None:
-            progress_cb(f"Using cached GGUF: {local_name}", 1.0)
-        return dest_path
+    if dest_path.exists():
+        try:
+            actual_size = dest_path.stat().st_size
+        except OSError:
+            actual_size = -1
+        recorded = _read_size_sidecar(dest_path)
+        if recorded is not None and recorded != actual_size:
+            # The sidecar says the verified size changed underneath us:
+            # stale cache hit -> re-download (2026-12-22 audit).
+            logger.warning(
+                "Cached GGUF '%s' (on-disk %d bytes) disagrees with its .size "
+                "sidecar (%d); re-downloading.", local_name, actual_size, recorded,
+            )
+        elif actual_size > 0:
+            if progress_cb is not None:
+                progress_cb(f"Using cached GGUF: {local_name}", 1.0)
+            return dest_path
 
     tmp_file = dest_path.with_name(dest_path.name + ".part")
     tmp_file.unlink(missing_ok=True)
 
     file_url = hf_hub_url(repo_id=repo_id.strip(), filename=filename)
-    headers = {"User-Agent": "llm-eval-lab/0.1.0"}
+    headers = {"User-Agent": user_agent()}
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
 
@@ -397,7 +502,18 @@ def ensure_hf_gguf_downloaded(
             if _aborted():
                 raise DownloadCancelled("GGUF download cancelled by user.")
 
+        # Size integrity (2026-12-22 audit): Content-Length promised more than
+        # arrived -> never promote the .part; delete it and fail loudly.
+        if total_bytes > 0 and downloaded != total_bytes:
+            tmp_file.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Truncated download: {repo_id}/{local_name} is reported as "
+                f"{total_bytes} bytes but only {downloaded} arrived. The partial "
+                ".part file was removed; please retry the download."
+            )
+
         tmp_file.replace(dest_path)
+        _write_size_sidecar(dest_path, downloaded)
         if progress_cb is not None:
             progress_cb(f"Downloaded {local_name} to models/ | 100.0%", 1.0)
         return dest_path
@@ -2524,6 +2640,11 @@ def run_openai_compatible_batch(
                     "error": "",
                     "thinking_warning": think_warn,
                 })
+            except RunStopped:
+                # User stopped mid-item (2026-12-22 audit): surface the
+                # cancellation instead of recording it as a per-item error.
+                logger.info("run_openai_compatible_batch aborted by RunStopped at item %d/%d.", idx, total)
+                raise
             except Exception as e:
                 logger.exception("API item %d/%d failed: %s", idx, total, e)
                 results.append({
@@ -2633,6 +2754,11 @@ def purge_orphan_server_procs(tools_dir: str | Path) -> int:
     whose Python process died before its finally blocks could run; those idle
     processes keep VRAM pinned even at 0% GPU utilization and make the next
     server fail with CUDA initialization errors.
+
+    Windows: ``Get-CimInstance Win32_Process`` + ``taskkill /F``. POSIX:
+    ``ps -eo pid=,args=`` (the pgrep -f equivalent) with the SAME resolved
+    ``tools/`` containment rule applied to each process's executable path,
+    then ``SIGKILL`` (2026-12-22 audit).
     """
     killed = 0
     try:
@@ -2644,6 +2770,50 @@ def purge_orphan_server_procs(tools_dir: str | Path) -> int:
         pass
 
     if not _IS_WINDOWS:
+        # POSIX orphan sweep (2026-12-22 audit): the tracked-proc list only
+        # covers THIS session; crashes and session kills leave llama-server
+        # holding VRAM. `ps -eo pid=,args=` lists every process with its full
+        # command line; the first token is the executable. Match it against
+        # the RESOLVED tools/ directory with the same containment rule as the
+        # Windows branch, so servers from any other tools directory are never
+        # touched.
+        tools_abs = str(Path(tools_dir).resolve())
+        try:
+            ps = subprocess.run(
+                ["ps", "-eo", "pid=,args="],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+            )
+            if ps.returncode == 0:
+                for line in ps.stdout.splitlines():
+                    parts = line.split(None, 1)
+                    if len(parts) != 2:
+                        continue
+                    pid_s, rest = parts
+                    if "llama-server" not in rest:
+                        continue
+                    exe = rest.split(None, 1)[0]
+                    if not (exe == tools_abs or exe.startswith(tools_abs + os.sep)):
+                        continue
+                    if not Path(exe).name.startswith("llama-server"):
+                        continue
+                    try:
+                        pid = int(pid_s)
+                    except ValueError:
+                        continue
+                    if pid == os.getpid():
+                        continue
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                        killed += 1
+                        logger.info("Killed orphan llama-server pid=%d exe=%s", pid, exe)
+                    except OSError:
+                        pass
+        except Exception:
+            pass
         return killed
 
     try:
@@ -2656,6 +2826,10 @@ def purge_orphan_server_procs(tools_dir: str | Path) -> int:
             ],
             capture_output=True,
             text=True,
+            # Force UTF-8 decoding (2026-12-22 audit): the default locale code
+            # page raises UnicodeDecodeError on non-ASCII executable paths and
+            # would silently skip the whole sweep.
+            encoding="utf-8",
             timeout=8,
             creationflags=_NO_WINDOW_FLAGS,
         )
@@ -2753,7 +2927,11 @@ def _start_verified_server(
     progress_cb: Callable[[float, float, str], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> tuple[subprocess.Popen, str, Path]:
-    log_path = model_file.parent / f"llama-server-{model_file.stem}.log"
+    # Per-run log filename (2026-12-22 audit): the old fixed per-model name
+    # truncated the previous run's log on every start, destroying crash
+    # forensics for back-to-back runs of the same model.
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    log_path = model_file.parent / f"llama-server-{model_file.stem}-{os.getpid()}-{ts}.log"
     errors: list[str] = []
     log_f = log_path.open("w", encoding="utf-8")
     try:
@@ -2816,6 +2994,15 @@ def _start_verified_server(
                 errors.append(f"port {candidate}: {e}")
                 _terminate_proc(proc)
                 _untrack_server_proc(proc)
+            except BaseException:
+                # KeyboardInterrupt / SystemExit (or any non-Exception
+                # BaseException) landing between Popen and readiness must not
+                # orphan the half-started server: it would survive the run
+                # holding VRAM pinned (convention #5 hygiene). Clean up, then
+                # re-raise untouched (2026-12-22 audit).
+                _terminate_proc(proc)
+                _untrack_server_proc(proc)
+                raise
     finally:
         log_f.close()
 
@@ -2824,6 +3011,43 @@ def _start_verified_server(
         + "\n- ".join(errors)
         + f"\n\nLast log lines:\n{_log_tail(log_path)}"
     )
+
+
+# --- Retryable HTTP statuses (2026-12-22 cross-audit Phase 1) ----------------
+# 408 Request Timeout, 429 Too Many Requests and every 5xx are TRANSIENT
+# server-side conditions: they say nothing about the request payload, so they
+# must never fall through a parameter-variant ladder — re-sending a "lighter"
+# variant against a rate limit or a dying server only burns patience and can
+# deepen the outage. Instead the ladders in _create_completion back off ONCE
+# (stop-aware, so a user Stop during the wait still wins) and retry the SAME
+# payload; a second failure re-raises untouched.
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 429})
+_RETRYABLE_BACKOFF_SEC = 2.0
+
+
+def _is_retryable_status(exc: BaseException) -> bool:
+    """True for transient HTTP statuses worth one patient retry (408, 429, 5xx)."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, bool) or not isinstance(status, int):
+        return False
+    return status in _RETRYABLE_HTTP_STATUSES or 500 <= status <= 599
+
+
+def _stop_aware_backoff(seconds: float, should_stop: Callable[[], bool] | None = None) -> None:
+    """Sleep up to ``seconds`` in 0.25 s slices, aborting early on user stop.
+
+    A retry backoff must never outlast the user's Stop click: when
+    ``should_stop`` flips during the wait, :class:`RunStopped` propagates so
+    batch runners surface a cancellation instead of burning the retry.
+    """
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        if should_stop is not None and should_stop():
+            raise RunStopped("Retry backoff interrupted by user stop.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.25, remaining))
 
 
 _MAX_TOKENS_PARAM_HINT_RE = re.compile(
@@ -3051,6 +3275,7 @@ def _create_completion(
         ]
 
         last_detail = ""
+        retryable_retried = False
         for i, (label, call_kw) in enumerate(attempts):
             try:
                 # _laddered_create absorbs the reasoning-model parameter 400s
@@ -3059,12 +3284,28 @@ def _create_completion(
                 # else 4xx falls through to the next request variant.
                 stream = _laddered_create(call_kw)
             except Exception as e:
-                status = getattr(e, "status_code", None)
-                if status is not None and 400 <= status < 500 and i < len(attempts) - 1:
-                    last_detail = f"{label}: HTTP {status}"
-                    logger.warning("Stream attempt '%s' failed (%s); trying next variant.", label, e)
-                    continue
-                raise
+                if _is_retryable_status(e):
+                    # 408/429/5xx are transient, NOT payload problems: never
+                    # fall through to a lighter variant — one stop-aware
+                    # backoff retry of the SAME variant, then re-raise
+                    # (2026-12-22 audit).
+                    if retryable_retried:
+                        raise
+                    retryable_retried = True
+                    logger.warning(
+                        "Stream attempt '%s' hit retryable HTTP %s; backing off once "
+                        "and retrying the same variant.",
+                        label, getattr(e, "status_code", None),
+                    )
+                    _stop_aware_backoff(_RETRYABLE_BACKOFF_SEC, should_stop)
+                    stream = _laddered_create(call_kw)  # a second failure propagates
+                else:
+                    status = getattr(e, "status_code", None)
+                    if status is not None and 400 <= status < 500 and i < len(attempts) - 1:
+                        last_detail = f"{label}: HTTP {status}"
+                        logger.warning("Stream attempt '%s' failed (%s); trying next variant.", label, e)
+                        continue
+                    raise
 
             content_parts: list[str] = []
             reasoning_parts: list[str] = []
@@ -3073,45 +3314,53 @@ def _create_completion(
             finish_reason = ""
             last_ui = 0.0
 
-            for chunk in stream:
-                if should_stop is not None and should_stop():
-                    break
-                u = getattr(chunk, "usage", None)
-                if u and getattr(u, "completion_tokens", None):
-                    usage_tokens = int(u.completion_tokens)
-                choices = getattr(chunk, "choices", None) or []
-                if choices:
-                    ch = choices[0]
-                    fr = getattr(ch, "finish_reason", None)
-                    if fr:
-                        finish_reason = str(fr)
-                    delta = getattr(ch, "delta", None)
-                    if delta is None:
-                        delta = getattr(ch, "message", None)  # bazi sunucular message bicimi gonderir
-                    if delta is not None:
-                        c_txt = getattr(delta, "content", None)
-                        r_txt = getattr(delta, "reasoning_content", None)
-                        if c_txt:
-                            content_parts.append(c_txt)
-                        if r_txt:
-                            reasoning_parts.append(r_txt)
-                        if c_txt or r_txt:
-                            chunk_count += 1
-                            now = time.monotonic()
-                            if now - last_ui >= 0.10:
-                                last_ui = now
-                                on_chunk(chunk_count)
-
-            close_fn = getattr(stream, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
+            try:
+                for chunk in stream:
+                    if should_stop is not None and should_stop():
+                        # Mid-stream Stop (2026-12-22 audit): propagate
+                        # RunStopped so batch runners surface a cancellation
+                        # instead of recording a partial answer or an
+                        # empty-content diagnostic error.
+                        raise RunStopped("Generation stopped by user mid-stream.")
+                    u = getattr(chunk, "usage", None)
+                    if u and getattr(u, "completion_tokens", None):
+                        usage_tokens = int(u.completion_tokens)
+                    choices = getattr(chunk, "choices", None) or []
+                    if choices:
+                        ch = choices[0]
+                        fr = getattr(ch, "finish_reason", None)
+                        if fr:
+                            finish_reason = str(fr)
+                        delta = getattr(ch, "delta", None)
+                        if delta is None:
+                            delta = getattr(ch, "message", None)  # bazi sunucular message bicimi gonderir
+                        if delta is not None:
+                            c_txt = getattr(delta, "content", None)
+                            r_txt = getattr(delta, "reasoning_content", None)
+                            if c_txt:
+                                content_parts.append(c_txt)
+                            if r_txt:
+                                reasoning_parts.append(r_txt)
+                            if c_txt or r_txt:
+                                chunk_count += 1
+                                now = time.monotonic()
+                                if now - last_ui >= 0.10:
+                                    last_ui = now
+                                    on_chunk(chunk_count)
+            finally:
+                # close() must run on mid-stream exceptions too (broken pipe,
+                # server disconnect, RunStopped): an unclosed SDK stream leaks
+                # the underlying HTTP connection until garbage collection
+                # (2026-12-22 audit).
+                close_fn = getattr(stream, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
             content_joined = "".join(content_parts)
             reasoning_joined = "".join(reasoning_parts)
-            stopped = should_stop is not None and should_stop()
 
             if content_joined.strip() or reasoning_joined.strip():
                 msg = SimpleNamespace(content=content_joined, reasoning_content=reasoning_joined)
@@ -3125,8 +3374,10 @@ def _create_completion(
                     )
                 return resp
 
-            if stopped:
-                break  # kullanici dururdu; teshis uretme, mevcut davranis
+            if should_stop is not None and should_stop():
+                # Stream ended empty exactly as the user stopped: surface a
+                # cancellation, not an empty-content diagnostic error.
+                raise RunStopped("Generation stopped by user before any content arrived.")
 
             last_detail = (
                 f"{label}: HTTP 200 but EMPTY content "
@@ -3170,11 +3421,28 @@ def _create_completion(
     # (chat_template_kwargs unsupported) -> retry without the thinking kwargs
     # (existing behavior).
     with_think = True
+    retryable_retried = False
     while True:
         try:
             resp = _call(with_think)
             break
         except Exception as e:
+            if _is_retryable_status(e):
+                # 408/429/5xx: transient — one stop-aware backoff retry of the
+                # SAME payload, then re-raise. Never a payload-variant
+                # fall-through: the with_think retry below stays for 4xx
+                # (2026-12-22 audit).
+                if retryable_retried:
+                    raise
+                retryable_retried = True
+                logger.warning(
+                    "Retryable server status (HTTP %s); backing off once and "
+                    "retrying the same request.",
+                    getattr(e, "status_code", None),
+                )
+                _stop_aware_backoff(_RETRYABLE_BACKOFF_SEC, should_stop)
+                resp = _call(with_think)  # a second failure propagates
+                break
             status = getattr(e, "status_code", None)
             if status is not None and 400 <= status < 500 and with_think:
                 logger.warning(
@@ -3367,6 +3635,11 @@ def run_gguf_batch(
                     "error": "",
                     "thinking_warning": think_warn,
                 })
+            except RunStopped:
+                # User stopped mid-item (2026-12-22 audit): surface the
+                # cancellation instead of recording it as a per-item error.
+                logger.info("run_gguf_batch aborted by RunStopped at item %d/%d.", idx, total)
+                raise
             except Exception as e:
                 logger.exception("Item %d/%d failed: %s", idx, total, e)
                 results.append({
@@ -3537,6 +3810,7 @@ def run_hf_batch(
     seed: int | None = None,
     should_stop: Callable[[], bool] | None = None,
     download_cb: Callable[[str, float], None] | None = None,
+    hf_token: str | None = None,
 ) -> list[dict]:
     _validate_items(items)
     if not items:
@@ -3564,6 +3838,7 @@ def run_hf_batch(
             _validate_causal_lm_config(model_id_or_path, local_only=is_local_dir)
             resolved_model_dir = _ensure_hf_model_cached(
                 model_id_or_path,
+                hf_token=hf_token,
                 download_cb=download_cb,
                 should_stop=should_stop,
             )
@@ -3671,6 +3946,11 @@ def run_hf_batch(
                     "error": "",
                     "thinking_warning": think_warn,
                 })
+            except RunStopped:
+                # User stopped mid-item (2026-12-22 audit): surface the
+                # cancellation instead of recording it as a per-item error.
+                logger.info("run_hf_batch aborted by RunStopped at item %d/%d.", idx, total)
+                raise
             except Exception as e:
                 logger.exception("Item %d/%d failed: %s", idx, total, e)
                 results.append({

@@ -888,6 +888,25 @@ def _build_work(
 
 
 # --- Per-source judge loops --------------------------------------------------------------
+def _missing_cloud_api_key_text(key_env: str, *, lang: str = "tr") -> str:
+    """Localized TR/EN copy for a missing cloud-judge credential (Phase-3, 2026-12-22).
+
+    Shown BEFORE the OpenAI client is ever constructed — an empty key would
+    otherwise surface as an opaque SDK error deep inside the first judge call.
+    """
+    if str(lang or "tr").strip().lower().startswith("tr"):
+        return (
+            f"☁️ Cloud judge için API anahtarı eksik — {key_env} tanımlı değil. "
+            "Sol Menü → Engine & Credentials bölümünden ekleyin veya .env dosyasına "
+            f"{key_env}=... olarak yazın."
+        )
+    return (
+        f"☁️ Missing API key for the cloud judge — {key_env} is not set. "
+        "Add it under Sidebar → Engine & Credentials, or put "
+        f"{key_env}=... in your .env file."
+    )
+
+
 def _cloud_judge_loop(
     cfg: JudgeConfig,
     kind: str,
@@ -911,10 +930,17 @@ def _cloud_judge_loop(
     never involved).
     """
     anthropic = local_api_key_family(cfg.base_url or "") == "anthropic"
-    if anthropic:
-        key = (cfg.api_key or os.getenv("ANTHROPIC_API_KEY", "")).strip()
-    else:
-        key = (cfg.api_key or os.getenv("OPENAI_API_KEY", "")).strip()
+    key_env = "ANTHROPIC_API_KEY" if anthropic else "OPENAI_API_KEY"
+    key = (cfg.api_key or os.getenv(key_env, "")).strip()
+    if not key:
+        # Phase-3 hardening (2026-12-22): pre-validate the credential BEFORE
+        # constructing OpenAI(...) (or handing the key to the Anthropic helpers)
+        # and fail with a localized TR/EN activation hint instead of an opaque
+        # SDK error on the first judge call. _validate_judge_config already
+        # guards the normal flow; this is the defense-in-depth for direct
+        # callers of the loop (tests, future panels).
+        raise ValueError(_missing_cloud_api_key_text(key_env, lang=str(getattr(cfg, "lang", "") or "tr")))
+    if not anthropic:
         client = OpenAI(api_key=key, timeout=CLOUD_CLIENT_TIMEOUT, max_retries=CLOUD_CLIENT_MAX_RETRIES)
     verdicts: dict[str, dict] = {}
     errors: dict[str, str] = {}

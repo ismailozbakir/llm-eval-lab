@@ -23,7 +23,12 @@ Fully offline and hermetic:
 from __future__ import annotations
 
 import os
+import re
 import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 os.environ.setdefault("POLARS_SKIP_CPU_CHECK", "1")
@@ -1081,3 +1086,590 @@ def test_pagination_bar_renders_without_literal_markdown(populated_runs: Path):
     assert pager, "pagination bar markdown was not rendered"
     assert all("Page **" not in v for v in pager)
     assert any("Page 1 / 1 · 3 question(s)" in v for v in pager)
+
+
+# =====================================================================================
+# Phase 2 — probe watchdog & wedged-probe resilience (2026-12-22 audit, tasks 4 & 5)
+# =====================================================================================
+# ``app.PROBE_WATCHDOG_SEC`` + ``app.probe_timeout_text`` (task 4) and the Arena
+# poll loop's watchdog (task 5) guarantee a wedged model-list worker can never
+# keep the UI hostage: every probe stamps its start time (``t0``); the pollers
+# compare against the budget, set the probe's ``stop_event`` on expiry and
+# surface the localized timeout copy through the SAME error channel connection
+# failures use. The helpers below drive
+# ``pages/1_Arena._probe_local_models_with_feedback`` directly from a minimal
+# AppTest driver app (the page's ``main()`` is ``__name__``-guarded, so importing
+# it only runs defs) against seeded probe state — fully offline, no model
+# execution, no judge calls, no network (``_hermetic_env``).
+
+_VS16 = "\ufe0f"  # Unicode variation selector-16 (emoji presentation form)
+
+# A leading emoji/symbol run (⏱ ⏹ ❌ ℹ 🔍 ⚠ 🔄 ... incl. VS16). Streamlit renders
+# st.error/st.info with its own icon and drops a redundant LEADING emoji from
+# the body — the 2026-12-21 error-path tests above pinned this convention.
+_LEADING_EMOJI_RE = re.compile(
+    "^[\U0001f300-\U0001faff\u2100-\u214f\u2300-\u23ff\u25a0-\u25ff"
+    "\u2600-\u27bf\u2b00-\u2bff\ufe0f]+\s*"
+)
+
+# Same emoji/symbol character class as the leading-run regex above (minus VS16
+# and whitespace): the VS16-toggled form is only meaningful for labels that
+# actually contain such a character — plain text maps to exactly itself.
+_EMOJI_CHAR_RE = re.compile(
+    "[\U0001f300-\U0001faff\u2100-\u214f\u2300-\u23ff\u25a0-\u25ff"
+    "\u2600-\u27bf\u2b00-\u2bff]"
+)
+
+
+def _emoji_variants(label: str) -> set[str]:
+    """Platform-tolerant match set for a rendered label / element text.
+
+    Returns the label as-is, its VS16-toggled forms ("⏹️" <-> "⏹" — the
+    variation selector survives some OS/browser stacks and not others; only
+    generated for labels containing emoji/symbol characters, so plain text
+    stays plain) and the leading-emoji-stripped form of each (Streamlit strips
+    a redundant leading emoji from st.error/st.info bodies). Match with
+    ``value in _emoji_variants(expected)`` or
+    ``any(v in _emoji_variants(expected) for v in rendered_forms)``.
+    """
+    s = str(label)
+    no_vs16 = s.replace(_VS16, "")
+    forms = {s, no_vs16}
+    if _EMOJI_CHAR_RE.search(no_vs16):
+        forms.add(no_vs16 + _VS16)  # a bare symbol gains its emoji-presentation form
+    stripped = {_LEADING_EMOJI_RE.sub("", f) for f in forms}
+    return (forms | stripped) - {""}
+
+
+def _bulk_entry(pfx: str = "wd", **overrides) -> dict:
+    """One probe-state entry, shaped EXACTLY like what the Arena picker's
+    ``_start_local_models_probe`` writes to ``session_state[f"{pfx}_probe"]``
+    (active / stop_event / thread / status / models / error / exc_type /
+    status_code / cancelled / done / t0 / timed_out). ``overrides`` patch any
+    field; ``stop_event`` is a FRESH ``threading.Event`` per call — session
+    state stores objects by reference in-process, so a test can hold the ref
+    and observe the watchdog / cancel flipping it.
+    """
+    state: dict = {
+        "active": True,
+        "stop_event": threading.Event(),
+        "thread": None,
+        "status": "",
+        "models": None,
+        "error": "",
+        "exc_type": "",
+        "status_code": None,
+        "cancelled": False,
+        "done": False,
+        "t0": time.monotonic(),
+        "timed_out": False,
+    }
+    state.update(overrides)
+    return state
+
+
+def _bulk_state(pfx: str = "wd", *, judge_lang: str | None = None, **probe_overrides) -> dict:
+    """Full pre-run session-state seed for a driver-app test: the optional
+    ``judge_lang`` + ``{pfx}_probe`` — the exact keys
+    ``_probe_local_models_with_feedback`` reads and writes."""
+    seed: dict = {}
+    if judge_lang is not None:
+        seed["judge_lang"] = judge_lang
+    seed[f"{pfx}_probe"] = _bulk_entry(pfx, **probe_overrides)
+    return seed
+
+
+def _seed_probe_state(
+    at: AppTest, pfx: str = "wd", *, judge_lang: str | None = None, **probe_overrides
+) -> dict:
+    """Seed a live AppTest's session_state (BEFORE its first run) with a bulk
+    probe state; returns the entry dict so the test keeps the Event reference."""
+    seed = _bulk_state(pfx, judge_lang=judge_lang, **probe_overrides)
+    for key, val in seed.items():
+        at.session_state[key] = val
+    return seed[f"{pfx}_probe"]
+
+
+def _wedged_probe(*, age_sec: float | None = None, **extra) -> dict:
+    """``_bulk_entry`` / ``_bulk_state`` overrides for a worker wedged PAST the
+    watchdog budget: ``done=False`` forever + ``t0`` stamped
+    ``PROBE_WATCHDOG_SEC + margin`` seconds in the past — the poller's watchdog
+    must expire it on the FIRST poll (no sleep/st.rerun), exactly like an
+    unresponsive auto-started server that ignores ``stop_check``."""
+    budget = float(_app_module().PROBE_WATCHDOG_SEC)
+    age = float(age_sec) if age_sec is not None else budget + 30.0
+    kw: dict = {"done": False, "timed_out": False, "t0": time.monotonic() - age}
+    kw.update(extra)
+    return kw
+
+
+def _app_module():
+    """app.py as a module — ``probe_timeout_text`` + ``PROBE_WATCHDOG_SEC`` live
+    there (audit task 4). Lazy: reuses ``sys.modules["app"]`` once any page or
+    driver import has loaded it, mirroring ``_arena_helper_module``'s bridge
+    cache (the pages all ``from app import ...`` under the same key)."""
+    mod = sys.modules.get("app")
+    if mod is not None:
+        return mod
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("app", BASE_DIR / "app.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["app"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop("app", None)
+        raise
+    return mod
+
+
+@contextmanager
+def _hermetic_env(monkeypatch: pytest.MonkeyPatch):
+    """Offline guard for the probe-driver tests: HF/transformers OFF + outbound
+    socket creation blocked — no test can touch the network even if a code path
+    under test regresses into a real call."""
+    import socket
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    monkeypatch.setenv("HF_HUB_DISABLE_TELEMETRY", "1")
+
+    def _blocked(*args, **kwargs):
+        raise AssertionError("hermetic probe test: outbound network access is blocked")
+
+    monkeypatch.setattr(socket, "create_connection", _blocked)
+    yield
+
+
+_DRIVER_PRELUDE = '''\
+# --- Phase-2 probe driver prelude (generated by tests/test_eval_lab_v2_ui.py) ---
+import importlib.util
+import sys
+import threading
+import time
+from pathlib import Path
+
+import streamlit as st
+
+BASE_DIR = Path({base_dir!r})
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+_ARENA_MOD_KEY = "llm_eval_lab_arena_page"  # must match pages/2_Eval_Lab.py bridge
+if _ARENA_MOD_KEY in sys.modules:
+    arena_page = sys.modules[_ARENA_MOD_KEY]
+else:
+    _spec = importlib.util.spec_from_file_location(
+        _ARENA_MOD_KEY, BASE_DIR / "pages" / "1_Arena.py"
+    )
+    assert _spec is not None and _spec.loader is not None
+    arena_page = importlib.util.module_from_spec(_spec)
+    sys.modules[_ARENA_MOD_KEY] = arena_page
+    _spec.loader.exec_module(arena_page)
+
+import app as app_module
+'''
+
+
+def _probe_driver_app(tmp_path: Path, body: str, *, name: str | None = None) -> Path:
+    """Write a minimal Streamlit driver app (prelude + body) into ``tmp_path``
+    and return its path for ``AppTest.from_file``. The prelude imports the Arena
+    page module (``main()`` is ``__name__``-guarded -> only defs run) plus app;
+    the body then drives ``_probe_local_models_with_feedback`` directly against
+    the seeded session state — no full-page render, no model execution."""
+    stem = name or f"probe_driver_{uuid.uuid4().hex[:10]}"
+    script = tmp_path / f"{stem}.py"
+    script.write_text(
+        _DRIVER_PRELUDE.format(base_dir=str(BASE_DIR)) + "\n" + body.rstrip() + "\n",
+        encoding="utf-8",
+    )
+    return script
+
+
+def _driver_app(tmp_path: Path, body: str, *, name: str | None = None) -> AppTest:
+    """``AppTest`` over a fresh driver script (callers seed via ``_seed_probe_state``)."""
+    return AppTest.from_file(str(_probe_driver_app(tmp_path, body, name=name)), default_timeout=TIMEOUT)
+
+
+# --- Unit: the task-4 copy contract + the builder/seed helpers --------------------------
+
+def test_probe_timeout_text_templates_and_runtime_budget():
+    """TR/EN templates interpolate the label + the CURRENT watchdog budget
+    (``.0f`` seconds); empty labels degrade to "?"; the lang resolution is a
+    TR-prefix match with EN fallback (default TR)."""
+    app = _app_module()
+    b_str = f"{float(app.PROBE_WATCHDOG_SEC):.0f}"
+
+    tr = app.probe_timeout_text("Ollama", lang="tr")
+    assert tr.startswith("⏱️ Zaman aşımı — Ollama sunucusundan model listesi")
+    assert f"{b_str} saniye içinde" in tr
+    assert "yeniden deneyin" in tr
+
+    en = app.probe_timeout_text("Ollama", lang="en")
+    assert en.startswith("⏱️ Timeout — could not fetch the model list from Ollama")
+    assert f"within {b_str}s" in en
+    assert "retry with 🔄" in en
+
+    # An explicit budget wins over the module constant (the poll loop passes the
+    # threshold it used, so copy + threshold can never disagree).
+    assert "42 saniye içinde" in app.probe_timeout_text("Srv", lang="tr", budget=42.0)
+    assert "within 7s" in app.probe_timeout_text("Srv", lang="en", budget=7.4)
+
+    # Degraded inputs: empty label -> "?"; TR-prefix lang match; default TR.
+    assert "from ? within" in app.probe_timeout_text("", lang="en")
+    assert app.probe_timeout_text("Srv", lang="TR") == app.probe_timeout_text("Srv", lang="tr")
+    assert app.probe_timeout_text("Srv", lang="tr-TR").startswith("⏱️ Zaman aşımı")
+    assert app.probe_timeout_text("Srv", lang="en-US").startswith("⏱️ Timeout")
+    assert app.probe_timeout_text("Srv") == app.probe_timeout_text("Srv", lang="tr")
+
+
+def test_probe_timeout_text_default_budget_tracks_module_constant(monkeypatch: pytest.MonkeyPatch):
+    """The default budget is read at CALL time — a monkeypatched budget and the
+    threshold a poll loop used can never disagree."""
+    app = _app_module()
+    monkeypatch.setattr(app, "PROBE_WATCHDOG_SEC", 17.0)
+    assert "within 17s" in app.probe_timeout_text("Srv", lang="en")
+    assert "17 saniye içinde" in app.probe_timeout_text("Srv", lang="tr")
+    # An explicit budget still wins over the (patched) constant.
+    assert "within 99s" in app.probe_timeout_text("Srv", lang="en", budget=99.0)
+
+
+def test_emoji_variants_helper_covers_variation_selector():
+    """The matcher helper is platform-tolerant: VS16 on/off in both directions
+    + Streamlit's leading-emoji strip convention (st.error/st.info bodies)."""
+    v = _emoji_variants("⏹️ İptal Et")
+    assert {"⏹️ İptal Et", "⏹ İptal Et", "İptal Et"} <= v
+    assert "⏹️" in _emoji_variants("⏹")  # a bare symbol gains its VS16 form
+    assert "Timeout — X" in _emoji_variants("⏱️ Timeout — X")  # stripped form
+    assert _emoji_variants("plain") == {"plain"}
+
+
+def test_bulk_entry_matches_probe_state_contract():
+    """The builder reproduces the EXACT session-state shape the Arena picker's
+    probe contract uses (task-5 watchdog keys included)."""
+    ev = _bulk_entry("eval2_judge")
+    assert set(ev) >= {
+        "active", "stop_event", "thread", "status", "models", "error",
+        "exc_type", "status_code", "cancelled", "done", "t0", "timed_out",
+    }
+    assert ev["active"] is True and ev["done"] is False
+    assert ev["timed_out"] is False and ev["cancelled"] is False
+    assert ev["error"] == "" and ev["models"] is None
+    assert isinstance(ev["stop_event"], threading.Event) and not ev["stop_event"].is_set()
+    assert ev["t0"] <= time.monotonic()
+    # Fresh Event per call (two probe entries never share one stop event)...
+    assert _bulk_entry()["stop_event"] is not ev["stop_event"]
+    # ...and overrides patch any field.
+    wedged = _bulk_entry("wd", done=True, error="boom", status_code=401, timed_out=True)
+    assert wedged["done"] is True and wedged["error"] == "boom"
+    assert wedged["status_code"] == 401 and wedged["timed_out"] is True
+
+
+def test_bulk_state_nests_entry_under_probe_key():
+    """The seed patch nests the entry under ``{pfx}_probe`` (+ optional judge_lang)."""
+    seed = _bulk_state("wd", judge_lang="en", models=["m1"])
+    assert set(seed) == {"judge_lang", "wd_probe"}
+    assert seed["judge_lang"] == "en"
+    assert seed["wd_probe"]["models"] == ["m1"]
+    assert seed["wd_probe"]["active"] is True
+    # judge_lang omitted -> no stray key.
+    assert set(_bulk_state("x")) == {"x_probe"}
+
+
+def test_wedged_probe_is_beyond_watchdog_budget():
+    """The wedged fixture stamps ``t0`` PAST the live watchdog budget with a
+    never-done worker — the poller must expire it on the first poll."""
+    budget = float(_app_module().PROBE_WATCHDOG_SEC)
+    w = _wedged_probe()
+    assert (time.monotonic() - w["t0"]) > budget
+    assert w["done"] is False and w["timed_out"] is False
+    # Splatted into _bulk_entry the fixture carries a fresh stop event too.
+    full = _bulk_entry("wd", **w)
+    assert isinstance(full["stop_event"], threading.Event) and not full["stop_event"].is_set()
+    # Custom age + extra field pass-through.
+    w2 = _wedged_probe(age_sec=budget + 1.0, status="wedged in a native call")
+    assert budget + 0.5 <= (time.monotonic() - w2["t0"]) <= budget + 5.0
+    assert w2["status"] == "wedged in a native call"
+
+
+def test_seed_probe_state_patches_live_session_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """End-to-end seed path: ``_seed_probe_state`` writes the wedged entry into
+    the RUNNING app's session_state (objects survive by reference) and the
+    driver body observes it verbatim."""
+    body = """
+_s = st.session_state.get("wd_probe")
+assert isinstance(_s, dict), "probe entry missing from session_state"
+st.session_state["obs"] = {
+    "active": bool(_s.get("active")),
+    "done": bool(_s.get("done")),
+    "has_event": isinstance(_s.get("stop_event"), threading.Event),
+    "past_budget": (time.monotonic() - float(_s.get("t0", 0.0))) > arena_page.PROBE_WATCHDOG_SEC,
+    "judge_lang": st.session_state.get("judge_lang"),
+}
+st.success("seeded")
+"""
+    at = _driver_app(tmp_path, body, name="seed_check")
+    _seed_probe_state(at, "wd", judge_lang="tr", **_wedged_probe())
+    with _hermetic_env(monkeypatch):
+        at.run()
+    assert not at.exception
+    assert at.session_state["obs"] == {
+        "active": True, "done": False, "has_event": True,
+        "past_budget": True, "judge_lang": "tr",
+    }
+    assert any("seeded" in s.value for s in at.success)
+
+
+def test_hermetic_env_blocks_outbound_connections(monkeypatch: pytest.MonkeyPatch):
+    """The offline guard actually bites: HF/transformers OFF + socket blocked."""
+    import socket
+
+    with _hermetic_env(monkeypatch):
+        assert os.environ["HF_HUB_OFFLINE"] == "1"
+        assert os.environ["TRANSFORMERS_OFFLINE"] == "1"
+        with pytest.raises(AssertionError, match="hermetic"):
+            socket.create_connection(("example.invalid", 80), timeout=1)
+
+
+def test_probe_driver_app_harness_renders_body(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Harness smoke: the prelude loads the Arena page module + app inside the
+    AppTest runtime and the body runs — before any probe logic is exercised.
+    Also pins the no-op contract: with NO active probe, the poller returns
+    immediately (``start=False``)."""
+    body = """
+assert callable(arena_page._probe_local_models_with_feedback)
+assert callable(arena_page._start_local_models_probe)
+assert app_module.PROBE_WATCHDOG_SEC > 0
+assert callable(app_module.probe_timeout_text)
+assert float(arena_page.PROBE_WATCHDOG_SEC) == float(app_module.PROBE_WATCHDOG_SEC)
+st.session_state["judge_lang"] = "tr"
+arena_page._probe_local_models_with_feedback("none", "http://127.0.0.1:9/v1", "Srv", start=False)
+assert st.session_state.get("none_probe") is None
+st.success("harness-ok")
+"""
+    at = _driver_app(tmp_path, body, name="harness_check")
+    with _hermetic_env(monkeypatch):
+        at.run()
+    assert not at.exception
+    assert any("harness-ok" in s.value for s in at.success)
+
+
+# --- AppTest: the task-5 Arena poll-loop watchdog ---------------------------------------
+
+_WEDGED_OBS_BODY = """
+_state = st.session_state.get("wd_probe")
+assert isinstance(_state, dict), "probe entry missing"
+_stop = _state["stop_event"]
+arena_page._probe_local_models_with_feedback("wd", "http://127.0.0.1:9/v1", "Wedged Server", start=False)
+st.session_state["obs"] = {
+    "stop_set": bool(_stop.is_set()),
+    "timed_out": bool(_state.get("timed_out")),
+    "purged": st.session_state.get("wd_probe") is None,
+    "models": st.session_state.get("wd_models"),
+}
+st.success("driver-done")
+"""
+
+
+def test_arena_probe_watchdog_expiry_stops_worker_and_flags_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Task-5 core: a wedged worker (``done=False`` forever) past the budget ->
+    the poller sets the probe's ``stop_event``, stamps ``timed_out``, purges the
+    probe state and resets the model cache — in ONE run (no sleep/st.rerun)."""
+    at = _driver_app(tmp_path, _WEDGED_OBS_BODY, name="wd_flags")
+    _seed_probe_state(at, "wd", judge_lang="tr", **_wedged_probe())
+    with _hermetic_env(monkeypatch):
+        at.run()
+    assert not at.exception
+    obs = at.session_state["obs"]
+    assert obs["stop_set"] is True   # the wedged worker's stop signal fired
+    assert obs["timed_out"] is True  # watchdog expiry flag stamped
+    assert obs["purged"] is True     # probe state removed from session_state
+    assert obs["models"] == []       # model cache reset (no partial list)
+    assert any("driver-done" in s.value for s in at.success)
+
+
+def test_arena_probe_watchdog_expiry_is_bounded_not_infinite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The watchdog's whole point: the call RETURNS in bounded wall-clock time
+    even though the fake worker never finishes — without it the poll loop would
+    st.rerun() until the 180 s budget and the AppTest would time out."""
+    body = """
+arena_page._probe_local_models_with_feedback("wd", "http://127.0.0.1:9/v1", "Wedged Server", start=False)
+st.success("returned")
+"""
+    t_start = time.monotonic()
+    at = _driver_app(tmp_path, body, name="wd_bounded")
+    _seed_probe_state(at, "wd", **_wedged_probe())
+    with _hermetic_env(monkeypatch):
+        at.run()
+    elapsed = time.monotonic() - t_start
+    assert not at.exception
+    assert any("returned" in s.value for s in at.success)
+    assert elapsed < 60.0, f"watchdog did not bound the poll loop ({elapsed:.1f}s)"
+
+
+def test_arena_probe_error_path_surfaces_localized_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A finished-but-failed probe (the worker wrote ``error`` + ``exc_type``):
+    the SAME localized failure channel as the 2026-12-21 tests — st.error
+    (template) + technical caption, models reset, probe purged."""
+    body = """
+arena_page._probe_local_models_with_feedback("wd", "http://127.0.0.1:9/v1", "Ollama", start=False)
+st.session_state["obs"] = {
+    "purged": st.session_state.get("wd_probe") is None,
+    "models": st.session_state.get("wd_models"),
+}
+"""
+    at = _driver_app(tmp_path, body, name="wd_error")
+    _seed_probe_state(
+        at, "wd", judge_lang="tr",
+        done=True, error="connection refused", exc_type="RuntimeError",
+        t0=time.monotonic() - 2.0,
+    )
+    with _hermetic_env(monkeypatch):
+        at.run()
+    assert not at.exception
+    obs = at.session_state["obs"]
+    assert obs["purged"] is True and obs["models"] == []
+    arena = _arena_helper_module()
+    expected = arena._local_probe_error_text("Ollama", "http://127.0.0.1:9/v1", lang="tr")
+    variants = _emoji_variants(expected)
+    assert any(e.value in variants for e in at.error)
+    assert any("connection refused" in c.value for c in at.caption)  # technical detail kept
+
+
+def test_arena_probe_cancel_button_stops_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """⏹️ Cancel on a LIVE (non-wedged) probe: the stop event reaches the worker,
+    which flips ``cancelled`` + ``done`` -> localized cancellation banner +
+    clean reset. A FRESH ``t0`` must NOT trip the watchdog (timed_out stays
+    False) — the complement of the expiry tests above."""
+    import streamlit as st_real
+
+    body = """
+_state = st.session_state.get("wd_probe")
+assert isinstance(_state, dict), "probe entry missing"
+
+def _fake_worker():
+    # Stands in for fetch_openai_models honoring stop_check (convention #2):
+    # the cancel click -> RunStopped -> cancelled + done.
+    _state["stop_event"].wait(timeout=15)
+    _state["cancelled"] = True
+    _state["done"] = True
+
+threading.Thread(target=_fake_worker, daemon=True).start()
+arena_page._probe_local_models_with_feedback("wd", "http://127.0.0.1:9/v1", "Ollama", start=False)
+st.session_state["obs"] = {
+    "stop_set": bool(_state["stop_event"].is_set()),
+    "timed_out": bool(_state.get("timed_out")),
+    "models": st.session_state.get("wd_models"),
+}
+"""
+    # Pre-armed click: the probe's cancel key returns True on every run (the
+    # fake_button pattern test_list_models_cancel_button_stops_probe uses).
+    clicked: list[str] = []
+    real_button = st_real.button
+
+    def fake_button(label, *args, **kwargs):
+        if str(kwargs.get("key", "")).endswith("_probe_cancel"):
+            clicked.append(str(label))
+            return True
+        return real_button(label, *args, **kwargs)
+
+    monkeypatch.setattr(st_real, "button", fake_button)
+    at = _driver_app(tmp_path, body, name="wd_cancel")
+    _seed_probe_state(at, "wd", judge_lang="tr", t0=time.monotonic())  # FRESH t0
+    with _hermetic_env(monkeypatch):
+        at.run()
+    assert not at.exception
+    assert clicked and "İptal Et" in clicked[0]  # TR cancel label rendered + clicked
+    obs = at.session_state["obs"]
+    assert obs["stop_set"] is True
+    assert obs["timed_out"] is False  # the watchdog did NOT fire (fresh t0)
+    banner = "ℹ️ Model listeleme kullanıcı tarafından iptal edildi."
+    assert any(i.value in _emoji_variants(banner) for i in at.info)
+    assert obs["models"] == []  # clean reset
+
+
+def test_arena_probe_happy_path_caches_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A finished SUCCESSFUL probe: the model list is cached under
+    ``{pfx}_models``, no error/info surfaces, the probe state is purged and the
+    ✅ progress line renders (the contract the picker reads back)."""
+    body = """
+arena_page._probe_local_models_with_feedback("wd", "http://127.0.0.1:9/v1", "Ollama", start=False)
+st.session_state["obs"] = {
+    "purged": st.session_state.get("wd_probe") is None,
+    "models": st.session_state.get("wd_models"),
+}
+"""
+    at = _driver_app(tmp_path, body, name="wd_happy")
+    _seed_probe_state(
+        at, "wd", judge_lang="en", done=True,
+        models=["llama3.1:8b", "qwen2.5:7b"], t0=time.monotonic() - 1.0,
+    )
+    with _hermetic_env(monkeypatch):
+        at.run()
+    assert not at.exception
+    obs = at.session_state["obs"]
+    assert obs["models"] == ["llama3.1:8b", "qwen2.5:7b"]
+    assert obs["purged"] is True
+    assert not at.error and not at.info
+    assert any("models found" in m.value for m in at.markdown)  # ✅ EN progress line
+
+
+def test_arena_rerun_exception_contract():
+    """Audit task-2 contract: RerunException derives from BaseException —
+    ``except Exception`` NEVER catches it, which is why the synchronous batch
+    block catches it explicitly (recording the localized stopped flash) and
+    re-raises instead of swallowing control flow as an error."""
+    try:
+        from streamlit.runtime.scriptrunner_utils.exceptions import RerunException
+    except ImportError:  # pragma: no cover — legacy Streamlit module layout
+        from streamlit.runtime.scriptrunner.exceptions import RerunException
+
+    assert issubclass(RerunException, BaseException)
+    assert not issubclass(RerunException, Exception)
+
+    swallowed = False
+    try:
+        try:
+            raise RerunException("stop")
+        except Exception:  # must NOT catch a BaseException-derived signal
+            swallowed = True
+    except RerunException:
+        pass
+    assert not swallowed, "except Exception caught a BaseException-derived RerunException"
+
+    # The Arena page imports it defensively (the module moved between releases)
+    # and catches it explicitly around the synchronous batch block.
+    src = (BASE_DIR / "pages" / "1_Arena.py").read_text(encoding="utf-8")
+    assert "except RerunException:" in src
+    assert "from streamlit.runtime.scriptrunner_utils.exceptions import RerunException" in src
+
+
+def test_arena_probe_watchdog_timeout_rendering_tr_en(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Flagship rendering check (task 5): watchdog expiry surfaces
+    ``app.probe_timeout_text`` through st.error — TR by default, EN when the
+    sidebar ``judge_lang`` is EN — the same single-source copy the unit tests
+    pin, rendered through the live Arena poll loop."""
+    body = """
+arena_page._probe_local_models_with_feedback("wd", "http://127.0.0.1:9/v1", "Wedged Server", start=False)
+st.session_state["obs"] = {"purged": st.session_state.get("wd_probe") is None}
+"""
+    app = _app_module()
+    with _hermetic_env(monkeypatch):
+        at_tr = _driver_app(tmp_path, body, name="wd_tr")
+        _seed_probe_state(at_tr, "wd", judge_lang="tr", **_wedged_probe())
+        at_tr.run()
+        assert not at_tr.exception
+        expected_tr = app.probe_timeout_text("Wedged Server", lang="tr")
+        assert any(e.value in _emoji_variants(expected_tr) for e in at_tr.error)
+        assert at_tr.session_state["obs"]["purged"] is True
+
+        at_en = _driver_app(tmp_path, body, name="wd_en")
+        _seed_probe_state(at_en, "wd", judge_lang="en", **_wedged_probe())
+        at_en.run()
+        assert not at_en.exception
+        expected_en = app.probe_timeout_text("Wedged Server", lang="en")
+        assert any(e.value in _emoji_variants(expected_en) for e in at_en.error)
+        # No cross-talk: the TR run never renders the EN copy (and vice-versa).
+        assert not any(e.value in _emoji_variants(expected_en) for e in at_tr.error)

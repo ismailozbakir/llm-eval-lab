@@ -193,7 +193,7 @@ def _detect_disk_info(disk_mount: str) -> tuple[str, str]:
             if base_dev.startswith("nvme"):
                 return "NVMe SSD", friendly or "NVMe Drive"
             rot_file = Path(f"/sys/block/{base_dev}/queue/rotational")
-            if rot_file.exists() and rot_file.read_text().strip() == "1":
+            if rot_file.exists() and rot_file.read_text(encoding="utf-8").strip() == "1":
                 return "HDD", friendly or "Hard Disk"
             return "SATA SSD", friendly or "Linux Disk"
 
@@ -306,12 +306,12 @@ def _detect_network_info() -> tuple[str, str, str]:
                 for iface in net_dir.iterdir():
                     if iface.name == "lo":
                         continue
-                    oper = (iface / "operstate").read_text().strip() if (iface / "operstate").exists() else ""
+                    oper = (iface / "operstate").read_text(encoding="utf-8").strip() if (iface / "operstate").exists() else ""
                     if oper == "up":
                         if (iface / "wireless").exists():
                             return "Wi-Fi", f"Connected: {iface.name}", f"Linux Wireless ({iface.name})"
                         spd_file = iface / "speed"
-                        spd = spd_file.read_text().strip() if spd_file.exists() else ""
+                        spd = spd_file.read_text(encoding="utf-8").strip() if spd_file.exists() else ""
                         if spd.isdigit() and int(spd) >= 1000:
                             gbps = int(spd) // 1000
                             return f"Ethernet {gbps}G", f"Connected: {gbps} Gbps", f"Linux Ethernet ({iface.name})"
@@ -336,8 +336,13 @@ def _detect_cpu_name() -> str:
                 winreg.HKEY_LOCAL_MACHINE,
                 r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
             )
-            name, _ = winreg.QueryValueEx(key, "ProcessorNameString")
-            winreg.CloseKey(key)
+            # Phase-3 hardening (2026-12-22): QueryValueEx can raise (missing
+            # value, access denied, ...) — try/finally guarantees the registry
+            # key handle is closed on EVERY path instead of leaking it.
+            try:
+                name, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+            finally:
+                winreg.CloseKey(key)
             if str(name).strip():
                 return " ".join(str(name).split())
 
@@ -378,7 +383,7 @@ def _detect_cpu_usage_pct() -> float:
 
         if "linux" in sys_name and Path("/proc/stat").exists():
             def _read_stat() -> tuple[int, int]:
-                vals = [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:8]]
+                vals = [int(x) for x in Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0].split()[1:8]]
                 idle = vals[3] + vals[4]
                 return idle, sum(vals)
 

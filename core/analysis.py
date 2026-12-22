@@ -454,6 +454,18 @@ def comparison_bars_html(pairs: list[dict], label_a: str, label_b: str) -> str:
     return f'{css}<div class="vc-bars-wrap">{header}{"".join(rows)}</div>'
 
 
+def md_escape_cell(value: Any) -> str:
+    """Escape a single Markdown TABLE CELL for safe embedding in ``| ... |`` rows.
+
+    Phase-3 hardening (2026-12-22): run data (question ids, test types, model
+    labels) can contain literal ``|`` characters, which would split the cell and
+    corrupt the exported table. Every unescaped pipe becomes ``\\|``; the
+    negative lookbehind makes the pass IDEMPOTENT — already-escaped pipes are
+    never double-escaped, so callers may escape defensively more than once.
+    """
+    return re.sub(r"(?<!\\)\|", r"\\|", str(value))
+
+
 def build_report_markdown(
     *,
     title: str,
@@ -512,7 +524,9 @@ def build_report_markdown(
         out.append("| | A | B |")
         out.append("|---|---|---|")
         for name, av, bv in table_rows:
-            out.append(f"| {name} | {av} | {bv} |")
+            out.append(
+                f"| {md_escape_cell(name)} | {md_escape_cell(av)} | {md_escape_cell(bv)} |"
+            )
         out.append("")
 
     for heading, body in extra_sections:

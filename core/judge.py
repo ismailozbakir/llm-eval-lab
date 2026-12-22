@@ -657,6 +657,40 @@ def _ctx_score(context_k: int) -> int:
     return 0 if context_k >= 500 else (1 if context_k >= 200 else 2)
 
 
+def _sanitize_judge_catalog(raw: Any) -> list[dict[str, Any]]:
+    """Defensive pass over the raw ``catalog`` list from assets/judge_data.json.
+
+    Phase-3 hardening (2026-12-22): a hand-edited or corrupt catalog must never
+    crash the recommender, the 404 fallback chain or the trending helpers. The
+    pass DROPS entries that are not dicts or carry no non-empty ``model`` id
+    (duplicate ids collapse to the first occurrence) and COERCES the optional
+    scoring fields to safe types (missing/corrupt -> neutral defaults), so every
+    returned entry is guaranteed to have all the keys those callers index
+    directly: ``model``, ``reasoning_tier``, ``cost_profile``, ``latency_rank``,
+    ``context_k``, ``json_rank``. Extra curation fields are preserved as-is.
+    """
+    if not isinstance(raw, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        model = str(entry.get("model") or "").strip()
+        if not model or model in seen:
+            continue
+        seen.add(model)
+        out = dict(entry)  # keep any extra curation fields intact
+        out["model"] = model
+        out["reasoning_tier"] = str(entry.get("reasoning_tier") or "").strip().lower()
+        out["cost_profile"] = str(entry.get("cost_profile") or "").strip().lower()
+        out["latency_rank"] = _num_or(entry.get("latency_rank"), int, 0)
+        out["context_k"] = _num_or(entry.get("context_k"), int, 0)
+        out["json_rank"] = _num_or(entry.get("json_rank"), int, 0)
+        cleaned.append(out)
+    return cleaned
+
+
 def recommend_judge_model(
     reasoning_tier: str = "strong",
     cost_profile: str = "balanced",
@@ -680,8 +714,10 @@ def recommend_judge_model(
     c_target = _COST_ORDER.get(req_cost, 2)
     wt, wc, wl, wx, wj = _PRIO_WEIGHTS.get(req_prio, _PRIO_WEIGHTS["balanced"])
 
-    catalog = _load_judge_data().get("catalog", [])
-    if not isinstance(catalog, list) or not catalog:
+    # Sanitized (Phase-3): malformed entries dropped, optional fields coerced —
+    # _score_candidate below indexes every field directly and can no longer KeyError.
+    catalog = _sanitize_judge_catalog(_load_judge_data().get("catalog", []))
+    if not catalog:
         logger.warning("Judge catalog missing/invalid in %s; recommendation unavailable.", JUDGE_DATA_FILE)
         return {
             "model": "", "catalog_model": "",
@@ -772,11 +808,11 @@ def _model_trend_rank(model_id: str, catalog_order: dict[str, int]) -> tuple:
 
 def get_trending_judge_models() -> list[str]:
     """Return active OpenAI judge models ordered from newest/most trending down to older models."""
-    catalog = _load_judge_data().get("catalog", [])
+    # Sanitized (Phase-3): every entry is a dict with a guaranteed model id.
+    catalog = _sanitize_judge_catalog(_load_judge_data().get("catalog", []))
     catalog_order = {
-        str(e.get("model", "")).strip().lower(): idx
+        str(e["model"]).strip().lower(): idx
         for idx, e in enumerate(catalog)
-        if isinstance(e, dict) and e.get("model")
     }
 
     raw_pool: list[str] = []
@@ -949,10 +985,10 @@ def sync_judge_catalog_status(force: bool = False) -> dict:
         docs_ids = _parse_models_md_ids(md_text)
         if not docs_ids:
             raise ValueError("models.md fetched but 0 model ids parsed; page format may have changed.")
+        # Sanitized (Phase-3): drift check compares against well-formed ids only.
         catalog_ids = [
-            str(e.get("model", ""))
-            for e in _load_judge_data().get("catalog", [])
-            if isinstance(e, dict) and e.get("model")
+            e["model"]
+            for e in _sanitize_judge_catalog(_load_judge_data().get("catalog", []))
         ]
         try:
             priced_ids = list(sync_openai_pricing_cache(force=False).keys())
@@ -1042,8 +1078,10 @@ def _fallback_judge_candidates() -> list[str]:
     seed = (judge_data.get("default_seed_judge") or "").strip()
     if seed:
         _add(seed)
+    # Sanitized (Phase-3): the sort key + _add index the tier/cost/model fields
+    # directly — a malformed catalog entry can no longer break the 404 chain.
     for _, entry in sorted(
-        enumerate(judge_data.get("catalog", [])),
+        enumerate(_sanitize_judge_catalog(judge_data.get("catalog", []))),
         key=lambda p: (
             -_TIER_ORDER.get(p[1]["reasoning_tier"], 2),
             _COST_ORDER.get(p[1]["cost_profile"], 2),

@@ -11,6 +11,7 @@ import os
 os.environ["HF_HUB_DISABLE_XET"] = "1"
 
 import re
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -78,6 +79,27 @@ BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
 
 load_dotenv(ENV_FILE, override=True)
+
+# --- App version (v0.2.0 bump, 2026-12-22) ----------------------------------------
+# Single source of truth: pyproject.toml's ``version``, read back through the
+# installed distribution metadata (importlib.metadata). The project intentionally
+# runs UN-installed (``[tool.uv] package = false``), so the lookup raises
+# PackageNotFoundError in normal dev/CI runs — the fallback constant keeps the
+# sidebar version caption honest without requiring an editable install. Bump
+# APP_VERSION_FALLBACK together with pyproject.toml on every release.
+APP_VERSION_FALLBACK = "0.2.0"
+
+
+def get_app_version() -> str:
+    """Return the app version: dist metadata first, ``APP_VERSION_FALLBACK`` otherwise."""
+    try:
+        from importlib.metadata import version as _metadata_version
+
+        resolved = str(_metadata_version("llm-eval-lab")).strip()
+    except Exception:
+        resolved = ""  # uninstalled (PackageNotFoundError) or any metadata hiccup
+    return resolved or APP_VERSION_FALLBACK
+
 
 # Sidebar page-navigation enlargement (2026-12-21 UX task): Streamlit's classic
 # multi-page mode renders every pages/*.py entry inside [data-testid="stSidebarNav"]
@@ -175,7 +197,15 @@ def get_hardware_profile() -> HardwareProfile:
     return detect_hardware(BASE_DIR)
 
 def _save_env_var(var_name: str, value: str) -> None:
-    """Write or update a single KEY=VALUE entry in .env and reload immediately."""
+    """Write or update a single KEY=VALUE entry in .env and reload immediately.
+
+    Atomic rewrite (2026-12-22 Phase-3 hardening): the new content is written
+    to a temporary file in the SAME directory and swapped in with
+    ``os.replace`` — a crash/power loss mid-save can never leave a
+    half-written .env behind (the old file either stays fully intact or is
+    fully replaced). On any failure the temp file is removed and the original
+    .env (and ``os.environ``) stay untouched.
+    """
     cleaned = value.strip()
     lines: list[str] = []
     pattern = re.compile(rf"^\s*{re.escape(var_name)}\s*=")
@@ -185,7 +215,18 @@ def _save_env_var(var_name: str, value: str) -> None:
                 lines.append(line)
     if cleaned:
         lines.append(f"{var_name}={cleaned}")
-    ENV_FILE.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    payload = "\n".join(lines) + ("\n" if lines else "")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{ENV_FILE.name}.", suffix=".tmp", dir=str(ENV_FILE.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(payload)
+        os.replace(tmp_path, ENV_FILE)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     if cleaned:
         os.environ[var_name] = cleaned
     else:
@@ -913,6 +954,9 @@ def render_sidebar(header_fn: Callable[[], None] | None = None) -> None:
             help="Optional system-level instruction prepended to every prompt for both models.",
         )
 
+        # v0.2.0 (2026-12-22): subtle build-version caption at the sidebar foot.
+        st.caption(f"v{get_app_version()}")
+
 
 @st.cache_data(ttl=120, show_spinner=False)
 def _cached_list_hf_ggufs(repo_id: str, hf_token: str) -> list[tuple[str, int]]:
@@ -982,6 +1026,40 @@ def render_chat_filter_toggle(key_prefix: str) -> bool:
         key=f"{key_prefix}_chat_filter",
         help=labels.get("toggle_help") or None,
     ))
+
+
+# Wall-clock watchdog for the model-list probe poll loops (2026-12-22 audit,
+# task 4): ``fetch_openai_models`` can auto-start a server and scan Studio's
+# port range; if the worker ever wedges in a way that ignores ``stop_check``
+# (e.g. an unresponsive process blocked in a native call), the poll-forever
+# ``sleep(0.15) + st.rerun()`` loop would keep the UI hostage forever. Every
+# probe stamps its start time (``t0``); the pollers compare against this
+# budget, set the probe's ``stop_event`` on expiry and surface the localized
+# timeout copy instead. Module-level so tests can monkeypatch it.
+PROBE_WATCHDOG_SEC = 180.0
+
+
+def probe_timeout_text(label: str, *, lang: str = "tr", budget: float | None = None) -> str:
+    """Localized wall-clock timeout copy for a wedged model-list probe.
+
+    Pure string helper (TR/EN via the sidebar ``judge_lang``) — unit-tested in
+    ``tests/test_eval_lab_v2_ui.py``. ``budget`` defaults to the CURRENT
+    ``PROBE_WATCHDOG_SEC`` (read at call time so monkeypatched budgets and the
+    threshold the poll loop used can never disagree).
+    """
+    if budget is None:
+        budget = PROBE_WATCHDOG_SEC
+    lbl = str(label or "").strip() or "?"
+    if str(lang or "tr").strip().lower().startswith("tr"):
+        return (
+            f"⏱️ Zaman aşımı — {lbl} sunucusundan model listesi {budget:.0f} saniye içinde "
+            "alınamadı. Sunucu yanıt vermiyor olabilir; lütfen uygulamayı kontrol edip "
+            "🔄 ile yeniden deneyin."
+        )
+    return (
+        f"⏱️ Timeout — could not fetch the model list from {lbl} within {budget:.0f}s. "
+        "The server may be unresponsive; check the app and retry with 🔄."
+    )
 
 
 def _forget_stale_select_value(widget_key: str, options: list) -> None:
@@ -1190,18 +1268,18 @@ def model_selector(label: str, key_prefix: str, gguf_files: list[Path], default_
         if preset == "OpenAI Cloud":
             api_key = st.session_state.get("openai_api_key", "")
         elif preset == "Anthropic (Claude)":
-            # Anthropic key isolation (2026-12-21 Anthropic task): the sidebar
-            # Anthropic key field wins, then the Custom API Key field, then
-            # ANTHROPIC_API_KEY from .env. resolve_local_api_key's anthropic
-            # family reads ONLY that variable and returns "" when unset, so
-            # OPENAI_API_KEY can NEVER leak to api.anthropic.com.
+            # Anthropic key isolation (2026-12-21 Anthropic task + 2026-12-22
+            # Phase-3 hardening): the sidebar Anthropic key field wins, then
+            # ANTHROPIC_API_KEY from .env. The Custom API Key fallback was
+            # REMOVED — that field belongs to the LOCAL endpoint family
+            # (Ollama / LM Studio / Unsloth), and a local key typed there must
+            # NEVER reach api.anthropic.com. resolve_local_api_key's anthropic
+            # family reads ONLY ANTHROPIC_API_KEY and returns "" when unset, so
+            # neither OPENAI_API_KEY nor a stale local key can leak to Anthropic.
             api_key = resolve_local_api_key(
                 base_url,
                 server_label=preset,
-                explicit=(
-                    st.session_state.get("anthropic_api_key", "")
-                    or st.session_state.get("api_custom_key", "")
-                ),
+                explicit=st.session_state.get("anthropic_api_key", ""),
             )
             if not api_key:
                 st.warning(
@@ -1247,6 +1325,14 @@ def model_selector(label: str, key_prefix: str, gguf_files: list[Path], default_
                 "active": True, "stop_event": stop_event, "thread": None,
                 "status": "", "models": None, "sizes": None,
                 "error": "", "cancelled": False, "done": False,
+                # Stale-probe + watchdog stamps (2026-12-22 audit, task 4):
+                # ``preset``/``base_url`` identify WHICH server this probe
+                # queried (the finalize guard below discards results whose
+                # preset no longer matches the selector); ``t0`` feeds the
+                # wall-clock watchdog in the poll loop; ``timed_out`` is the
+                # watchdog's expiry flag.
+                "preset": preset, "base_url": base_url,
+                "t0": time.monotonic(), "timed_out": False,
             }
             st.session_state[probe_key] = state
 
@@ -1283,9 +1369,19 @@ def model_selector(label: str, key_prefix: str, gguf_files: list[Path], default_
 
         # Auto-probe on preset change — NON-blocking since the 2026-12-21 cancel
         # task (was a blocking spinner; now a daemon thread + the poll block below).
+        # Stale-probe cancellation (2026-12-22 audit, task 4): when the preset
+        # changes WHILE a probe is in flight, that probe belongs to the OLD
+        # endpoint — keep polling it would finalize the OLD server's model list
+        # under the NEW preset's cache keys. Request its stop (the worker's
+        # stop_check turns it into a RunStopped) and start the new preset's
+        # probe; the finalize guard below is the second line of defense.
         if st.session_state.get(last_preset_key) != preset:
             st.session_state[last_preset_key] = preset
-            if base_url and not probe_active:
+            if probe_active and isinstance(probe, dict):
+                probe["stop_event"].set()
+                probe = None
+                probe_active = False
+            if base_url:
                 _start_api_probe()
                 probe = st.session_state.get(probe_key)
                 probe_active = True
@@ -1305,8 +1401,18 @@ def model_selector(label: str, key_prefix: str, gguf_files: list[Path], default_
                 # Its ONLY job: raise the stop event — the runner's stop_check
                 # turns it into a RunStopped; the finalize below renders the banner.
                 probe["stop_event"].set()
+            # Wall-clock watchdog (2026-12-22 audit, task 4): ``t0`` was stamped
+            # when the probe started; a worker wedged past the budget (e.g. an
+            # unresponsive auto-started server that ignores stop_check) must not
+            # keep this poll-forever loop alive — set its stop_event and break
+            # out to the localized timeout finalize below.
+            t0 = float(probe.get("t0") or time.monotonic())
             while True:
                 if probe.get("done"):
+                    break
+                if not probe.get("timed_out") and (time.monotonic() - t0) > PROBE_WATCHDOG_SEC:
+                    probe["stop_event"].set()
+                    probe["timed_out"] = True
                     break
                 status = str(probe.get("status") or "")
                 render_progress_bar(
@@ -1319,7 +1425,21 @@ def model_selector(label: str, key_prefix: str, gguf_files: list[Path], default_
             # keys the selector below reads, purge the probe state, and fall
             # through (no rerun — the selectbox picks up fresh values same-run).
             st.session_state.pop(probe_key, None)
-            if probe.get("cancelled"):
+            if str(probe.get("preset") or "") != str(preset):
+                # Stale-probe guard (2026-12-22 audit, task 4): the preset
+                # changed mid-poll — this probe's result belongs to the OLD
+                # endpoint. Discard it (and clear the caches) instead of
+                # poisoning the new preset's model list.
+                st.session_state[models_cache_key] = []
+                st.session_state[sizes_cache_key] = {}
+                st.session_state[err_key] = ""
+            elif probe.get("timed_out"):
+                # Watchdog expiry: localized timeout error through the same
+                # error channel the connection failures use (rendered below).
+                st.session_state[models_cache_key] = []
+                st.session_state[sizes_cache_key] = {}
+                st.session_state[err_key] = probe_timeout_text(preset, lang=judge_lang)
+            elif probe.get("cancelled"):
                 st.session_state[models_cache_key] = []
                 st.session_state[sizes_cache_key] = {}
                 st.session_state[err_key] = ""
@@ -1527,9 +1647,14 @@ def _render_hardware_banner() -> None:
             </div>
         </div>
         <script>
+        const TELEMETRY_URL = "{telemetry_url}";
         async function refreshHw() {{
+            // Phase-3 hardening (2026-12-22): ensure_telemetry_server degrades to
+            // "" when the port-0 bind fails (OSError) — fetching "" would hit the
+            // page URL itself, so skip the refresh loop entirely in that case.
+            if (!TELEMETRY_URL) return;
             try {{
-                const r = await fetch("{telemetry_url}", {{ cache: "no-store" }});
+                const r = await fetch(TELEMETRY_URL, {{ cache: "no-store" }});
                 if (!r.ok) return;
                 const d = await r.json();
                 document.getElementById("gpu-bar").style.width = d.gpu_pct + "%";

@@ -155,12 +155,6 @@ HF_TOKEN=hf_...               # gated / private Hugging Face models (optional)
 - **Linux** — the installer selects the Ubuntu CUDA build when an NVIDIA GPU is detected and falls back to the CPU build otherwise.
 - **Model weights** — drop local GGUF files into `models/` (created on demand, gitignored), or let the studio download them from Hugging Face.
 
-Environment sanity check (interpreter, packages, binary checksums, writability):
-
-```bash
-uv run python verify_setup.py
-```
-
 ---
 
 ## 📁 Project Architecture
@@ -198,7 +192,6 @@ llm-eval-lab/
 │   └── readme/                     # README screenshots
 ├── tests/                          # pytest suite — 714 tests, no network required
 ├── .github/workflows/tests.yml     # cross-platform CI (windows / ubuntu / macos)
-├── verify_setup.py                 # environment sanity check
 ├── pyproject.toml · uv.lock        # deterministic dependency lock
 ├── .env.example                    # key template
 ├── models/                         # local GGUF weights   (created at runtime, gitignored)

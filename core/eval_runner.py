@@ -562,6 +562,9 @@ def _execute_model(
         progress_cb=_wrap_runner_progress(
             progress_cb, *(0.05, 0.50) if role == "model_a" else (0.50, 0.95)
         ),
+        # Phase-3 hardening (2026-12-22): forward the session HF token so gated /
+        # private repos download on this path too (the hf_gguf branch already did).
+        hf_token=hf_token,
         **common,
     )
 

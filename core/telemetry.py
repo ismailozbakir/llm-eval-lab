@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import platform
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -14,6 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from core.hardware import HardwareProfile, _detect_cpu_usage_pct, _detect_ram_gb, detect_hardware
+
+logger = logging.getLogger(__name__)
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 _SERVER_LOCK = threading.Lock()
@@ -240,7 +242,10 @@ def ensure_telemetry_server(workspace: str | Path = ".") -> str:
                         payload = json.dumps(collect_live_metrics(ws_path)).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
+                        # Phase-3 hardening (2026-12-22): no CORS header — the
+                        # banner runs in a SAME-ORIGIN iframe on 127.0.0.1 and
+                        # fetch() with default credentials needs no wildcard
+                        # grant; dropping it keeps the endpoint strictly local.
                         self.send_header("Cache-Control", "no-store")
                         self.end_headers()
                         self.wfile.write(payload)
@@ -256,13 +261,21 @@ def ensure_telemetry_server(workspace: str | Path = ".") -> str:
             def log_message(self, format: str, *args) -> None:
                 return
 
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        sock.close()
-
-        srv = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
+        # Phase-3 hardening (2026-12-22): bind the server DIRECTLY on port 0 and
+        # read the OS-assigned port back from ``srv.server_address[1]``. The old
+        # probe-then-rebind dance (bind a throwaway socket, read its port, close
+        # it, rebind the SAME port) had a TOCTOU race — another process could
+        # claim the port in between, or the rebind itself could fail. A failed
+        # bind (OSError: port range exhausted, permission, ...) degrades to ""
+        # — the banner's refresh JS guards an empty URL — instead of crashing
+        # the whole page render.
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        except OSError as exc:
+            logger.warning("Telemetry server could not bind on 127.0.0.1:0: %s", exc)
+            return ""
         srv.daemon_threads = True
+        port = int(srv.server_address[1])
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         _TELEMETRY_URL = f"http://127.0.0.1:{port}/metrics"

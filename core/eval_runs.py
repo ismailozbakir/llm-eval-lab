@@ -38,6 +38,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -886,22 +887,72 @@ def format_run_label(info: RunInfo) -> str:
 
 
 # --- Deletion & migration (P0#2) --------------------------------------------------------
-def delete_run(run_dir: str | Path) -> None:
-    """Delete one run directory recursively. Missing directories are a no-op."""
+# Windows lock-safe deletion (2026-12-22 Phase-3 hardening): antivirus / search
+# indexer / a still-closing file handle can hold a just-written run file for a
+# few hundred ms, making the FIRST rmtree attempt fail with PermissionError or
+# another OSError. Retry with exponential backoff before giving up. ``delete_all``
+# keeps iterating across the remaining runs and reports stubborn paths through
+# the optional ``failures_out`` list — the int return contract (how many runs
+# were removed) is unchanged for existing callers.
+_DELETE_RETRY_ATTEMPTS = 4
+_DELETE_RETRY_BASE_DELAY_SEC = 0.05
+
+
+def _rmtree_with_retry(path: Path, *, attempts: int = _DELETE_RETRY_ATTEMPTS) -> None:
+    """``shutil.rmtree`` with exponential-backoff retries for transient locks.
+
+    Raises the LAST OSError when every attempt failed (callers decide whether
+    to surface it via ``failures_out`` or a log line).
+    """
+    attempts = max(1, int(attempts))
+    last_exc: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(_DELETE_RETRY_BASE_DELAY_SEC * (2 ** attempt))
+    assert last_exc is not None  # attempts >= 1 guarantees one recorded failure
+    raise last_exc
+
+
+def delete_run(run_dir: str | Path, *, failures_out: list | None = None) -> None:
+    """Delete one run directory recursively. Missing directories are a no-op.
+
+    Retry-with-backoff (Windows lock-safe, Phase-3): after all attempts fail
+    the error is logged and recorded in ``failures_out`` (when given) — a
+    stubborn file lock never crashes the caller.
+    """
     run_dir = Path(run_dir)
     if not run_dir.is_dir():
         logger.warning("delete_run: not a directory, skipping: %s", run_dir)
         return
-    shutil.rmtree(run_dir)
+    try:
+        _rmtree_with_retry(run_dir)
+    except OSError as exc:
+        logger.error("delete_run: could not delete %s after retries: %s", run_dir, exc)
+        if failures_out is not None:
+            failures_out.append(str(run_dir))
+        return
     logger.info("Deleted run directory: %s", run_dir)
 
 
-def delete_all(runs_dir: str | Path = RUNS_DIR, include_orphans: bool = True) -> int:
+def delete_all(
+    runs_dir: str | Path = RUNS_DIR,
+    include_orphans: bool = True,
+    *,
+    failures_out: list | None = None,
+) -> int:
     """Delete all ``run_*`` directories; return how many were removed.
 
     With ``include_orphans=True`` (default, P0#2) runs without a usable
     ``meta.json`` are removed too; with ``False`` only identifiable runs are.
-    Anything not prefixed with ``run_`` is never touched.
+    Anything not prefixed with ``run_`` is never touched. A run whose deletion
+    keeps failing (Windows lock) does NOT abort the sweep: iteration continues
+    with the remaining runs, the failed path is appended to ``failures_out``
+    (when given) and excluded from the returned count.
     """
     runs_dir = Path(runs_dir)
     if not runs_dir.is_dir():
@@ -912,8 +963,10 @@ def delete_all(runs_dir: str | Path = RUNS_DIR, include_orphans: bool = True) ->
             continue
         if not include_orphans and load_meta(p) is None:
             continue
-        delete_run(p)
-        deleted += 1
+        failures_before = len(failures_out) if failures_out is not None else 0
+        delete_run(p, failures_out=failures_out)
+        if failures_out is None or len(failures_out) == failures_before:
+            deleted += 1
     return deleted
 
 

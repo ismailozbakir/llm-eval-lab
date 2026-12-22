@@ -22,6 +22,7 @@ GITHUB_RELEASE_BY_TAG_API = f"https://{_API_HOST}{_API_PATH}/tags"
 
 
 from core.exceptions import DownloadCancelled  # N8: paylasilan tanim
+from core.version import user_agent  # dynamic "llm-eval-lab/<version>" UA (v0.2.0 bump)
 
 _PROGRESS_BAR_WIDTH = 24
 _UNICODE_BAR_GLYPHS = ("█", "░")
@@ -102,7 +103,7 @@ def _read_nightly_tag_asset(assets: list[dict]) -> str | None:
         return None
     req = urllib.request.Request(
         tag_asset["browser_download_url"],
-        headers={"User-Agent": "llm-eval-lab/0.1.0"},
+        headers={"User-Agent": user_agent()},
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -116,7 +117,7 @@ def _fetch_release_by_tag(tag: str) -> dict | None:
     req = urllib.request.Request(
         f"{GITHUB_RELEASE_BY_TAG_API}/{tag}",
         headers={
-            "User-Agent": "llm-eval-lab/0.1.0",
+            "User-Agent": user_agent(),
             "Accept": "application/vnd.github+json",
         },
     )
@@ -131,7 +132,7 @@ def _fetch_latest_release(target_platform: str | None = None) -> dict:
     req = urllib.request.Request(
         GITHUB_RELEASES_API,
         headers={
-            "User-Agent": "llm-eval-lab/0.1.0",
+            "User-Agent": user_agent(),
             "Accept": "application/vnd.github+json",
         },
     )
@@ -217,7 +218,7 @@ def _download_file(
     label: str = "Downloading",
     should_stop: Callable[[], bool] | None = None,
 ) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": "llm-eval-lab/0.1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent()})
     with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
         total = int(resp.headers.get("Content-Length", 0))
         downloaded = 0
@@ -493,7 +494,7 @@ def ensure_llama_cpp(
     if sha_asset:
         req = urllib.request.Request(
             sha_asset["browser_download_url"],
-            headers={"User-Agent": "llm-eval-lab/0.1.0"},
+            headers={"User-Agent": user_agent()},
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
             for line in resp.read().decode("utf-8", errors="replace").splitlines():

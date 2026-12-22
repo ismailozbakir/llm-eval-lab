@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+# Native crash tracebacks (2026-12-22 audit, task 1): app.py enables
+# faulthandler in ITS module body — but this page must not depend on that
+# import chain succeeding for crash diagnostics. Direct page navigation /
+# standalone runs get the same segfault traceback dump as the main app.
+import faulthandler
+
+faulthandler.enable()
+
 import json
 import math
 import random
@@ -23,10 +31,22 @@ from app import (
     _SIDEBAR_NAV_CSS,
     get_hardware_profile,
     model_selector,
+    PROBE_WATCHDOG_SEC,
+    probe_timeout_text,
     render_chat_filter_toggle,
     render_progress_bar,
     render_sidebar,
 )
+
+# RerunException (2026-12-22 audit, task 2): a BaseException-derived
+# control-flow signal — `except Exception` NEVER catches it. The synchronous
+# batch-run block catches it explicitly to record the localized stopped flash
+# before re-raising. Safe fallback import: the canonical module moved between
+# Streamlit releases.
+try:
+    from streamlit.runtime.scriptrunner_utils.exceptions import RerunException
+except ImportError:  # pragma: no cover — legacy Streamlit module layout
+    from streamlit.runtime.scriptrunner.exceptions import RerunException
 from core.hardware import recommended_context_size
 from core.installer import detect_platform, server_binary_name
 # Unified chat-capable filter (ROADMAP Priority-2 modality guard, 2026-12-21):
@@ -758,10 +778,18 @@ def _render_io_block(e_j: dict) -> None:
 def _judge_entry(
     entry: dict, kind: str, base_url: str, local_model: str | None, lang: str, seed: int,
     api_key: str = "", cloud_provider: str = "openai",
+    openai_api_key: str | None = None, judge_model: str | None = None,
 ) -> dict:
     """Single manual judge call (cloud or local); returns verdict dict, raises on error.
 
     Shared by the single re-judge and bulk judge paths (2026-12-20).
+
+    ``openai_api_key`` / ``judge_model`` (2026-12-22 audit, task 3) — the
+    sidebar OpenAI credential + judge model captured ON THE SCRIPT THREAD.
+    The bulk-judge worker runs off-thread and may NEVER touch
+    ``st.session_state``; when these are given, the cloud-OpenAI path uses
+    them instead of reading session state. ``None`` (the default) keeps the
+    historical script-thread behavior for every other caller.
 
     ``api_key`` (2026-12-21 .env-key task) — the endpoint credential resolved by the
     judge picker (sidebar Custom API Key → .env family var via
@@ -789,12 +817,23 @@ def _judge_entry(
             reason_lang=lang,
         )
     if kind == "cloud":
+        # Worker-safe credential resolution (2026-12-22 audit, task 3): the
+        # captured values win when provided; otherwise fall back to the
+        # historical script-thread session_state reads.
+        _api_key = (
+            openai_api_key if openai_api_key is not None
+            else str(st.session_state["openai_api_key"])
+        )
+        _judge_model = (
+            judge_model if judge_model is not None
+            else str(st.session_state["judge_model"])
+        )
         client = OpenAI(
-            api_key=st.session_state["openai_api_key"].strip(), timeout=120.0, max_retries=1
+            api_key=_api_key.strip(), timeout=120.0, max_retries=1
         )
         return evaluate_single_pair(
             client=client,
-            judge_model=st.session_state["judge_model"],
+            judge_model=_judge_model,
             prompt=entry["prompt"],
             reference="",
             ans_model_a=(entry.get("out_a") or {}).get("answer", ""),
@@ -889,10 +928,16 @@ def _write_judge_run_record(
     results: list[dict],
     failed: list[str],
     trigger: str = "manual",
+    status: str = "completed",
 ) -> None:
     """Her judge koşusu için runs/judge_runs.jsonl'e bir kayıt ekle (denetim defteri).
 
     trigger: "run" (karşılaştırma sırasındaki judge aşaması) veya "manual" (History bulk paneli).
+
+    status (2026-12-22 audit, task 3): "completed" | "stopped" | "error". The
+    bulk-judge worker writes its record from a ``finally`` block, so even a
+    cancelled/errored run lands in the ledger WITH its partial results — a
+    partial run can never desync ``runs/judge_runs.jsonl``.
     """
     try:
         JUDGE_RUNS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -904,6 +949,7 @@ def _write_judge_run_record(
                 "judge_kind": judge_kind,
                 "judge_base_url": base_url or "",
                 "trigger": trigger,
+                "status": status,
                 "n_ok": len(results),
                 "n_failed": len(failed),
                 "results": results,
@@ -1037,108 +1083,301 @@ def _judge_sessions_via_transformers(
     return saved, failed
 
 
+def _bulk_judge_worker(state: dict, ctx: dict) -> None:
+    """Bulk-judge body — runs inside the DAEMON thread (2026-12-22 audit, task 3).
+
+    Writes ONLY into the plain ``state`` dict (single-key assignments; the
+    script-thread poller reads them between reruns) and NEVER touches
+    ``st.session_state`` or calls any Streamlit element function — every
+    UI-facing value (reason language, the OpenAI credential + judge model,
+    the server binary, the .env-resolved endpoint key, the entries and the
+    stop event) was captured on the script thread in ``ctx`` by
+    :func:`_judge_bulk_run`.
+
+    Cancellation (convention #2): ``stop_check = make_stop_check(stop_event)``
+    is passed to the local batch judges AND gates every cloud/local-endpoint
+    item, so ⏹️ stops at the next boundary. The ledger record is written from
+    the ``finally`` with ``status`` ("completed"/"stopped"/"error"), so a
+    partial run never desyncs ``runs/judge_runs.jsonl``.
+    """
+    kind = str(ctx.get("kind") or "cloud")
+    lang = str(ctx.get("lang") or "tr")
+    entries_list: list[dict] = list(ctx.get("entries") or [])
+    n = len(entries_list)
+    run_id = str(ctx.get("run_id") or "")
+    stop_event: threading.Event = ctx["stop_event"]
+    stop_check = make_stop_check(stop_event)
+    results: list[dict] = []
+    failed: list[str] = []
+    ok_n = 0
+    used_model = ""
+    status = "stopped" if stop_event.is_set() else "completed"
+
+    def _set_status(msg: str, frac: float | None = None) -> None:
+        state["status"] = str(msg)
+        if frac is not None:
+            state["progress"] = max(0.0, min(1.0, float(frac)))
+
+    def _record(e: dict, verdict: dict, model_hint: str) -> None:
+        nonlocal ok_n, used_model
+        _archive_and_save(e, verdict)
+        ok_n += 1
+        used_model = str(verdict.get("judge_model") or model_hint)
+        results.append({
+            "session_id": e.get("id"),
+            "prompt_name": str(e.get("prompt_name") or ""),
+            "score_a": verdict.get("score_base"),
+            "score_gguf": verdict.get("score_gguf"),
+            "winner": verdict.get("winner"),
+        })
+        state["ok_n"] = ok_n  # live counter for the poller
+
+    try:
+        if kind == "local_gguf":
+            gguf = ctx.get("gguf") or Path("")
+            server_bin = ctx.get("server_bin") or (
+                BASE_DIR / "tools" / server_binary_name(detect_platform())
+            )
+
+            def _jcb(_i: float, _t: float, _msg: str) -> None:
+                _set_status(f"⚖️ [local judge] {_msg}", _i / max(_t, 1))
+
+            _saved: list[tuple[dict, dict]] = []
+            try:
+                _saved, failed = _judge_sessions_via_gguf(
+                    gguf, server_bin, entries_list, lang,
+                    stop_check=stop_check, progress_cb=_jcb,
+                )
+            except RunStopped:
+                raise  # user ⏹️ — the outer handler marks the run stopped
+            except Exception as exc:
+                failed.append(f"local judge: {type(exc).__name__}: {str(exc)[:160]}")
+            for e, verdict in _saved:
+                _record(e, verdict, str(verdict.get("judge_gguf") or gguf.name))
+            if stop_event.is_set():
+                status = "stopped"
+        elif kind == "local_hf":
+            repo_hf = str(ctx.get("hf_model") or "")
+
+            def _jcb_hf(_i: float, _t: float, _msg: str) -> None:
+                _set_status(f"⚖️ [local judge · transformers] {_msg}", _i / max(_t, 1))
+
+            _saved_hf: list[tuple[dict, dict]] = []
+            try:
+                _saved_hf, failed = _judge_sessions_via_transformers(
+                    repo_hf, entries_list, lang,
+                    stop_check=stop_check, progress_cb=_jcb_hf,
+                )
+            except RunStopped:
+                raise
+            except Exception as exc:
+                failed.append(f"local judge: {type(exc).__name__}: {str(exc)[:160]}")
+            for e, verdict in _saved_hf:
+                _record(e, verdict, str(verdict.get("judge_gguf") or repo_hf))
+            if stop_event.is_set():
+                status = "stopped"
+        else:
+            # cloud + local endpoint — PER-ITEM stop gate (2026-12-22 audit,
+            # task 3): ⏹️ aborts BEFORE the next judge call instead of after
+            # it, and the ledger (finally) records the partial results.
+            for i, e in enumerate(entries_list, 1):
+                if stop_check():
+                    status = "stopped"
+                    break
+                seed = zlib.crc32(
+                    f"{e.get('id')}_{kind}_{datetime.now().isoformat(timespec='seconds')}".encode("utf-8")
+                ) % 100_000
+                try:
+                    _set_status(
+                        f"Judging {i}/{n} — {str(e.get('prompt_name') or e.get('id'))[:40]}…",
+                        i / max(n, 1),
+                    )
+                    verdict = _judge_entry(
+                        e, kind, str(ctx.get("base_url") or ""),
+                        ctx.get("local_model"), lang, seed,
+                        str(ctx.get("api_key") or ""),
+                        cloud_provider=str(ctx.get("cloud_provider") or "openai"),
+                        openai_api_key=str(ctx.get("openai_api_key") or ""),
+                        judge_model=str(ctx.get("judge_model") or ""),
+                    )
+                    _record(e, verdict, str(verdict.get("judge_model") or ""))
+                except Exception as exc:
+                    failed.append(f"{e.get('id')}: {type(exc).__name__}: {exc}")
+    except RunStopped:
+        # The user hit ⏹️ mid-batch: the local batch runners re-raise
+        # RunStopped on mid-stream stops; the ledger (finally) still records
+        # everything that was archived before the stop.
+        status = "stopped"
+    except Exception as exc:
+        failed.append(f"bulk judge: {type(exc).__name__}: {str(exc)[:160]}")
+        state["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        status = "stopped" if stop_event.is_set() else "error"
+    finally:
+        state["failed"] = failed
+        state["results"] = results
+        state["ok_n"] = ok_n
+        state["used_model"] = used_model
+        state["stopped"] = status == "stopped"
+        # Ledger: ALWAYS persisted (finally) — completed, stopped or errored,
+        # a partial run never desyncs runs/judge_runs.jsonl (2026-12-22
+        # audit, task 3). The old code only reached this write on a clean
+        # synchronous completion; a cancelled run left NO trace at all.
+        _write_judge_run_record(
+            run_id, kind,
+            used_model
+            or (str(ctx.get("local_model") or "?") if kind == "local"
+                else str(ctx.get("hf_model") or "?") if kind == "local_hf"
+                else str(Path(str(ctx.get("gguf") or "?")).name) if kind == "local_gguf"
+                else str(ctx.get("judge_model") or "?")),
+            str(ctx.get("base_url") or ""), results, failed,
+            trigger="manual", status=status,
+        )
+        state["done"] = True
+
+
 def _judge_bulk_run(entries_list: list[dict], picker: dict) -> None:
     """Seçili tüm oturumları TEK tıkla judge eder (MANUEL — asla otomatik değil).
 
     picker = _render_judge_source_picker çıktısı: kind cloud / local (endpoint) /
-    local_gguf (diskteki GGUF — tek yükleme, hepsini birden judge eder).
-    Her koşu runs/judge_runs.jsonl'e bir kayıt yazar.
-    """
-    n = len(entries_list)
-    lang = st.session_state.get("judge_lang", "tr")
-    run_id = f"judge_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    kind = str(picker.get("kind") or "cloud")
-    p = st.empty()
-    ok_n, failed, used_model = 0, [], ""
-    results: list[dict] = []
+    local_gguf (diskteki GGUF — tek yükleme, hepsini birden judge eder) /
+    local_hf (HF cache safetensors). Her koşu runs/judge_runs.jsonl'e bir kayıt
+    yazar.
 
+    2026-12-22 audit (task 3): the judge NO LONGER blocks the script thread.
+    Everything the UI state needs — reason language, the OpenAI credential +
+    judge model, the platform/server binary, the .env-resolved endpoint key —
+    is captured HERE on the script thread; the work runs in a daemon worker
+    (:func:`_bulk_judge_worker`) writing ONLY into a plain thread-safe state
+    dict (``st.session_state["arena_bulk_judge"]``), and
+    :func:`_render_bulk_judge_feedback` polls it on every script run with a
+    live progress bar + ⏹️ cancel wired to ``arena_judge_stop_event`` (the key
+    that used to be initialized but never read — a dead key). The ledger
+    record is written in the worker's ``finally`` with a status, so partial
+    runs never desync ``runs/judge_runs.jsonl``.
+    """
+    if not entries_list:
+        return
+    existing = st.session_state.get("arena_bulk_judge")
+    if isinstance(existing, dict) and existing.get("active") and not existing.get("done"):
+        return  # already running (defensive — the buttons are disabled while busy)
+    kind = str(picker.get("kind") or "cloud")
+    run_id = f"judge_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    stop_event: threading.Event = st.session_state["arena_judge_stop_event"]
+    stop_event.clear()
+    # --- capture EVERYTHING on the script thread (the worker never touches st) ---
+    ctx: dict = {
+        "entries": list(entries_list),
+        "kind": kind,
+        "lang": str(st.session_state.get("judge_lang", "tr") or "tr"),
+        "base_url": str(picker.get("base_url") or ""),
+        "local_model": picker.get("local_model"),
+        "gguf": Path(str(picker.get("gguf") or "")),
+        "hf_model": str(picker.get("hf_model") or ""),
+        "api_key": str(picker.get("api_key") or ""),
+        "cloud_provider": str(picker.get("cloud_provider") or "openai"),
+        "openai_api_key": str(st.session_state.get("openai_api_key", "") or ""),
+        "judge_model": str(st.session_state.get("judge_model", "") or ""),
+        "run_id": run_id,
+        "stop_event": stop_event,
+    }
     if kind == "local_gguf":
-        gguf = Path(str(picker.get("gguf") or ""))
         detected = detect_platform()
         plat = (detected if st.session_state.get("platform_choice", "auto") == "auto"
                 else st.session_state.get("platform_choice", detected))
-        server_bin = BASE_DIR / "tools" / server_binary_name(plat)
+        ctx["server_bin"] = BASE_DIR / "tools" / server_binary_name(plat)
+    state: dict = {
+        "active": True, "done": False, "thread": None,
+        "stop_event": stop_event, "kind": kind, "run_id": run_id,
+        "n": len(entries_list),
+        "status": "", "progress": 0.0,
+        "ok_n": 0, "failed": [], "results": [], "used_model": "",
+        "stopped": False, "error": "",
+    }
+    st.session_state["arena_bulk_judge"] = state
 
-        def _jcb(_i: float, _t: float, _msg: str) -> None:
-            render_progress_bar(p, _i / max(_t, 1), f"⚖️ [local judge] {_msg}")
+    def _worker() -> None:
+        _bulk_judge_worker(state, ctx)
 
-        saved: list[tuple[dict, dict]] = []
-        try:
-            saved, failed = _judge_sessions_via_gguf(gguf, server_bin, entries_list, lang, progress_cb=_jcb)
-        except Exception as exc:
-            failed.append(f"local judge: {type(exc).__name__}: {str(exc)[:160]}")
-        for e, verdict in saved:
-            _archive_and_save(e, verdict)
-            ok_n += 1
-            used_model = str(verdict.get("judge_gguf") or gguf.name)
-            results.append({
-                "session_id": e.get("id"),
-                "prompt_name": str(e.get("prompt_name") or ""),
-                "score_a": verdict.get("score_base"),
-                "score_gguf": verdict.get("score_gguf"),
-                "winner": verdict.get("winner"),
-            })
-    elif kind == "local_hf":
-        repo_hf = str(picker.get("hf_model") or "")
+    th = threading.Thread(target=_worker, daemon=True)
+    state["thread"] = th
+    th.start()
+    st.rerun()
 
-        def _jcb_hf(_i: float, _t: float, _msg: str) -> None:
-            render_progress_bar(p, _i / max(_t, 1), f"⚖️ [local judge · transformers] {_msg}")
 
-        saved_hf: list[tuple[dict, dict]] = []
-        try:
-            saved_hf, failed = _judge_sessions_via_transformers(repo_hf, entries_list, lang, progress_cb=_jcb_hf)
-        except Exception as exc:
-            failed.append(f"local judge: {type(exc).__name__}: {str(exc)[:160]}")
-        for e, verdict in saved_hf:
-            _archive_and_save(e, verdict)
-            ok_n += 1
-            used_model = str(verdict.get("judge_gguf") or repo_hf)
-            results.append({
-                "session_id": e.get("id"),
-                "prompt_name": str(e.get("prompt_name") or ""),
-                "score_a": verdict.get("score_base"),
-                "score_gguf": verdict.get("score_gguf"),
-                "winner": verdict.get("winner"),
-            })
-    else:
-        for i, e in enumerate(entries_list, 1):
-            seed = zlib.crc32(
-                f"{e.get('id')}_{kind}_{datetime.now().isoformat(timespec='seconds')}".encode("utf-8")
-            ) % 100_000
-            try:
-                render_progress_bar(
-                    p, i / n,
-                    f"Judging {i}/{n} — {str(e.get('prompt_name') or e.get('id'))[:40]}…",
-                )
-                verdict = _judge_entry(e, kind, str(picker.get("base_url") or ""),
-                                       picker.get("local_model"), lang, seed,
-                                       str(picker.get("api_key") or ""),
-                                       cloud_provider=str(picker.get("cloud_provider") or "openai"))
-                _archive_and_save(e, verdict)
-                ok_n += 1
-                used_model = str(verdict.get("judge_model") or "")
-                results.append({
-                    "session_id": e.get("id"),
-                    "prompt_name": str(e.get("prompt_name") or ""),
-                    "score_a": verdict.get("score_base"),
-                    "score_gguf": verdict.get("score_gguf"),
-                    "winner": verdict.get("winner"),
-                })
-            except Exception as exc:
-                failed.append(f"{e.get('id')}: {type(exc).__name__}: {exc}")
+def _bulk_judge_active() -> bool:
+    """True while the daemon-thread bulk judge is in flight (feeds the page ``busy`` gates)."""
+    state = st.session_state.get("arena_bulk_judge")
+    return bool(isinstance(state, dict) and state.get("active") and not state.get("done"))
 
+
+def _render_bulk_judge_feedback() -> None:
+    """Live progress + ⏹️ cancel for the daemon-thread bulk judge (2026-12-22 audit, task 3).
+
+    Called UNCONDITIONALLY at the top of ``main()`` on every script run — the
+    same poll-the-plain-dict contract the "List models" probe uses:
+
+    * while the worker runs it renders a convention-#1 progress bar mirroring
+      the worker's latest ``status`` plus a **⏹️ İptal Et / ⏹️ Cancel** button
+      whose only job is setting ``arena_judge_stop_event``;
+    * it polls with a short ``time.sleep(0.15)`` + ``st.rerun()`` until the
+      worker finishes — each rerun re-reads widget state, so a cancel click
+      lands within ~one poll;
+    * on completion it finalizes ON THE SCRIPT THREAD: the flash/error
+      messages go into ``st.session_state``, the state is purged and the page
+      reruns (no other widget key changes).
+    """
+    state = st.session_state.get("arena_bulk_judge")
+    if not isinstance(state, dict) or not state.get("active"):
+        return
+    tr = str(st.session_state.get("judge_lang", "tr") or "tr").strip().lower().startswith("tr")
+    stop_event: threading.Event = state["stop_event"]
+    n = int(state.get("n") or 0)
+    p = st.empty()
+    cancel_label = "⏹️ İptal Et" if tr else "⏹️ Cancel"
+    # ⏹️ Cancel button — rendered OUTSIDE the progress bar so it stays a normal
+    # clickable widget, and read BEFORE the polling loop so the click is
+    # consumed on this very run. Setting the event is its ONLY job: the
+    # worker's per-item gates + the local batch runners' should_stop turn it
+    # into a clean abort at the next boundary.
+    if not state.get("done") and st.button(
+        cancel_label,
+        key="arena_bulk_judge_cancel",
+        width="stretch",
+        help=("Toplu judge'ı durdur" if tr else "Stop the bulk judge"),
+    ):
+        stop_event.set()
+
+    spinner_text = (
+        "⚖️ Toplu judge çalışıyor — oturumlar sırayla değerlendiriliyor..."
+        if tr else "⚖️ Bulk judge running — sessions are being evaluated..."
+    )
+    with st.spinner(spinner_text):
+        while True:
+            if state.get("done"):
+                break
+            status = str(state.get("status") or "")
+            render_progress_bar(
+                p, float(state.get("progress") or 0.0),
+                status or ("⚖️ Hazırlanıyor..." if tr else "⚖️ Preparing..."),
+            )
+            time.sleep(0.15)
+            st.rerun()
+
+    # --- finalize (script thread; the worker is done) ------------------------
+    st.session_state.pop("arena_bulk_judge", None)
+    ok_n = int(state.get("ok_n") or 0)
+    failed = list(state.get("failed") or [])
+    used_model = str(state.get("used_model") or "")
+    kind = str(state.get("kind") or "cloud")
+    run_id = str(state.get("run_id") or "")
     badge = ("🧠" if kind == "local_hf" else "💾" if kind == "local_gguf"
              else "💻" if kind == "local" else "☁️")
-    _write_judge_run_record(
-        run_id, kind,
-        used_model
-        or (str(picker.get("local_model") or "?") if kind == "local"
-            else str(picker.get("hf_model") or "?") if kind == "local_hf"
-            else str(Path(str(picker.get("gguf") or "?")).name) if kind == "local_gguf"
-            else str(st.session_state.get("judge_model") or "?")),
-        str(picker.get("base_url") or ""), results, failed, trigger="manual",
-    )
-    if ok_n:
+    if state.get("stopped"):
+        st.session_state["arena_flash_msg"] = (
+            f"⏹ Bulk judge stopped — {ok_n}/{n} judged before the stop "
+            f"(run `{run_id}`); partial results were saved."
+        )
+    elif ok_n:
         _extra = f" {len(failed)} session(s) failed." if failed else ""
         st.session_state["arena_flash_msg"] = (
             f"Bulk judge completed — {ok_n}/{n} judged with {badge} `{used_model}` "
@@ -1175,6 +1414,33 @@ _LOCAL_PROBE_FAIL_EN = (
     "please ensure {server_label} is running with the right port (or configure an auto-start "
     "command in Sidebar → API Server Settings)."
 )
+
+
+# Localized "stopped" flash for a RerunException interrupt (2026-12-22 audit,
+# task 2) — exact TR/EN templates, unit-tested in tests/test_eval_lab_v2_ui.py.
+_STOPPED_FLASH_TR = (
+    "⏹ Benchmark durduruldu — sayfa yeniden yükleniyor; koşu yarıda kaldı "
+    "(kısmi oturumlar diskte, judge aşaması atlandı)."
+)
+_STOPPED_FLASH_EN = (
+    "⏹ Benchmark stopped — the page reloaded; the run was interrupted "
+    "(partial sessions stay on disk, the judge phase was skipped)."
+)
+
+
+def _stopped_flash_text(lang: str) -> str:
+    """Localized stopped flash recorded when Streamlit interrupts a synchronous run.
+
+    ``RerunException`` derives from ``BaseException`` — ``except Exception``
+    blocks never see it — so the batch-run block's explicit handler records
+    this flash in ``st.session_state`` BEFORE re-raising, and the next page
+    render shows WHY the run ended (2026-12-22 audit, task 2).
+    """
+    return (
+        _STOPPED_FLASH_TR
+        if str(lang or "tr").strip().lower().startswith("tr")
+        else _STOPPED_FLASH_EN
+    )
 
 
 def _local_probe_error_text(
@@ -1245,6 +1511,13 @@ def _start_local_models_probe(pfx: str, base_url: str, server_label: str, tr: bo
         "status_code": None,   # 401/403 detection (worker writes)
         "cancelled": False,    # worker aborted via RunStopped (worker writes)
         "done": False,         # worker finished (worker writes)
+        # Wall-clock watchdog stamps (2026-12-22 audit, task 5): ``t0`` is the
+        # probe's start time; the poll loop in
+        # ``_probe_local_models_with_feedback`` must not wait on a wedged
+        # worker past ``PROBE_WATCHDOG_SEC`` — ``timed_out`` is the watchdog's
+        # expiry flag and the finalize surfaces ``probe_timeout_text``.
+        "t0": time.monotonic(),
+        "timed_out": False,
     }
     st.session_state[f"{pfx}_probe"] = state
     # .env API-key resolution (2026-12-21 .env-key task): the sidebar Custom API Key
@@ -1355,9 +1628,20 @@ def _probe_local_models_with_feedback(
     # Poll loop: each script run polls once (st.rerun re-reads widget state,
     # so cancel clicks land within ~one poll) while the convention-#1 progress
     # bar mirrors the worker's latest stage message.
+    t0 = float(state.get("t0") or time.monotonic())
     with st.spinner(spinner_text):
         while True:
             if state.get("done"):
+                break
+            # Wall-clock watchdog (2026-12-22 audit, task 5): ``t0`` was stamped
+            # when the probe started; a worker wedged past the budget (e.g. an
+            # unresponsive auto-started server that ignores stop_check) must not
+            # keep this poll-forever loop alive — set its stop_event and break
+            # out to the localized timeout finalize below (the daemon worker
+            # dies with the process; its late state writes go nowhere).
+            if not state.get("timed_out") and (time.monotonic() - t0) > PROBE_WATCHDOG_SEC:
+                state["stop_event"].set()
+                state["timed_out"] = True
                 break
             status = str(state.get("status") or "")
             render_progress_bar(slot, 0.5, f"🔍 {status}" if status else connecting)
@@ -1366,6 +1650,15 @@ def _probe_local_models_with_feedback(
 
     # --- finalize (script thread; the worker is done) ------------------------
     st.session_state.pop(f"{pfx}_probe", None)
+    if state.get("timed_out"):
+        # Watchdog expiry: localized timeout copy through the SAME error
+        # channel the connection failures use (app.probe_timeout_text — its
+        # budget defaults to the current PROBE_WATCHDOG_SEC, read at call time,
+        # so the copy and the threshold can never disagree).
+        st.session_state[f"{pfx}_models"] = []
+        slot.empty()
+        st.error(probe_timeout_text(label, lang="tr" if tr else "en"))
+        return
     if state.get("cancelled"):
         # User hit ⏹️: clean reset + concise localized banner.
         st.session_state[f"{pfx}_models"] = []
@@ -1625,7 +1918,10 @@ def main() -> None:
         st.session_state["arena_active_view"] = st.session_state.pop("arena_pending_view")
 
     is_running = bool(st.session_state["arena_running"])
-    busy = bool(is_running or st.session_state["arena_judging"])
+    # The daemon-thread bulk judge (2026-12-22 audit, task 3) counts as busy:
+    # every widget gate keyed on ``busy`` (view switch, selectors, delete
+    # buttons) stays locked while the background worker runs.
+    busy = bool(is_running or st.session_state["arena_judging"] or _bulk_judge_active())
     view_options = ["⚔️ New Comparison", "📂 Arena History & Results"]
 
     def _render_arena_header() -> None:
@@ -1648,6 +1944,12 @@ def main() -> None:
     if st.session_state["arena_error_msg"]:
         st.error(st.session_state["arena_error_msg"])
         st.session_state["arena_error_msg"] = None
+
+    # Daemon-thread bulk judge feedback (2026-12-22 audit, task 3): live
+    # progress + ⏹️ Cancel, polled from the worker's plain state dict on every
+    # script run; finalizes (flash/error + purge + rerun) on THIS thread once
+    # the worker is done. No-op when no bulk judge is in flight.
+    _render_bulk_judge_feedback()
 
     active_view = st.session_state.get("arena_active_view") or "⚔️ New Comparison"
 
@@ -2152,6 +2454,17 @@ def main() -> None:
                             + " (re-judge later from Arena History)."
                         )
 
+            except RerunException:
+                # Streamlit interrupts the synchronous batch when the page
+                # reloads / a widget triggers a rerun (2026-12-22 audit,
+                # task 2): RerunException derives from BaseException — the
+                # ``except Exception`` below NEVER catches it. Record the
+                # localized stopped flash BEFORE re-raising so the next page
+                # render shows WHY the run ended; ``finally`` still releases
+                # the running flags + VRAM hygiene and must NOT overwrite this
+                # flash with the completion copy (guard below).
+                st.session_state["arena_flash_msg"] = _stopped_flash_text(judge_lang_run)
+                raise
             except DownloadCancelled:
                 st.session_state["arena_flash_msg"] = "Download stopped by user. Partial files were deleted."
             except Exception as exc:
@@ -2161,7 +2474,12 @@ def main() -> None:
                     purge_orphan_server_procs(BASE_DIR / "tools")
                 st.session_state["arena_running"] = False
                 st.session_state["arena_job"] = None
-                if completed_ids:
+                # Completion flash guard (2026-12-22 audit, task 2): never
+                # overwrite a flash already recorded this run — the
+                # RerunException stopped flash above (or the DownloadCancelled
+                # copy). A clean/⏹-stopped run still reaches here with no flash
+                # set and reports what was saved, exactly as before.
+                if completed_ids and not st.session_state.get("arena_flash_msg"):
                     # Çift gruplama (2026-12-20): koşu sonrası en yeni çift listenin başına gelir
                     # (entries newest-first) → seçim varsayılana sıfırlanır (index 0 = en yeni çift).
                     st.session_state["arena_selected_batch"] = None

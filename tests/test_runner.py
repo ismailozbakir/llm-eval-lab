@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
+import os
+import re
 import socket
 import sys
 import time
@@ -308,7 +311,8 @@ def test_t1_gguf_batch_happy_path(runner_env: dict) -> None:
     while time.time() - t0 < 6 and not runner._port_free(port):
         time.sleep(0.25)
     assert runner._port_free(port)
-    assert (runner_env["rundir"] / "llama-server-dummy.log").exists()
+    # Per-run log filename (2026-12-22 audit): llama-server-<stem>-<pid>-<ts>.log
+    assert list(runner_env["rundir"].glob("llama-server-dummy-*.log"))
 
 
 def test_t1b_sub_millisecond_response_never_reports_zero_timing(
@@ -455,17 +459,21 @@ def test_t5_dying_binary_fail_fast_and_log_tail(runner_env: dict) -> None:
         runner.run_gguf_batch(runner_env["dying"], runner_env["dying_bin"], [{"id": 1, "prompt": "x"}], port=_free_port())
     elapsed = time.time() - t0
     assert elapsed < 30
-    log_text = (runner_env["rundir"] / "llama-server-dying.log").read_text(encoding="utf-8", errors="replace")
+    # Per-run log filename (2026-12-22 audit): llama-server-<stem>-<pid>-<ts>.log
+    log_files = list(runner_env["rundir"].glob("llama-server-dying-*.log"))
+    assert len(log_files) == 1
+    log_text = log_files[0].read_text(encoding="utf-8", errors="replace")
     assert "FATAL" in log_text
 
 
 def test_t6_pre_validation_missing_key_server_never_starts(runner_env: dict) -> None:
     from core import runner
 
-    log_preval = runner_env["rundir"] / "llama-server-prevalence.log"
     with pytest.raises(ValueError, match="prompt"):
         runner.run_gguf_batch(runner_env["preval"], runner_env["fake_bin"], [{"id": 1}], port=_free_port())
-    assert not log_preval.exists()
+    # Per-run log filename (2026-12-22 audit): pre-validation failure starts no
+    # server, so no per-run log file is created either.
+    assert not list(runner_env["rundir"].glob("llama-server-prevalence-*.log"))
 
 
 def test_t7_hf_path_template_fallback_dtype_eos_prevalidation(
@@ -1602,3 +1610,285 @@ def test_ensure_local_api_server_stop_during_wait_purges_half_started_proc(monke
             "http://localhost:11434/v1", wait_sec=5.0, stop_check=stop_check
         )
     assert proc.terminated  # half-started orphan purged on cancel
+
+
+# --- Phase 1 cross-audit unit tests (2026-12-22) --------------------------------
+# Coverage: _is_retryable_status matrix, _streamlit_has_pending_rerun public/
+# private queue polling (Streamlit 1.68 rename), download size integrity
+# (.part rejection + <dest>.size sidecars) for both download paths, and
+# _start_verified_server BaseException cleanup + per-run log filenames.
+
+
+def test_is_retryable_status_matrix():
+    """408/429/5xx are retryable; other 4xx, 6xx and status-less errors are not."""
+    from core import runner
+
+    assert runner._is_retryable_status(_StubAPIError(408, "timeout"))
+    assert runner._is_retryable_status(_StubAPIError(429, "slow down"))
+    for code in (500, 502, 503, 504, 599):
+        assert runner._is_retryable_status(_StubAPIError(code, "boom")), code
+    for code in (400, 401, 403, 404, 422, 499):
+        assert not runner._is_retryable_status(_StubAPIError(code, "nope")), code
+    assert not runner._is_retryable_status(_StubAPIError(600, "weird"))
+    assert not runner._is_retryable_status(RuntimeError("no status_code attr"))
+    # bool is an int subclass — a stray status_code=True must not qualify.
+    assert not runner._is_retryable_status(_StubAPIError(True, "weird"))
+
+
+def _install_fake_scriptrunner(monkeypatch: pytest.MonkeyPatch, ctx) -> None:
+    """Point ``streamlit.runtime.scriptrunner.get_script_run_ctx`` at a fake ctx."""
+    mod = types.ModuleType("streamlit.runtime.scriptrunner")
+    mod.get_script_run_ctx = lambda: ctx
+    monkeypatch.setitem(sys.modules, "streamlit", types.ModuleType("streamlit"))
+    monkeypatch.setitem(sys.modules, "streamlit.runtime", types.ModuleType("streamlit.runtime"))
+    monkeypatch.setitem(sys.modules, "streamlit.runtime.scriptrunner", mod)
+
+
+def test_streamlit_pending_rerun_reads_public_and_legacy_queues(monkeypatch):
+    """Streamlit 1.68 renamed _script_requests -> script_requests; BOTH polled.
+
+    Pre-fix, polling only the private attribute silently disabled Stop rerun
+    detection on 1.68+ (the field the public API exposes is ``script_requests``).
+    """
+    from core import runner
+
+    # Public field (1.68+): queued RERUN detected.
+    _install_fake_scriptrunner(monkeypatch, types.SimpleNamespace(
+        script_requests=types.SimpleNamespace(_state="ScriptRequestType.RERUN")))
+    assert runner._streamlit_has_pending_rerun() is True
+
+    # Legacy private field still honored (older Streamlit).
+    _install_fake_scriptrunner(monkeypatch, types.SimpleNamespace(
+        _script_requests=types.SimpleNamespace(_state="ScriptRequestsState.RERUN")))
+    assert runner._streamlit_has_pending_rerun() is True
+
+    # Not a rerun state -> False.
+    _install_fake_scriptrunner(monkeypatch, types.SimpleNamespace(
+        script_requests=types.SimpleNamespace(_state="ScriptRequestType.CONTINUE")))
+    assert runner._streamlit_has_pending_rerun() is False
+
+    # No ctx at all (outside a script run) -> False.
+    _install_fake_scriptrunner(monkeypatch, None)
+    assert runner._streamlit_has_pending_rerun() is False
+
+
+def test_streamlit_pending_rerun_warns_once_when_queue_attr_missing(monkeypatch, caplog):
+    """Neither queue attribute -> False + exactly ONE logger.warning per process."""
+    from core import runner
+
+    monkeypatch.setattr(runner, "_NO_SCRIPT_REQUESTS_WARNED", False)
+    _install_fake_scriptrunner(monkeypatch, types.SimpleNamespace())  # no queue attrs
+
+    with caplog.at_level(logging.WARNING, logger="core.runner"):
+        assert runner._streamlit_has_pending_rerun() is False
+        assert runner._streamlit_has_pending_rerun() is False
+        assert runner._streamlit_has_pending_rerun() is False
+
+    warns = [r for r in caplog.records
+             if r.name == "core.runner" and "script_requests" in r.getMessage()]
+    assert len(warns) == 1
+
+
+class _FakeHTTPResponse:
+    """Minimal context-managed HTTP response for urlopen monkeypatching."""
+
+    def __init__(self, content_length: str, payload: bytes):
+        self.headers = {"Content-Length": content_length}
+        self._payload = payload
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            data, self._payload = self._payload, b""
+            return data
+        data, self._payload = self._payload[:n], self._payload[n:]
+        return data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_ensure_hf_gguf_truncated_download_rejected(tmp_path, monkeypatch):
+    """Content-Length promises 1000 bytes, 400 arrive -> RuntimeError, no artifact."""
+    from core import runner
+
+    calls = []
+
+    def _fake_urlopen(req, timeout=None):
+        calls.append(req)
+        return _FakeHTTPResponse("1000", b"x" * 400)
+
+    monkeypatch.setattr(runner.urllib.request, "urlopen", _fake_urlopen)
+
+    with pytest.raises(RuntimeError, match="Truncated download"):
+        runner.ensure_hf_gguf_downloaded("org/repo", "model.gguf", tmp_path)
+
+    assert len(calls) == 1
+    assert not (tmp_path / "model.gguf").exists()        # .part never promoted
+    assert not list(tmp_path.glob("*.part"))             # .part deleted
+    assert not (tmp_path / "model.gguf.size").exists()   # no sidecar for a failed download
+
+
+def test_ensure_hf_gguf_sidecar_written_and_cache_hit_validation(tmp_path, monkeypatch):
+    """Sidecar lifecycle: written post-promotion; matching = cache hit;
+    mismatched = stale -> re-download."""
+    from core import runner
+
+    calls = []
+
+    def _fake_urlopen(req, timeout=None):
+        calls.append(req)
+        return _FakeHTTPResponse("7", b"1234567")  # 7 bytes
+
+    monkeypatch.setattr(runner.urllib.request, "urlopen", _fake_urlopen)
+
+    # 1) Fresh download writes the sidecar with the verified byte count.
+    dest = runner.ensure_hf_gguf_downloaded("org/repo", "model.gguf", tmp_path)
+    assert dest.read_bytes() == b"1234567"
+    assert (tmp_path / "model.gguf.size").read_text(encoding="utf-8") == "7"
+    assert len(calls) == 1
+
+    # 2) Matching sidecar + intact file -> cache hit, NO new request.
+    seen_msgs: list[str] = []
+    out = runner.ensure_hf_gguf_downloaded(
+        "org/repo", "model.gguf", tmp_path,
+        progress_cb=lambda msg, frac: seen_msgs.append(msg),
+    )
+    assert out == dest
+    assert len(calls) == 1                       # no second download
+    assert any("Using cached GGUF" in m for m in seen_msgs)
+
+    # 3) Sidecar disagrees with the on-disk size -> stale -> re-download.
+    (tmp_path / "model.gguf.size").write_text("999", encoding="utf-8")
+    out = runner.ensure_hf_gguf_downloaded("org/repo", "model.gguf", tmp_path)
+    assert len(calls) == 2
+    assert (tmp_path / "model.gguf.size").read_text(encoding="utf-8") == "7"  # rewritten
+
+
+def test_ensure_hf_model_cached_truncated_download_rejected(tmp_path, monkeypatch):
+    """Manifest says 1000 bytes, 400 arrive -> RuntimeError; snapshot stays clean."""
+    from core import runner
+    import huggingface_hub
+    import huggingface_hub.constants as hfc
+
+    monkeypatch.setattr(hfc, "HF_HUB_CACHE", str(tmp_path / "hfhub"))
+
+    def _no_local_snapshot(**kw):
+        raise RuntimeError("not cached locally")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _no_local_snapshot)
+
+    class _FakeApi:
+        def __init__(self, token=None):
+            pass
+
+        def model_info(self, repo_id, files_metadata=False):
+            return types.SimpleNamespace(
+                sha="deadbeef",
+                siblings=[types.SimpleNamespace(rfilename="model.safetensors", size=1000)],
+            )
+
+    monkeypatch.setattr(runner, "HfApi", _FakeApi)
+
+    calls = []
+
+    def _fake_urlopen(req, timeout=None):
+        calls.append(req)
+        return _FakeHTTPResponse("1000", b"x" * 400)
+
+    monkeypatch.setattr(runner.urllib.request, "urlopen", _fake_urlopen)
+
+    with pytest.raises(RuntimeError, match="Truncated download"):
+        runner._ensure_hf_model_cached("org/repo")
+
+    assert len(calls) == 1
+    snap = tmp_path / "hfhub" / "models--org--repo" / "snapshots" / "deadbeef"
+    assert not (snap / "model.safetensors").exists()
+    assert not list(tmp_path.rglob("*.part"))
+    assert not list(tmp_path.rglob("*.size"))
+
+
+def test_start_verified_server_basexception_cleanup_and_per_run_logs(tmp_path, monkeypatch):
+    """KeyboardInterrupt between Popen and readiness must not orphan the server.
+
+    Also pins the per-run log filename contract
+    (llama-server-<stem>-<pid>-<ts>.log) that replaced the fixed per-model
+    name, which truncated the previous run's log on every start.
+    """
+    from core import runner
+
+    model_file = tmp_path / "m.gguf"
+    model_file.write_bytes(b"x")
+    binary = tmp_path / "llama-server"
+    binary.write_bytes(b"")
+
+    spawned: list = []
+
+    class _FakeProc:
+        def __init__(self):
+            self.terminated = False
+            self.killed = False
+            self.returncode = None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+        def kill(self):
+            self.killed = True
+
+        def poll(self):
+            return self.returncode
+
+    def _fake_popen(cmd, **kw):
+        p = _FakeProc()
+        spawned.append(p)
+        return p
+
+    monkeypatch.setattr(runner, "_port_free", lambda port: True)
+    monkeypatch.setattr(runner.subprocess, "Popen", _fake_popen)
+
+    def _interrupt(*a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner, "_wait_for_server", _interrupt)
+
+    # 1) BaseException (KeyboardInterrupt) during the startup wait: the
+    #    half-started proc is terminated + untracked, then re-raised.
+    with pytest.raises(KeyboardInterrupt):
+        runner._start_verified_server(binary, model_file, 0.0, 9311, timeout_sec=1)
+    assert len(spawned) == 1
+    assert spawned[0].terminated
+    assert spawned[0] not in runner._ACTIVE_SERVER_PROCS
+
+    # 2) Per-run log filename: <stem>-<pid>-<ts> (never the old fixed name).
+    logs = list(tmp_path.glob("llama-server-m-*.log"))
+    assert len(logs) == 1
+    assert re.fullmatch(rf"llama-server-m-{os.getpid()}-\d{{8}}_\d{{6}}\.log", logs[0].name)
+    assert not (tmp_path / "llama-server-m.log").exists()
+
+    # 3) A second interrupted run gets a DIFFERENT log file (no truncation of
+    #    the previous run's forensics). Deterministic: the clock shim advances
+    #    the timestamp on every call (same second -> same fixed ts otherwise).
+    class _AdvancingClock:
+        def __init__(self):
+            self.n = 0
+
+        def strftime(self, fmt, *a):
+            self.n += 1
+            return f"20260101_00000{self.n}"
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    monkeypatch.setattr(runner, "time", _AdvancingClock())
+    with pytest.raises(KeyboardInterrupt):
+        runner._start_verified_server(binary, model_file, 0.0, 9321, timeout_sec=1)
+    assert len(spawned) == 2
+    assert spawned[1].terminated
+    assert len(list(tmp_path.glob("llama-server-m-*.log"))) == 2

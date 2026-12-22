@@ -56,6 +56,7 @@ import polars as pl
 from core.analysis import (
     build_report_markdown as _analysis_build_report_markdown,
     build_verdict_summary as _analysis_build_verdict_summary,
+    md_escape_cell,
     summary_banner_markdown,
     verdict_card_html,
 )
@@ -752,6 +753,12 @@ def build_report_markdown(
                 _fmt(r.get("score_model_a"), ".0f"),
                 EM_DASH,
             ))
+
+    # Phase-3 hardening (2026-12-22): row labels derive from run data (question
+    # ids / test types) — escape Markdown pipes so a stray "|" can never break
+    # the exported table. Idempotent: core.analysis escapes the cells again on
+    # render without double-escaping.
+    table_rows = [(md_escape_cell(name), av, bv) for (name, av, bv) in table_rows]
 
     return _analysis_build_report_markdown(
         title=f"Eval Lab — {report.run_id}",

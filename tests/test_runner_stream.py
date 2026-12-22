@@ -14,9 +14,11 @@ Test edilen davranislar:
   A) Degenerate sunucu: 2. denemede kurtarir + _retry_note
   B) Normal akis: tek istekte icerik + usage token
   C) Tum varyantlar bos: RuntimeError + finish_reason teshisi
-  D) Stop: istisna yok, bos resp (mevcut davranis korunur)
+  D) Stop: mid-stream should_stop -> RunStopped (2026-12-22 audit)
   E) Non-stream yol: kwargs'siz retry + stream=True gonderilmedigi
   F) Batch entegrasyonu: thinking_warning'e retry notu / error'a teshis
+  G) Retryable status (429): varyant dususu YOK — tek stop-aware backoff retry
+  H) Stream close: mid-stream istisnasinda da stream.close() calisir
 
 Tarihce: 2026-12-19'da script suite'ten pytest-native module donusturuldu (31 kontrol
 8 senaryo testinde birebir korundu); mock HTTP sunucusu artik modül-kapsamli fixture.
@@ -27,6 +29,7 @@ import json
 import sys
 import threading
 import time
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -44,7 +47,7 @@ if _ROOT is None:
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from openai import OpenAI  # noqa: E402
+from openai import OpenAI, RateLimitError  # noqa: E402
 
 import core.runner as R  # noqa: E402
 
@@ -59,10 +62,28 @@ class MockHandler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _send_error(self, code: int) -> None:
+        body = json.dumps({"error": {"message": "Rate limit exceeded, retry later.",
+                                     "type": "rate_limit_error"}}).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(n) or b"{}") if n else {}
         MockHandler.seen.append(body)
+        # 2026-12-22 audit: transient retryable statuses. "rate-limit-once"
+        # 429's the FIRST request only (one backoff retry then succeeds);
+        # "rate-limit-always" 429's everything (the single retry must then
+        # re-raise — no variant fall-through beyond it).
+        if MockHandler.mode == "rate-limit-always" or (
+            MockHandler.mode == "rate-limit-once" and len(MockHandler.seen) == 1
+        ):
+            self._send_error(429)
+            return
         has_think = "chat_template_kwargs" in body
         has_sopt = "stream_options" in body
         model = body.get("model", "m")
@@ -180,14 +201,19 @@ def test_c_all_empty_raises_with_diagnostics(client):
     assert len(MockHandler.seen) == 3  # C4 3 istek atildi
 
 
-# ================================================================ D) Stop
-def test_d_stop_returns_empty_without_exception(client):
+# ================================================================ D) Stop (2026-12-22: RunStopped)
+def test_d_stop_raises_run_stopped_mid_stream(client):
+    """Mid-stream Stop propagates RunStopped (was: a silent empty response).
+
+    The batch runners re-raise RunStopped through their per-item handlers, so
+    a user Stop must surface as a cancellation — never as an empty answer or
+    an empty-content diagnostic error.
+    """
     _reset("normal")
-    r = R._create_completion(client, "mock", _MSGS, 512, 0.0, False,
+    with pytest.raises(R.RunStopped):
+        R._create_completion(client, "mock", _MSGS, 512, 0.0, False,
                              on_chunk=lambda n: None, should_stop=lambda: True)
-    assert r.choices[0].message.content == ""        # D1 bos icerik, istisna yok
-    assert not getattr(r, "_retry_note", "")         # D2 retry note YOK
-    assert len(MockHandler.seen) == 1                # D3 tek istek
+    assert len(MockHandler.seen) == 1                # D3 tek istek, sonra iptal
 
 
 # ================================================================ E) Non-stream yol
@@ -232,6 +258,142 @@ def test_f2_batch_all_empty_error_diagnostics(mock_server):
     assert "EMPTY content on all 3" in row["error"], row["error"][:100]  # F5
     assert "finish_reason=stop" in row["error"]                          # F6
     assert row["answer"] == ""                                           # F7
+
+
+# ================================================================ G) Retryable status (429) exclusion
+# 2026-12-22 audit: 408/429/5xx are transient — they must NOT fall through the
+# parameter-variant ladder (a lighter variant cannot fix a rate limit). The
+# contract: at most ONE stop-aware backoff retry of the SAME variant, then
+# re-raise.
+
+
+def test_g1_429_retries_same_variant_with_backoff(client, monkeypatch):
+    _reset("rate-limit-once")
+    monkeypatch.setattr(R, "_RETRYABLE_BACKOFF_SEC", 0.05)
+    r = R._create_completion(client, "mock", _MSGS, 512, 0.0, False, on_chunk=lambda n: None)
+    assert r.choices[0].message.content.startswith("MOCK ANSWER TEXT.")  # G1 kurtarildi
+    assert len(MockHandler.seen) == 2                                    # G2 1 + 1 retry
+    assert MockHandler.seen[0] == MockHandler.seen[1]                    # G3 AYNI varyant
+    assert "chat_template_kwargs" in MockHandler.seen[1]                 # G4 dusus yok
+
+
+def test_g2_429_twice_reraises_after_single_retry(client, monkeypatch):
+    _reset("rate-limit-always")
+    monkeypatch.setattr(R, "_RETRYABLE_BACKOFF_SEC", 0.05)
+    with pytest.raises(RateLimitError) as ei:
+        R._create_completion(client, "mock", _MSGS, 512, 0.0, False, on_chunk=lambda n: None)
+    assert getattr(ei.value, "status_code", None) == 429
+    # 1 original + 1 retry ONLY: no fall-through to variants 2/3 (that would be 3+).
+    assert len(MockHandler.seen) == 2
+    assert MockHandler.seen[0] == MockHandler.seen[1]
+
+
+def test_g3_nonstream_429_backoff_retry_same_payload(client, monkeypatch):
+    _reset("rate-limit-once")
+    monkeypatch.setattr(R, "_RETRYABLE_BACKOFF_SEC", 0.05)
+    r = R._create_completion(client, "mock", _MSGS, 512, 0.0, False, on_chunk=None)
+    assert r.choices[0].message.content.startswith("MOCK ANSWER")
+    assert len(MockHandler.seen) == 2
+    assert all(b.get("stream") is not True for b in MockHandler.seen)     # non-stream
+    assert "chat_template_kwargs" in MockHandler.seen[0]
+    assert "chat_template_kwargs" in MockHandler.seen[1]                  # payload aynen
+
+
+def test_g4_batch_stop_propagates_runstopped(mock_server):
+    """Mid-stream Stop inside run_openai_compatible_batch surfaces as RunStopped.
+
+    The per-item handler re-raises RunStopped instead of recording it as an
+    error row and continuing the batch (2026-12-22 audit).
+    """
+    _reset("normal")
+    with pytest.raises(R.RunStopped):
+        R.run_openai_compatible_batch(
+            base_url=mock_server, model_name="mock", items=[{"id": "t1", "prompt": "selam"}],
+            api_key="test", system_prompt="", temperature=0.0, max_tokens=512,
+            enable_thinking=False, progress_cb=lambda i, t, m: None, request_timeout=20,
+            should_stop=lambda: len(MockHandler.seen) >= 1,
+        )
+    assert len(MockHandler.seen) == 1
+
+
+# ================================================================ H) Stream close on mid-stream failure
+# 2026-12-22 audit: `for chunk in stream:` is wrapped in try/finally so
+# stream.close() ALWAYS runs — a mid-stream exception must not leak the
+# underlying HTTP connection. Hermetic fake client (no HTTP involved).
+
+
+def _ns(d):
+    """dict/list -> SimpleNamespace tree (SDK chunk objects use attribute access)."""
+    if isinstance(d, dict):
+        return types.SimpleNamespace(**{k: _ns(v) for k, v in d.items()})
+    if isinstance(d, list):
+        return [_ns(v) for v in d]
+    return d
+
+
+class _FakeStream:
+    """SDK-like stream: iterable, close()-able; optionally raises mid-iteration."""
+
+    def __init__(self, chunks, raise_after=None, exc=None):
+        self._chunks = list(chunks)
+        self.raise_after = raise_after
+        self.exc = exc or RuntimeError("mid-stream boom")
+        self.closed = False
+        self.iterated = 0
+
+    def __iter__(self):
+        # ``raise_after=N`` means "the connection drops AFTER N chunks": the
+        # check must run on the pull FOLLOWING each yield, not at the top of a
+        # for-loop over ``self._chunks`` (which never re-enters the body once
+        # the chunk list is exhausted, so a single-chunk stream with
+        # raise_after=1 would silently end instead of raising).
+        i = 0
+        while True:
+            if self.raise_after is not None and i >= self.raise_after:
+                raise self.exc
+            if i >= len(self._chunks):
+                return
+            self.iterated += 1
+            yield self._chunks[i]
+            i += 1
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeClient:
+    def __init__(self, stream):
+        self.chat = types.SimpleNamespace(
+            completions=types.SimpleNamespace(create=lambda **kw: stream)
+        )
+
+
+_OK_CHUNK = _ns({"choices": [{"index": 0, "delta": {"content": "ok"}}]})
+
+
+def test_h1_stream_closed_on_midstream_exception():
+    stream = _FakeStream([_OK_CHUNK], raise_after=1)
+    with pytest.raises(RuntimeError, match="mid-stream boom"):
+        R._create_completion(_FakeClient(stream), "mock", _MSGS, 512, 0.0, False,
+                             on_chunk=lambda n: None)
+    assert stream.closed          # finally closed the stream despite the exception
+    assert stream.iterated == 1
+
+
+def test_h2_midstream_stop_raises_runstopped_and_closes_stream():
+    stream = _FakeStream([_OK_CHUNK])
+    with pytest.raises(R.RunStopped):
+        R._create_completion(_FakeClient(stream), "mock", _MSGS, 512, 0.0, False,
+                             on_chunk=lambda n: None, should_stop=lambda: True)
+    assert stream.closed
+
+
+def test_h3_stream_closed_after_normal_completion():
+    stream = _FakeStream([_OK_CHUNK])
+    r = R._create_completion(_FakeClient(stream), "mock", _MSGS, 512, 0.0, False,
+                             on_chunk=lambda n: None)
+    assert r.choices[0].message.content == "ok"
+    assert stream.closed
 
 
 # ================================================================ bagimsiz (script) mod

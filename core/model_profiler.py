@@ -39,6 +39,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +53,12 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parents[1]
 TAXONOMY_FILE = BASE_DIR / "assets" / "model_taxonomy.json"
 PROFILE_CACHE_FILE = BASE_DIR / ".cache" / "model_profiles.json"
+
+# Phase-3 hardening (2026-12-22): serializes the load -> mutate -> save cycle of
+# ``cache_profile`` so concurrent profiler threads (Tier-1 auto + Tier-2 button,
+# Arena + Eval Lab) cannot interleave their reads and silently drop each other's
+# entries on the last writer's save.
+_CACHE_LOCK = threading.Lock()
 
 # Smart-truncation contract (TASK_SPEC Pillar 2 Tier 2): full text when
 # <= 15,000 chars; otherwise first 10,000 + last 5,000 chars.
@@ -234,12 +241,19 @@ def save_profile_cache(cache: dict, path: str | Path = PROFILE_CACHE_FILE) -> No
 
 
 def cache_profile(profile: dict, path: str | Path = PROFILE_CACHE_FILE) -> None:
-    """Merge one profile into the cache file (keyed by ``model_id``)."""
+    """Merge one profile into the cache file (keyed by ``model_id``).
+
+    The read-modify-write (load -> mutate -> save) runs under ``_CACHE_LOCK``
+    (Phase-3 hardening, 2026-12-22): without the lock, concurrent profiler
+    threads could load the SAME cache state and the last writer would drop the
+    other threads' entries. The lock makes the whole cycle atomic per profile.
+    """
     if not isinstance(profile, dict) or not str(profile.get("model_id") or "").strip():
         return
-    cache = load_profile_cache(path)
-    cache[str(profile["model_id"])] = profile
-    save_profile_cache(cache, path)
+    with _CACHE_LOCK:
+        cache = load_profile_cache(path)
+        cache[str(profile["model_id"])] = profile
+        save_profile_cache(cache, path)
 
 
 def get_cached_profile(model_id: str, path: str | Path = PROFILE_CACHE_FILE) -> dict | None:

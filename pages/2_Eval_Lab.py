@@ -36,6 +36,14 @@ missing/corrupt state (convention #8 — ``load_run_report`` never raises).
 """
 from __future__ import annotations
 
+# Native crash tracebacks (2026-12-22 audit, task 1): app.py enables
+# faulthandler in ITS module body — but this page must not depend on that
+# import chain succeeding for crash diagnostics. Direct page navigation /
+# standalone runs get the same segfault traceback dump as the main app.
+import faulthandler
+
+faulthandler.enable()
+
 import hashlib
 import importlib.util
 import json
@@ -48,6 +56,17 @@ from typing import Any
 import polars as pl
 import streamlit as st
 from openai import OpenAI
+
+# RerunException (2026-12-22 audit, task 2): a BaseException-derived
+# control-flow signal — `except Exception` NEVER catches it. Both synchronous
+# blocks a page reload can interrupt (the benchmark execution block and
+# ``_execute_judge_job``) catch it explicitly to record the localized stopped
+# flash before re-raising. Safe fallback import: the canonical module moved
+# between Streamlit releases.
+try:
+    from streamlit.runtime.scriptrunner_utils.exceptions import RerunException
+except ImportError:  # pragma: no cover — legacy Streamlit module layout
+    from streamlit.runtime.scriptrunner.exceptions import RerunException
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 if str(BASE_DIR) not in sys.path:
@@ -168,6 +187,44 @@ def _init_state() -> None:
 def _flash(msg: str | None) -> None:
     if msg:
         st.session_state["eval2_flash_msg"] = msg
+
+
+# Localized "stopped" FALLBACK copies (2026-12-22 audit, task 2) — byte-identical
+# to pages/1_Arena.py's _STOPPED_FLASH_TR/_EN, used ONLY when the Arena module
+# cannot load (the bridge inside ``_stopped_flash_text`` below is the single
+# source of truth). Unit-tested in tests/test_eval_lab_v2_ui.py (consistency
+# with the Arena originals is locked there).
+_STOPPED_FLASH_FALLBACK_TR = (
+    "⏹ Benchmark durduruldu — sayfa yeniden yükleniyor; koşu yarıda kaldı "
+    "(kısmi oturumlar diskte, judge aşaması atlandı)."
+)
+_STOPPED_FLASH_FALLBACK_EN = (
+    "⏹ Benchmark stopped — the page reloaded; the run was interrupted "
+    "(partial sessions stay on disk, the judge phase was skipped)."
+)
+
+
+def _stopped_flash_text(lang: str) -> str:
+    """Localized stopped flash for a RerunException interrupt (2026-12-22 audit, task 2).
+
+    Single source of truth: ``pages/1_Arena.py``'s ``_stopped_flash_text`` —
+    reached through the ``_arena_module()`` importlib bridge (the same way the
+    judge picker is shared). If the Arena module cannot load (convention #8),
+    the identical inline fallback keeps the handler alive: recording WHY an
+    interrupted run ended must never itself raise.
+    """
+    mod = _arena_module()
+    fn = getattr(mod, "_stopped_flash_text", None) if mod is not None else None
+    if callable(fn):
+        try:
+            return str(fn(lang))
+        except Exception:  # pragma: no cover — defensive (convention #8)
+            pass
+    return (
+        _STOPPED_FLASH_FALLBACK_TR
+        if str(lang or "tr").strip().lower().startswith("tr")
+        else _STOPPED_FLASH_FALLBACK_EN
+    )
 
 
 def _server_bin() -> Path:
@@ -635,7 +692,18 @@ def _tier2_judge_target(slot: str) -> dict | None:
     return {
         "client": OpenAI(
             base_url=base_url,
-            api_key=str(st.session_state.get("api_custom_key", "") or "").strip() or "local",
+            # .env key resolution (2026-12-22 audit, task 6): the sidebar Custom
+            # API Key wins; otherwise the family env var from .env
+            # (UNSLOTH_API_KEY → UNSLOTH_TOKEN for the Unsloth family,
+            # OLLAMA_API_KEY, LM_STUDIO_API_KEY) → "not-needed" — the SAME
+            # resolution the "List models" probe and the Arena judge picker
+            # use, so a keyless local server (Studio keyless access, plain
+            # Ollama) just works for Tier-2 analysis too.
+            api_key=resolve_local_api_key(
+                base_url,
+                server_label=str(preset),
+                explicit=str(st.session_state.get("api_custom_key", "") or ""),
+            ),
             timeout=120.0,
             max_retries=1,
         ),
@@ -1085,6 +1153,16 @@ def _render_run_view() -> None:
                 progress_cb=lambda f, m: render_progress_bar(p, f, m),          # convention #1
                 download_cb=lambda m, f: render_progress_bar(p, max(0.0, min(1.0, f)), m),
             )
+        except RerunException:
+            # Streamlit interrupts the synchronous run when the page reloads /
+            # a widget triggers a rerun (2026-12-22 audit, task 2): the signal
+            # derives from BaseException — the ``except Exception`` below NEVER
+            # catches it. Record the localized stopped flash BEFORE re-raising
+            # so the next render shows WHY the run ended; ``finally`` still
+            # releases the running flags (the partial-run artifacts stay on
+            # disk for the orphan detector, P0#2).
+            _flash(_stopped_flash_text(_active_ui_lang()))
+            raise
         except Exception as exc:
             # core already cleaned the partial run + ran VRAM hygiene, then re-raised.
             st.session_state["eval2_error_msg"] = f"Benchmark failed: {type(exc).__name__}: {exc}"
@@ -1369,6 +1447,13 @@ def _execute_judge_job() -> None:
             tools_dir=BASE_DIR / "tools",
             progress_cb=_judge_progress_cb(p),  # convention #1: i/total + remaining per question
         )
+    except RerunException:
+        # Page-reload / rerun interrupt (2026-12-22 audit, task 2):
+        # BaseException-derived — ``except Exception`` never sees it. Record
+        # the localized stopped flash before re-raising; ``finally`` still
+        # clears the judging flags + job (judge.jsonl/meta.json untouched, P0#3).
+        _flash(_stopped_flash_text(_active_ui_lang()))
+        raise
     except Exception as exc:
         # core ran VRAM hygiene first, then re-raised; judge.jsonl/meta.json untouched.
         st.session_state["eval2_error_msg"] = f"Judge failed: {type(exc).__name__}: {exc}"
@@ -1427,6 +1512,39 @@ def _render_run_report(report: erep.RunReport) -> None:
     _render_question_review(report)
 
 
+_DELETE_ERROR_TR = (
+    "🗑️ Silme başarısız — `{target}` silinemedi: {error}. Dosya başka bir program "
+    "tarafından kilitlenmiş olabilir (açık bir editör, Windows önizleme paneli veya "
+    "antivirüs taraması); lütfen kilidi kaldırmak için ilgili programı kapatıp "
+    "yeniden deneyin."
+)
+_DELETE_ERROR_EN = (
+    "🗑️ Delete failed — could not delete `{target}`: {error}. The file may be "
+    "locked by another program (an open editor, the Windows preview pane or an "
+    "antivirus scan); please close it and try again."
+)
+
+
+def _delete_error_text(target: str, error: BaseException, *, lang: str = "tr") -> str:
+    """Localized, actionable feedback when a run deletion hits an OS error.
+
+    ``PermissionError`` (a locked file — an open editor, the Windows preview
+    pane, antivirus) is the common case on Windows; every ``OSError`` variant
+    (missing path, disk failure) gets the same actionable copy. ``lang``
+    follows the sidebar language (``_active_ui_lang``). Pure string helper —
+    unit-tested in ``tests/test_eval_lab_v2_ui.py``.
+    """
+    template = (
+        _DELETE_ERROR_TR
+        if str(lang or "tr").strip().lower().startswith("tr")
+        else _DELETE_ERROR_EN
+    )
+    return template.format(
+        target=str(target or "").strip() or "?",
+        error=f"{type(error).__name__}: {error}",
+    )
+
+
 def _render_results_view() -> None:
     # An active judge job executes FIRST so its Stop button is on screen during the call.
     if st.session_state["eval2_judging"] and st.session_state.get("eval2_judge_job"):
@@ -1468,21 +1586,37 @@ def _render_results_view() -> None:
         with st.popover("🗑️ Delete Selected", width="stretch", disabled=busy):
             st.warning(f"Permanently delete run `{selected}` and ALL its artifacts?")
             if st.button("Confirm Delete", key="eval2_del_one_btn", type="primary", width="stretch"):
-                erun.delete_run(runs_dir / selected)
-                if st.session_state.get("eval2_selected_run") == selected:
-                    st.session_state["eval2_selected_run"] = None
-                _flash(f"Deleted run `{selected}`.")
-                st.rerun()
+                try:
+                    erun.delete_run(runs_dir / selected)
+                except OSError as exc:
+                    # PermissionError (locked file — open editor / Windows
+                    # preview pane / antivirus) is the common Windows case
+                    # (2026-12-22 audit, task 6): surface localized, actionable
+                    # feedback INSTEAD of an unhandled exception; the run stays
+                    # listed and no flash/rerun happens.
+                    st.error(_delete_error_text(selected, exc, lang=_active_ui_lang()))
+                else:
+                    if st.session_state.get("eval2_selected_run") == selected:
+                        st.session_state["eval2_selected_run"] = None
+                    _flash(f"Deleted run `{selected}`.")
+                    st.rerun()
     with del_all_col:
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
         with st.popover("🧹 Delete All", width="stretch", disabled=busy):
             n_orphans = f" (including {len(orphans)} orphan folder(s))" if orphans else ""
             st.warning(f"Permanently delete ALL {len(infos)} run folders{n_orphans} under `runs/eval/`?")
             if st.button("Confirm Delete All", key="eval2_del_all_btn", type="primary", width="stretch"):
-                removed = erun.delete_all(runs_dir)  # orphans too (P0#2)
-                st.session_state["eval2_selected_run"] = None
-                _flash(f"Deleted {removed} run folder(s) from `runs/eval/`.")
-                st.rerun()
+                try:
+                    removed = erun.delete_all(runs_dir)  # orphans too (P0#2)
+                except OSError as exc:
+                    # Same localized guard as Delete Selected (2026-12-22 audit,
+                    # task 6) — one locked run folder must not break the whole
+                    # cleanup with an unhandled exception.
+                    st.error(_delete_error_text("runs/eval", exc, lang=_active_ui_lang()))
+                else:
+                    st.session_state["eval2_selected_run"] = None
+                    _flash(f"Deleted {removed} run folder(s) from `runs/eval/`.")
+                    st.rerun()
 
     run_dir = runs_dir / selected
     if not run_dir.exists():
