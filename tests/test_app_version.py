@@ -1,6 +1,6 @@
 """Unit tests for the app version helper + sidebar version caption (v0.2.0 bump).
 
-Covers ``app.get_app_version()`` (dist-metadata lookup with the ``0.2.0``
+Covers ``app.get_app_version()`` (dist-metadata lookup with the ``0.3.0``
 fallback) and pins the subtle ``v<version>`` caption at the foot of
 ``render_sidebar()``. Also pins the v0.2.0 follow-up: the ``core/`` outbound
 User-Agent strings resolve dynamically via ``core/version.py`` (zero hardcoded
@@ -47,13 +47,13 @@ def _app_module():
     return mod
 
 
-def test_get_app_version_returns_020():
-    """The version helper resolves to "0.2.0": with the project un-installed
+def test_get_app_version_returns_030():
+    """The version helper resolves to "0.3.0": with the project un-installed
     (package = false) the dist-metadata lookup misses and the fallback
     constant — kept in sync with pyproject.toml — is what ships."""
     app = _app_module()
-    assert app.get_app_version() == "0.2.0"
-    assert app.APP_VERSION_FALLBACK == "0.2.0"
+    assert app.get_app_version() == "0.3.0"
+    assert app.APP_VERSION_FALLBACK == "0.3.0"
 
 
 def test_get_app_version_prefers_installed_metadata(monkeypatch):
@@ -65,17 +65,17 @@ def test_get_app_version_prefers_installed_metadata(monkeypatch):
 
 def test_get_app_version_falls_back_on_missing_or_empty_metadata(monkeypatch):
     """PackageNotFoundError (uninstalled) and an empty/garbage metadata value
-    both degrade to the "0.2.0" fallback instead of raising."""
+    both degrade to the "0.3.0" fallback instead of raising."""
     app = _app_module()
 
     def _missing(name):
         raise importlib.metadata.PackageNotFoundError(name)
 
     monkeypatch.setattr(importlib.metadata, "version", _missing)
-    assert app.get_app_version() == "0.2.0"
+    assert app.get_app_version() == "0.3.0"
 
     monkeypatch.setattr(importlib.metadata, "version", lambda name: "   ")
-    assert app.get_app_version() == "0.2.0"
+    assert app.get_app_version() == "0.3.0"
 
 
 def test_sidebar_renders_version_caption_at_bottom():
@@ -103,14 +103,14 @@ def test_no_stale_hardcoded_user_agent_left_in_core():
 
 def test_core_user_agent_is_dynamic_with_fallback(monkeypatch):
     """``core.version`` resolves the UA token from dist metadata when present
-    and falls back to ``llm-eval-lab/0.2.0`` when the project runs un-installed
+    and falls back to ``llm-eval-lab/0.3.0`` when the project runs un-installed
     (this venv). The cache is restored so no patched value leaks between tests."""
     import core.version as cv
 
     saved = cv._VERSION_CACHE
     try:
-        assert cv.get_package_version(refresh=True) == "0.2.0"
-        assert cv.user_agent() == "llm-eval-lab/0.2.0"
+        assert cv.get_package_version(refresh=True) == "0.3.0"
+        assert cv.user_agent() == "llm-eval-lab/0.3.0"
 
         monkeypatch.setattr(importlib.metadata, "version", lambda name: "9.9.9-test")
         assert cv.get_package_version(refresh=True) == "9.9.9-test"
@@ -139,6 +139,6 @@ def test_version_constants_match_pyproject():
     declared = tomllib.loads(
         (BASE_DIR / "pyproject.toml").read_text(encoding="utf-8")
     )["project"]["version"]
-    assert declared == "0.2.0"
+    assert declared == "0.3.0"
     assert _app_module().APP_VERSION_FALLBACK == declared
     assert cv.VERSION_FALLBACK == declared

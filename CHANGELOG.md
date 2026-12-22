@@ -8,6 +8,21 @@ Versions are tagged `v<version>` and published automatically as GitHub Releases
 (`.github/workflows/release.yml`) whenever `pyproject.toml` or this file changes
 on `main`/`master`.
 
+## [v0.3.0] - 2026-12-22
+
+### Added
+
+- **Unified single-button sequential A/B Tier-2 analysis** — the per-card Tier-2 buttons are replaced by ONE panel (ONE shared judge picker + ONE trigger) driving a single sequential daemon worker: Model A is analyzed first, then Model B; every completed model is cached immediately (`.cache/model_profiles.json`); while the job runs the panel becomes the live poller with a convention-#1 progress bar, ⏹️ cancel (finished models are kept, the rest are skipped) and a wall-clock watchdog. In A/B mode each column keeps its own cached Tier-2 expander with per-model "Target model:" attribution.
+
+### Changed
+
+- **Model attribution across the Eval Lab profiler** — `single` mode names the profiled model with a `Model: <label>` caption under the Tier-1 heading; `ab` mode renders both profiles side by side in per-model columns plus ONE merged dataset-recommendation list separating datasets recommended by **both** models vs. **either** model only; an `ab` run whose second model does not resolve degrades to a single attributed card instead of an empty half-column.
+- **Tests** — `tests/test_eval_lab_v2_ui.py` renamed to **`tests/test_eval_lab_ui.py`** (every repo reference updated); the fully offline suite stands at **798 passing tests**.
+
+### Fixed
+
+- **Single-mode profiler card crash** — a leftover per-slot tuple tag from the unified-panel refactor raised `ValueError: too many values to unpack` on the attributed single-card render path; the card (stats, recommendations, unified Tier-2 panel, cached Tier-2 analysis) renders again.
+
 ## [v0.2.0] - 2026-12-22
 
 ### Added
@@ -38,5 +53,7 @@ on `main`/`master`.
   - `hf_token` forwarded into the transformers eval path (gated/private repos download),
   - telemetry server binds directly on port 0 (no TOCTOU rebind race), degrades to an empty URL on `OSError`, and serves **no CORS header**,
   - cloud-judge credentials pre-validated with localized TR/EN errors before any SDK client is constructed; malformed judge catalogs degrade gracefully (sanitized, never a crash).
+
+[v0.3.0]: https://github.com/ismailozbakir/llm-eval-lab/releases/tag/v0.3.0
 
 [v0.2.0]: https://github.com/ismailozbakir/llm-eval-lab/releases/tag/v0.2.0
