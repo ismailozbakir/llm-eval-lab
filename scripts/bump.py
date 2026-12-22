@@ -8,7 +8,7 @@ Usage
     uv run python scripts/bump.py 0.3.0      # a leading "v" is tolerated
 
 Every step is IDEMPOTENT, so re-running with the same target is always safe
-(the changelog template is only scaffolded when the version heading is absent —
+(the changelog section is only scaffolded when the version heading is absent —
 your detailed release notes are never clobbered).
 
 Steps
@@ -25,10 +25,15 @@ Steps
    constants the repo keeps in sync per release; ``tests/test_app_version.py``
    pins BOTH against the declared version, and the project ships un-installed
    in dev/CI where the fallback is what users actually see.)
-4. **Scaffold the changelog**: prepends a Keep-a-Changelog template
-   (``### Added`` / ``### Changed`` / ``### Fixed``) dated today to
-   ``CHANGELOG.md`` — but ONLY when no ``## [v<ver>]`` heading exists yet, so
-   custom detailed release notes can be edited in right before pushing.
+4. **Scaffold the changelog**: prepends a Keep-a-Changelog section dated
+   today to ``CHANGELOG.md`` — but ONLY when no ``## [v<ver>]`` heading
+   exists yet, so custom detailed release notes can be edited in right before
+   pushing. The notes are derived from the real commit log
+   (``git log <latest-tag>..HEAD``, ``chore(release)`` commits excluded):
+   ``feat`` commits -> ``### Added``, ``fix`` commits -> ``### Fixed``, every
+   other commit -> ``### Changed``; empty subsections are omitted entirely and
+   a release with nothing to list gets a single clean maintenance bullet.
+   ``TODO:`` placeholders are NEVER written.
 5. **Verify**: ``uv run pytest tests/test_app_version.py -q`` must pass.
 
 Note
@@ -62,21 +67,14 @@ FALLBACK_CONSTANTS = (
 
 VERIFY_CMD = ["uv", "run", "pytest", "tests/test_app_version.py", "-q"]
 
-CHANGELOG_TEMPLATE = """## [v{ver}] - {today}
+# Conventional-commit classification for the auto-generated changelog section:
+#   feat[(!)(:scope)]: ... -> ### Added      fix[(!)(:scope)]: ... -> ### Fixed
+#   chore(release): ...    -> excluded from the release notes entirely
+#   every other commit     -> ### Changed
+COMMIT_RE = re.compile(r"^(?P<type>[A-Za-z]+)\s*(?:\((?P<scope>[^)]*)\))?\s*!?\s*:")
 
-### Added
-
-- TODO: describe notable additions
-
-### Changed
-
-- TODO: describe notable changes
-
-### Fixed
-
-- TODO: describe notable fixes
-
-"""
+# Keep-a-Changelog subsections in render order; empty ones are omitted.
+SECTION_ORDER = ("Added", "Changed", "Fixed")
 
 
 def fail(msg: str, code: int = 2) -> None:
@@ -160,14 +158,88 @@ def sync_fallback_constants(ver: str) -> None:
             print(f"+ {rel}: {name} -> \"{ver}\"")
 
 
-def insert_template(text: str, ver: str, today: str) -> str:
-    """Pure transform: prepend the Keep-a-Changelog template (+ link footer).
+def classify_commit(subject: str) -> str | None:
+    """Map one commit subject to its changelog bucket (``Added``/``Changed``/
+    ``Fixed``), or ``None`` when the commit is a ``chore(release)`` version
+    bump that must be excluded from the release notes entirely."""
+    m = COMMIT_RE.match(subject.strip())
+    if m:
+        ctype = m.group("type").lower()
+        scope = (m.group("scope") or "").strip().lower()
+        if ctype == "chore" and scope == "release":
+            return None  # version-bump chores never belong in the notes
+        if ctype == "feat":
+            return "Added"
+        if ctype == "fix":
+            return "Fixed"
+    return "Changed"
+
+
+def latest_tag() -> str | None:
+    """The most recent tag reachable from HEAD (``None`` when no tag exists or
+    git is unavailable — the caller then falls back to the maintenance bullet).
+    """
+    proc = _run(["git", "describe", "--tags", "--abbrev=0"], capture=True)
+    if proc.returncode != 0:
+        return None
+    return (proc.stdout or "").strip() or None
+
+
+def collect_release_commits(since_tag: str | None) -> list[str]:
+    """Subjects of ``git log <since_tag>..HEAD`` (newest first) minus every
+    ``chore(release)`` commit. Returns ``[]`` when there is no tag to diff
+    against or the git call fails — the caller renders the maintenance bullet.
+    """
+    if not since_tag:
+        return []
+    proc = _run(["git", "log", f"{since_tag}..HEAD", "--pretty=format:%s"], capture=True)
+    if proc.returncode != 0:
+        print(f"... git log {since_tag}..HEAD failed (rc={proc.returncode}) — "
+              "falling back to the maintenance bullet")
+        return []
+    subjects = [s.strip() for s in (proc.stdout or "").splitlines() if s.strip()]
+    return [s for s in subjects if classify_commit(s) is not None]
+
+
+def build_changelog_section(ver: str, today: str, commits: list[str],
+                            since_tag: str | None) -> str:
+    """Render the ``## [v<ver>]`` section from the collected commit subjects.
+
+    ``feat`` -> ``### Added``, ``fix`` -> ``### Fixed``, every other
+    non-release commit -> ``### Changed`` (Keep-a-Changelog order). Subsections
+    with nothing to list are omitted entirely; when NO commit qualifies, a
+    single clean maintenance bullet is rendered instead. ``TODO:`` placeholder
+    lines are never written.
+    """
+    groups: dict[str, list[str]] = {key: [] for key in SECTION_ORDER}
+    for subject in commits:
+        bucket = classify_commit(subject)
+        if bucket:
+            groups[bucket].append(subject)
+
+    lines: list[str] = [f"## [v{ver}] - {today}", ""]
+    listed = False
+    for key in SECTION_ORDER:
+        if not groups[key]:
+            continue  # omit empty subsections completely
+        listed = True
+        lines += [f"### {key}", ""]
+        lines += [f"- {subject}" for subject in groups[key]]
+        lines.append("")
+    if not listed:
+        since = f" since {since_tag}" if since_tag else ""
+        lines += [f"- Maintenance release — no notable changes{since}.", ""]
+    return "\n".join(lines).rstrip("\n") + "\n\n"
+
+
+def insert_section(text: str, section: str, ver: str) -> str:
+    """Pure transform: prepend an already-rendered changelog section (+ link
+    footer).
 
     The section goes above the FIRST ``## [`` heading (newest-first order);
     the release link line is derived from the first existing ``[vX]: URL``
     footer entry (best effort — skipped when the file has no link footer).
     """
-    section = CHANGELOG_TEMPLATE.format(ver=ver, today=today)
     headings = list(re.finditer(r"(?m)^## \[", text))
     if headings:
         new_text = text[: headings[0].start()] + section + text[headings[0].start():]
@@ -181,14 +253,25 @@ def insert_template(text: str, ver: str, today: str) -> str:
 
 
 def sync_changelog(ver: str) -> None:
-    """Scaffold the ``## [v<ver>]`` template ONLY when the heading is absent."""
+    """Scaffold the ``## [v<ver>]`` section ONLY when the heading is absent.
+
+    The notes are collected from the real commit log (``git log
+    <latest-tag>..HEAD``, ``chore(release)`` excluded) — never ``TODO:``
+    placeholders. An existing hand-written section is never touched, so
+    re-running the bump is always safe.
+    """
     path = ROOT / "CHANGELOG.md"
     text = path.read_text(encoding="utf-8")
     if re.search(rf"(?m)^## \[v{re.escape(ver)}\]", text):
         print(f"+ CHANGELOG.md: `## [v{ver}]` section already present — existing notes kept")
         return
-    path.write_text(insert_template(text, ver, date.today().isoformat()), encoding="utf-8")
-    print(f"+ CHANGELOG.md: `## [v{ver}]` template prepended — edit the TODOs before pushing")
+    since_tag = latest_tag()
+    commits = collect_release_commits(since_tag)
+    section = build_changelog_section(ver, date.today().isoformat(), commits, since_tag)
+    path.write_text(insert_section(text, section, ver), encoding="utf-8")
+    scope = f"since {since_tag}" if since_tag else "no previous tag found"
+    print(f"+ CHANGELOG.md: `## [v{ver}]` section prepended — {len(commits)} commit(s) "
+          f"{scope}, notes derived automatically (no TODO placeholders)")
 
 
 def run_verification() -> int:
@@ -201,7 +284,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="bump.py",
         description="Bump the project version (pyproject + uv.lock + fallback "
-        "constants + CHANGELOG template) and verify version consistency.",
+        "constants + CHANGELOG notes derived from the commit log) and verify "
+        "version consistency.",
     )
     parser.add_argument(
         "version", help="target version, e.g. 0.4.0 (a leading 'v' is tolerated)"

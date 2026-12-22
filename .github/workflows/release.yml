@@ -3,7 +3,9 @@
 # Flow: a push to master/main that touches pyproject.toml or CHANGELOG.md
 # reads the project version via tomllib, forms TAG="v${VERSION}" and — only if
 # that tag does not exist on origin yet — extracts the matching
-# "## [<TAG>]" section from CHANGELOG.md and publishes a GitHub Release:
+# "## [<TAG>]" section from CHANGELOG.md (dropping any leftover "TODO:"
+# placeholder lines and the empty headings they would leave behind) and
+# publishes a GitHub Release:
 # curated changelog notes prepended to GitHub's auto-generated notes
 # (GitHub API: when `body` AND `generate_release_notes` are both set, the body
 # is pre-pended to the generated notes), title "<TAG>", prerelease false,
@@ -74,12 +76,66 @@ jobs:
           NOTES_FILE="$(mktemp)"
           # Extract the "## [<TAG>]" section (heading boundary-checked so v1.0
           # never matches v1.0.1) up to the next "## [" heading or the bottom
-          # link-reference block; stop BEFORE any following section.
-          awk -v heading="## [${TAG}]" '
-            index($0, heading) == 1 && (length($0) == length(heading) || substr($0, length(heading) + 1, 1) == " ") { inside = 1; print; next }
-            inside && (/^## \[/ || /^\[v/) { inside = 0 }
-            inside { print }
-          ' CHANGELOG.md > "$NOTES_FILE"
+          # link-reference block, then strip every leftover "TODO:" placeholder
+          # line together with any "###" subsection left empty by that removal,
+          # so placeholder scaffolding can never reach the published notes.
+          python3 - "$NOTES_FILE" <<'PY'
+          import os
+          import sys
+
+          tag = os.environ["TAG"]
+          heading = f"## [{tag}]"
+
+          with open("CHANGELOG.md", encoding="utf-8") as fh:
+              lines = fh.read().splitlines()
+
+          # 1) Extract the section (same boundary-checked heading match as before).
+          section, inside = [], False
+          for line in lines:
+              if not inside and line.startswith(heading) and (
+                  len(line) == len(heading) or line[len(heading)] == " "
+              ):
+                  inside = True
+              elif inside and (line.startswith("## [") or line.startswith("[v")):
+                  break
+              if inside:
+                  section.append(line)
+
+          # 2) Split into preamble + "###" subsection blocks, drop "TODO:" lines, and
+          #    drop any subsection the removal left without content.
+          blocks, head, body = [], None, []
+          for line in section:
+              if line.startswith("### "):
+                  blocks.append((head, body))
+                  head, body = line, []
+              else:
+                  body.append(line)
+          blocks.append((head, body))
+
+          kept = []
+          for head, body in blocks:
+              body = [ln for ln in body if "TODO:" not in ln]
+              start, end = 0, len(body)
+              while start < end and not body[start].strip():
+                  start += 1
+              while end > start and not body[end - 1].strip():
+                  end -= 1
+              body = body[start:end]
+              if head is None:
+                  kept.extend(body)
+              elif body:
+                  kept.extend(["", head, "", *body, ""])
+
+          # 3) If only the version heading survived, write nothing: the shell check
+          #    below then falls back to GitHub's auto-generated release notes.
+          if not any(ln.strip() and not ln.startswith("## ") for ln in kept):
+              kept = []
+
+          with open(sys.argv[1], "w", encoding="utf-8") as fh:
+              fh.write("\n".join(kept))
+              if kept:
+                  fh.write("\n")
+          PY
           if [ -s "$NOTES_FILE" ]; then
             echo "found=true" >> "$GITHUB_OUTPUT"
             echo "file=${NOTES_FILE}" >> "$GITHUB_OUTPUT"

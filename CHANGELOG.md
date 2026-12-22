@@ -10,14 +10,6 @@ on `main`/`master`.
 
 ## [v0.3.1] - 2026-12-22
 
-### Added
-
-- TODO: describe notable additions
-
-### Changed
-
-- TODO: describe notable changes
-
 ### Fixed
 - Align canonical `.gguf` cache keys across `_profile_target`, `_tier2_targets`, and `_tier2_worker` so local GGUF Model B Tier-2 analyses render properly inside their A/B column (`pages/2_Eval_Lab.py`).
 - Render `eval2_tier2_notes` warnings visibly below the Tier-2 panel and fix horizontal metric text overlap (`Instruction Following` / `Confidence`) in narrow two-column A/B layouts.
