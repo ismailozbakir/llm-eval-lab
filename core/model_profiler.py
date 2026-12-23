@@ -550,8 +550,156 @@ def _fetch_hf_metadata_uncached(repo_id: str, *, hf_token: str | None = None) ->
             out["safetensors_parameters"] = {
                 str(k): int(v) for k, v in params.items() if isinstance(v, (int, float))
             }
+        # base_model provenance (2026-12-24): the upstream repo a quantization /
+        # conversion repo points at — ``None`` when the card declares none.
+        out["base_model"] = _base_model_from_info(info, out["tags"])
         return out
     return _HF_METADATA_RETRY_LATER  # pragma: no cover — the loop returns on every path inside the except
+
+
+# --- base_model card fallback / enrichment (2026-12-24) ------------------------------------
+# Quantization / conversion repos (``unsloth/Qwen4-35B-A3B-GGUF``) ship llama.cpp
+# USAGE INSTRUCTIONS in their own README — the real benchmarks, specialty keywords,
+# languages and model card live on the UPSTREAM repo their HF metadata points at via
+# ``base_model`` (``Qwen/Qwen4-35B-A3B``). Without following that pointer a local
+# GGUF of such a repo scores blind ("General Chat — Confidence 0%"), so the
+# metadata leg extracts the pointer and ``merge_base_model_evidence`` merges the
+# upstream card into the evidence.
+# Hub tag forms: ``base_model:org/name`` and ``base_model:quantized:org/name``
+# (plus the adapter/finetune/merge/inherits variants the Hub ecosystem uses).
+_BASE_MODEL_TAG_RE = re.compile(
+    r"^base_model:(?:(?:quantized|adapter|finetune|merge|inherits):)?\s*"
+    r"([A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _clean_repo_ref(value: Any) -> str:
+    """Normalize a candidate HF repo id; ``""`` unless it is exactly ``org/repo``."""
+    s = " ".join(str(value or "").split())
+    if not s or s.lower().endswith(".gguf"):
+        return ""
+    parts = s.strip("/").split("/")
+    if len(parts) != 2 or not all(parts):
+        return ""
+    return s
+
+
+def _base_model_from_info(info: Any, tags: list[str]) -> str | None:
+    """Upstream ``org/model`` a ``model_info`` declares — ``card_data`` first, tags second.
+
+    ``info.card_data.base_model`` may be a string, a list or absent; the tag scan
+    (``base_model:quantized:org/name`` and friends) is the fallback that also keeps
+    hand-built metadata dicts working. Junk in -> ``None`` (never raises).
+    """
+    candidates: list[Any] = []
+    card_data = getattr(info, "card_data", None)
+    raw = getattr(card_data, "base_model", None) if card_data is not None else None
+    if raw is not None:
+        candidates.extend(raw if isinstance(raw, (list, tuple, set)) else [raw])
+    for tag in tags or []:
+        m = _BASE_MODEL_TAG_RE.match(str(tag).strip())
+        if m:
+            candidates.append(m.group(1))
+    for cand in candidates:
+        ref = _clean_repo_ref(cand)
+        if ref:
+            return ref
+    return None
+
+
+def resolve_base_model_repo(hf_metadata: dict | None) -> str:
+    """Clean upstream ``org/model`` id declared by a metadata dict; ``"`` when none.
+
+    Reads the ``base_model`` key :func:`_fetch_hf_metadata_uncached` extracts, and
+    falls back to a ``base_model:[quantized:]org/name`` TAG scan so hand-built or
+    older metadata dicts (tags only) enrich just the same.
+    """
+    if not isinstance(hf_metadata, dict):
+        return ""
+    ref = _clean_repo_ref(hf_metadata.get("base_model"))
+    if ref:
+        return ref
+    for tag in hf_metadata.get("tags") or []:
+        m = _BASE_MODEL_TAG_RE.match(str(tag).strip())
+        if m:
+            ref = _clean_repo_ref(m.group(1))
+            if ref:
+                return ref
+    return ""
+
+
+def _merge_hf_metadata(primary: dict | None, secondary: dict | None) -> dict | None:
+    """Union-merge two ``fetch_hf_metadata`` dicts — ``primary`` wins on conflicts."""
+    if not isinstance(secondary, dict):
+        return primary if isinstance(primary, dict) else None
+    if not isinstance(primary, dict):
+        return secondary
+    merged = dict(primary)
+    tags = [str(t) for t in (primary.get("tags") or []) if str(t).strip()]
+    for t in secondary.get("tags") or []:
+        t = str(t)
+        if t.strip() and t not in tags:
+            tags.append(t)
+    merged["tags"] = tags
+    langs = [str(x) for x in (primary.get("language") or []) if str(x).strip()]
+    for x in secondary.get("language") or []:
+        x = str(x)
+        if x.strip() and x not in langs:
+            langs.append(x)
+    merged["language"] = langs
+    for key in ("pipeline_tag", "library_name"):
+        if not merged.get(key) and secondary.get(key):
+            merged[key] = secondary[key]
+    if not merged.get("safetensors_parameters") and secondary.get("safetensors_parameters"):
+        merged["safetensors_parameters"] = secondary["safetensors_parameters"]
+    return merged
+
+
+def merge_base_model_evidence(
+    hf_metadata: dict | None,
+    readme_text: str | None,
+    *,
+    hub_repo: str = "",
+    hf_token: str | None = None,
+) -> tuple[dict | None, str | None, str]:
+    """Follow a quant repo's ``base_model`` pointer to the upstream model card.
+
+    When the metadata declares an upstream ``base_model`` (a DIFFERENT ``org/repo``
+    id), its metadata + ``README.md`` are fetched through the memoized
+    :func:`fetch_hf_metadata` / :func:`fetch_readme_text` and merged into the
+    evidence: tags/languages are UNIONed (the quant repo's own values keep
+    priority) and the upstream README is APPENDED under a provenance heading, so
+    Tier-1 scores the REAL capabilities (non-zero specialty confidence) and the
+    Tier-2 judge summarizes the upstream model instead of llama.cpp usage notes.
+
+    Returns ``(merged_metadata, merged_readme, base_repo_id)``; ``base_repo_id``
+    is ``""`` when the repo declares no usable ``base_model`` or the upstream leg
+    is unreachable — then the inputs come back unchanged. Never raises
+    (convention #8): discovery is an enrichment, never a failure mode.
+    """
+    base_repo = resolve_base_model_repo(hf_metadata)
+    if not base_repo or base_repo == str(hub_repo or "").strip():
+        return hf_metadata, readme_text, ""
+    try:
+        base_meta = fetch_hf_metadata(base_repo, hf_token=hf_token)
+        base_readme = fetch_readme_text(base_repo, hf_token=hf_token)
+    except Exception as exc:
+        logger.warning(
+            "base_model enrichment failed for %r (upstream %r): %s: %s",
+            hub_repo, base_repo, type(exc).__name__, exc,
+        )
+        return hf_metadata, readme_text, ""
+    if base_meta is None and not str(base_readme or "").strip():
+        return hf_metadata, readme_text, ""
+    merged_meta = _merge_hf_metadata(hf_metadata, base_meta)
+    merged_readme = readme_text
+    extra = str(base_readme or "").strip()
+    if extra:
+        primary = str(readme_text or "").strip()
+        section = f"## Upstream base model — {base_repo}\n\n{extra}"
+        merged_readme = f"{primary}\n\n{section}" if primary else section
+    return merged_meta, merged_readme, base_repo
 
 
 def fetch_readme_text(repo_id: str, *, hf_token: str | None = None) -> str | None:
@@ -658,6 +806,21 @@ _GGUF_QUANT_SUFFIX_RE = re.compile(
     r")$",
     re.IGNORECASE,
 )
+# Multi-part (split) GGUF shard suffix: ``-00001-of-00002`` (the HF-cache
+# scanner groups these under the BASE name, e.g.
+# ``Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf``). Packaging, never identity.
+_GGUF_SPLIT_SUFFIX_RE = re.compile(r"-\d{1,6}-of-\d{1,6}$", re.IGNORECASE)
+# Human display-label noise the local scanner appends to multi-part GGUF entries
+# (``core.runner._group_gguf_entries`` renders "<base>.gguf (2 parts)" and the
+# source list renders "[HF Cache] org/repo / <base>.gguf (2 parts) (40.23 GB)").
+# Deliberately narrow: only TRAILING ``(N parts)`` part-count labels and size
+# labels ``(40.23 GB)`` are stripped — never a model identity token.
+_GGUF_PARTS_LABEL_RE = re.compile(r"\(\s*\d+\s+parts?\s*\)\s*$", re.IGNORECASE)
+_GGUF_SIZE_LABEL_RE = re.compile(
+    r"\(\s*\d[\d.,]*\s*(?:B|KB|MB|GB|TB|PB|KiB|MiB|GiB|TiB)\s*\)\s*$", re.IGNORECASE,
+)
+# Leading source tag of a display string: "[HF Cache] ..." / "[Ollama] ...".
+_SOURCE_TAG_RE = re.compile(r"^\[[^\]\n]{1,40}\]\s*")
 # GGUF header keys a converter may stamp with the source repo URL.
 _GGUF_REPO_URL_KEYS = ("general.repo_url", "general.url", "general.source_url")
 # ``https://huggingface.co/<org>/<repo>`` (``hf.co`` short links too). The match
@@ -674,6 +837,32 @@ def _gguf_file_name(gguf_path_or_name: Any) -> str:
     return tail.rsplit("/", 1)[-1].strip()
 
 
+def strip_gguf_display_labels(value: Any) -> str:
+    """Strip human display-label noise from a model id / display string (pure).
+
+    The local scanner labels multi-part GGUF entries for the UI —
+    ``Qwen4-35B-A3B-UD-Q5_K_XL.gguf (2 parts)`` and the full display form
+    ``[HF Cache] unsloth/Qwen4-35B-A3B-GGUF / Qwen4-35B-A3B-UD-Q5_K_XL.gguf
+    (2 parts) (40.23 GB)`` — and none of that packaging belongs in a cache key,
+    a shard-path lookup or a Hub search. This peels the leading source tag
+    (``[HF Cache]`` / ``[Ollama]`` / ...) and EVERY trailing ``(N parts)`` /
+    ``(40.23 GB)``-style label (any order, repeated) — model identity tokens
+    are never touched. Clean ids pass through UNCHANGED; junk in -> ``""`` out.
+    """
+    s = str(value or "").strip()
+    prev = None
+    while prev != s:
+        prev = s
+        s = _SOURCE_TAG_RE.sub("", s, count=1).strip()
+        while True:
+            t = _GGUF_PARTS_LABEL_RE.sub("", s).strip()
+            t = _GGUF_SIZE_LABEL_RE.sub("", t).strip()
+            if t == s:
+                break
+            s = t
+    return s
+
+
 def gguf_search_stems(gguf_path_or_name: Any) -> list[str]:
     """Ordered Hub-search stems derived from a GGUF file name (pure, never raises).
 
@@ -683,9 +872,21 @@ def gguf_search_stems(gguf_path_or_name: Any) -> list[str]:
     ``-imatrix``, ...) while the model identity is kept intact. When the peeling
     eats too much, the extension-stripped original stays as a second candidate so
     a search always tries the widest stem first. Junk in -> ``[]`` out.
+
+    Display-label noise is cleaned first (:func:`strip_gguf_display_labels`):
+    a multi-part shard name — ``Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf``,
+    its ``... (2 parts)`` display label or the full ``[HF Cache] org/repo / ...``
+    display string — all yield the SAME identity stems
+    (``["Qwen4-35B-A3B", "Qwen4-35B-A3B-UD-Q5_K_XL"]``): the ``-0000N-of-0000N``
+    shard suffix is packaging, so it peels off too and the search lands on the
+    exact quant repo (``unsloth/Qwen4-35B-A3B-GGUF``).
     """
-    name = _gguf_file_name(gguf_path_or_name)
+    name = _gguf_file_name(strip_gguf_display_labels(gguf_path_or_name))
     bare = _GGUF_EXT_RE.sub("", name).strip(" -_.")
+    if not bare:
+        return []
+    # Split-GGUF shard suffix (``-00001-of-00002``) is packaging, not identity.
+    bare = _GGUF_SPLIT_SUFFIX_RE.sub("", bare).strip(" -_.")
     if not bare:
         return []
     stem = bare
@@ -1524,8 +1725,18 @@ def profile_model(
     profile's do (the resolved id is recorded as ``profile['hf_repo']``; the
     cache KEY stays the canonical local file name). Offline or unmatched -> no
     enrichment, no error.
+
+    base_model card fallback (2026-12-24): a quantization / conversion repo
+    (``unsloth/Qwen4-35B-A3B-GGUF``) declares its upstream model via
+    ``base_model`` (``Qwen/Qwen4-35B-A3B``) — the repo that actually holds the
+    benchmarks, specialty keywords and languages. With ``allow_network=True`` the
+    merged upstream metadata + README feed the SAME evidence pipeline
+    (:func:`merge_base_model_evidence`), so Tier-1 scores real capabilities and
+    the provenance id is recorded as ``profile['base_model']``. The display-label
+    cleanup (``strip_gguf_display_labels``) keeps multi-part GGUF ids
+    (``...-00001-of-00002.gguf (2 parts)``) on their canonical shard file name.
     """
-    sid = str(model_id or "").strip()
+    sid = strip_gguf_display_labels(model_id)
     if not sid:
         raise ValueError("model_id is required")
     tax = taxonomy if isinstance(taxonomy, dict) else load_taxonomy()
@@ -1585,6 +1796,18 @@ def profile_model(
     if config is None and config_path is not None:
         config = load_config_json(config_path)
 
+    # base_model card fallback (2026-12-24): quant repos ship llama.cpp usage
+    # instructions, not capabilities — when their metadata declares an upstream
+    # ``base_model``, merge that repo's metadata + README into the evidence so
+    # Tier-1 scores the REAL model (non-zero specialty confidence). Opt-in with
+    # the network leg and best-effort by contract: offline / unmatched -> the
+    # inputs come back unchanged (``merge_base_model_evidence`` never raises).
+    base_repo = ""
+    if allow_network and hub_repo:
+        hf_metadata, readme_text, base_repo = merge_base_model_evidence(
+            hf_metadata, readme_text, hub_repo=hub_repo, hf_token=hf_token
+        )
+
     evidence = collect_evidence(
         sid, gguf_path=gguf_path, config=config, hf_metadata=hf_metadata, readme_text=readme_text
     )
@@ -1629,6 +1852,11 @@ def profile_model(
         # (the cache KEY stays the canonical local file name — this is a
         # reference, never a key).
         profile["hf_repo"] = resolved_repo
+    if base_repo:
+        # Provenance of the UPSTREAM card whose README/tags/languages were merged
+        # in (``unsloth/Qwen4-35B-A3B-GGUF`` -> ``Qwen/Qwen4-35B-A3B``) — again a
+        # reference, never a cache key.
+        profile["base_model"] = base_repo
 
     # Preserve existing Tier-2 analyses (stored per UI language) unless this is an
     # explicit refresh: Tier-1 recomputation is free, Tier-2 judge calls are not.

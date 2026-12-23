@@ -539,13 +539,27 @@ def _canonical_model_key(model_id: str) -> str:
     ``C:\...\X.gguf`` while the profiler section read ``X.gguf`` — the two
     keys never met and Model B's Tier-2 card never rendered. Every leg that
     turns a spec/target id into a cache key goes through this helper.
+
+    Display-label cleanup (2026-12-24): the local scanner labels multi-part
+    GGUF entries for the UI — ``...-00001-of-00002.gguf (2 parts)`` and the full
+    ``[HF Cache] unsloth/Qwen4-35B-A3B-GGUF / ... .gguf (2 parts) (40.23 GB)``
+    display form. Those labels never belong in a cache key, so
+    ``mp.strip_gguf_display_labels`` peels them BEFORE the ``.gguf`` check — the
+    canonical key is the clean shard FILE NAME and the multi-part GGUF resolves
+    to the same cache entry as its first shard.
     """
     s = str(model_id or "").strip()
-    if not s or not s.lower().endswith(".gguf"):
-        return s
+    if not s:
+        return ""
+    cleaned = mp.strip_gguf_display_labels(s)
+    if not cleaned.lower().endswith(".gguf"):
+        # Repo ids / endpoint names pass through unchanged (clean ids clean to
+        # themselves); a display string whose labels were the ONLY content is
+        # junk -> fall back to the raw input, never to an empty key.
+        return cleaned or s
     # Separator-agnostic tail extraction (works for Windows backslash paths on
     # ANY platform — ``Path(...).name`` alone is platform-bound).
-    tail = s.replace("\\", "/").rstrip("/")
+    tail = cleaned.replace("\\", "/").rstrip("/")
     name = tail.rsplit("/", 1)[-1].strip()
     return name or s
 
@@ -560,12 +574,27 @@ def _profile_target(spec: dict | None) -> tuple[str, str | None]:
     ID / Path" field (``type == "hf"``). The same file therefore always
     resolves to ONE cache entry no matter which selector mode produced the
     spec — and the Tier-2 chain (same helper) can never drift from it.
+
+    Display-label cleanup (2026-12-24): a multi-part HF Cache pick can reach the
+    spec as a human display string (``[HF Cache] unsloth/Qwen4-35B-A3B-GGUF /
+    Qwen4-35B-A3B-UD-Q5_K_XL.gguf (2 parts) (40.23 GB)``). ``mp.strip_gguf_display_labels``
+    peels the source tag and the ``(N parts)`` / ``(40.23 GB)`` labels, and for a
+    display string (leading ``[`` tag or a ``" / "`` repo separator) the tail
+    after the last ``/`` — the actual shard file name — is kept, so BOTH the
+    canonical key and the GGUF-header evidence path stay clean.
     """
     if not isinstance(spec, dict):
         return "", None
-    value = str(spec.get("value") or "").strip()
+    raw = str(spec.get("value") or "").strip()
+    if not raw:
+        return "", None
+    value = mp.strip_gguf_display_labels(raw)
     if not value:
         return "", None
+    if raw.startswith("[") or " / " in raw:
+        # Display string, not a real path: only the segment after the last "/"
+        # ("[HF Cache] org/repo / file.gguf" -> "file.gguf") is usable on disk.
+        value = value.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip()
     if str(spec.get("type") or "") == "gguf" or value.lower().endswith(".gguf"):
         return _canonical_model_key(value), value  # canonical file name + header evidence
     return value, None
@@ -577,6 +606,11 @@ def _profile_target(spec: dict | None) -> tuple[str, str | None]:
 # rendered card. Domain keys mirror the taxonomy specialty ids (coding,
 # turkish, math_reasoning, general_chat, instruction_following,
 # hallucination_safety) plus a general_knowledge bucket for MMLU-style probes.
+# Multi-part GGUF shard suffix of a FILE NAME (``X-00001-of-00002.gguf`` -> ``X``);
+# mirrors ``core.runner._SPLIT_GGUF_RE`` — used by ``_tier2_gguf_path_for``'s
+# first-shard fallback for split quantizations.
+_SPLIT_SHARD_SUFFIX_RE = re.compile(r"-\d{1,6}-of-\d{1,6}\.gguf$", re.IGNORECASE)
+
 _TEST_DOMAIN_KEYS: dict[str, str] = {
     "coding": "coding", "code": "coding", "code_generation": "coding",
     "humaneval": "coding", "mbpp": "coding", "humaneval_mbpp": "coding",
@@ -1338,8 +1372,15 @@ def _tier2_gguf_path_for(model_id: str) -> str | None:
     relative — e.g. a target built before canonicalization) resolves directly.
     Missing/unreadable locations degrade to None (the profiler logs a warning
     and skips header evidence — never raises).
+
+    Display-label cleanup + split-shard fallback (2026-12-24): the ``(N parts)``
+    / ``(40.23 GB)`` / ``[HF Cache]`` labels are stripped first, and an id that
+    names no file on disk still resolves to the FIRST SHARD of a multi-part GGUF
+    under ``models/`` (``<base>.gguf`` -> ``<base>-00001-of-0000N.gguf``) — the
+    file the HF-cache scanner groups parts under — so the GGUF header leg and
+    ``_tier2_hub_repo_for`` keep working for split quantizations.
     """
-    mid = str(model_id or "").strip()
+    mid = mp.strip_gguf_display_labels(str(model_id or "").strip())
     if not mid:
         return None
     try:
@@ -1347,7 +1388,17 @@ def _tier2_gguf_path_for(model_id: str) -> str | None:
         if direct.is_file():
             return str(direct)
         candidate = BASE_DIR / "models" / Path(mid).name
-        return str(candidate) if candidate.is_file() else None
+        if candidate.is_file():
+            return str(candidate)
+        # Split-shard fallback: "<base>.gguf" (with or without a shard suffix)
+        # -> the first shard "<base>-00001-of-*.gguf" when one exists on disk.
+        stem = _SPLIT_SHARD_SUFFIX_RE.sub("", candidate.name)
+        if stem.lower().endswith(".gguf"):
+            stem = stem[: -len(".gguf")]
+        if stem:
+            for shard in sorted((BASE_DIR / "models").glob(f"{stem}-00001-of-*.gguf")):
+                return str(shard)
+        return None
     except (OSError, ValueError):
         return None
 
@@ -1631,6 +1682,24 @@ def _tier2_worker(state: dict, ctx: dict) -> None:
                     except Exception as exc:
                         logger.warning(
                             "Tier-2 Hub README fetch failed for %r (repo %r): %s: %s",
+                            model_id, hub_repo, type(exc).__name__, exc,
+                        )
+                    # base_model card fallback (2026-12-24): a quantization repo
+                    # (``unsloth/Qwen4-35B-A3B-GGUF``) ships llama.cpp usage notes,
+                    # not capabilities — when its metadata declares an upstream
+                    # ``base_model`` (``Qwen/Qwen4-35B-A3B``), the UPSTREAM card is
+                    # merged in (memoized fetches; the helper never raises) so the
+                    # judge summarizes the REAL model capabilities.
+                    try:
+                        card_meta = mp.fetch_hf_metadata(hub_repo, hf_token=hf_token)
+                        _, readme, _base_repo = mp.merge_base_model_evidence(
+                            card_meta, readme, hub_repo=hub_repo, hf_token=hf_token
+                        )
+                    except RunStopped:
+                        raise  # user's ⏹️ — the outer handler marks the job cancelled
+                    except Exception as exc:
+                        logger.warning(
+                            "Tier-2 base_model enrichment failed for %r (repo %r): %s: %s",
                             model_id, hub_repo, type(exc).__name__, exc,
                         )
             if not str(readme or "").strip():

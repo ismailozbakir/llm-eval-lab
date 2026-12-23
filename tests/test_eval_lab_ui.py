@@ -1828,6 +1828,10 @@ def test_tier2_worker_local_gguf_hub_readme_used_but_cached_under_file_name(
 
     monkeypatch.setattr(mp, "resolve_hf_repo_for_gguf", fake_resolve)
     monkeypatch.setattr(mp, "fetch_readme_text", fake_fetch)
+    # 2026-12-24: the worker now ALSO reads the card repo's metadata to follow a
+    # ``base_model`` pointer — stub it hermetically (no base_model declared ->
+    # ``merge_base_model_evidence`` is a no-op and the README passes verbatim).
+    monkeypatch.setattr(mp, "fetch_hf_metadata", lambda repo_id, hf_token=None: None)
     monkeypatch.setattr(mp, "analyze_and_cache", fake_analyze)
 
     state: dict = {"active": True, "stop_event": threading.Event(),
@@ -3757,3 +3761,131 @@ def test_run_view_still_renders_after_the_page_config_guard(profile_cache_file: 
     assert labels.count("Evidence sources") == 1
     values = [m.value for m in at.metric if m.label == "Confidence"]
     assert values == ["82%"]
+
+
+# --- Split-GGUF display labels + base_model card fallback (2026-12-24 task) --------------------------
+# The multi-part HF Cache pick "[HF Cache] unsloth/Qwen4-35B-A3B-GGUF /
+# Qwen4-35B-A3B-UD-Q5_K_XL.gguf (2 parts) (40.23 GB)" must (a) canonicalize to
+# the CLEAN shard file name (no "(2 parts)" / size / "[HF Cache]" noise in any
+# cache key or path lookup) and (b) reach the Tier-2 judge with the UPSTREAM
+# ``base_model`` card merged in, so the analysis summarizes the real model
+# instead of the quant repo's llama.cpp usage notes. Fully offline/hermetic.
+
+_QUANT_REPO_2 = "unsloth/Qwen4-35B-A3B-GGUF"
+_UPSTREAM_REPO_2 = "Qwen/Qwen4-35B-A3B"
+_SPLIT_SHARD_2 = "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf"
+_QUANT_USAGE_MD_2 = (
+    "# Qwen4-35B-A3B-GGUF\n\nRun it with llama.cpp:\n\n"
+    "    ./llama-cli -m Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf\n"
+)
+_UPSTREAM_CAP_MD_2 = (
+    "# Qwen4-35B-A3B\n\nStrong at coding and math reasoning.\n"
+    "Benchmarks: HumanEval 88, MBPP 74, GSM8K 95, MATH 80.\n"
+)
+
+
+def test_canonical_model_key_strips_split_parts_and_hf_cache_labels():
+    """``(2 parts)`` / ``(40.23 GB)`` / ``[HF Cache]`` noise never reaches a cache key."""
+    page = _load_page_module()
+    display = (f"[HF Cache] {_QUANT_REPO_2} / "
+               "Qwen4-35B-A3B-UD-Q5_K_XL.gguf (2 parts) (40.23 GB)")
+    assert page._canonical_model_key(display) == "Qwen4-35B-A3B-UD-Q5_K_XL.gguf"
+    assert page._canonical_model_key(f"{_SPLIT_SHARD_2} (2 parts)") == _SPLIT_SHARD_2
+    assert page._canonical_model_key("Qwen4-35B-A3B-UD-Q5_K_XL.gguf (1 part)") == \
+        "Qwen4-35B-A3B-UD-Q5_K_XL.gguf"
+    # clean ids keep passing through unchanged (regression guard)
+    assert page._canonical_model_key("Qwen/Qwen4-35B-A3B") == "Qwen/Qwen4-35B-A3B"
+    assert page._canonical_model_key(_GGUF_B) == _GGUF_B
+
+
+def test_profile_target_cleans_hf_cache_display_string():
+    """A display-string spec value resolves to the clean shard name for BOTH key and path."""
+    page = _load_page_module()
+    display = (f"[HF Cache] {_QUANT_REPO_2} / "
+               "Qwen4-35B-A3B-UD-Q5_K_XL.gguf (2 parts) (40.23 GB)")
+    model_id, gguf_path = page._profile_target({"type": "gguf", "value": display})
+    assert model_id == "Qwen4-35B-A3B-UD-Q5_K_XL.gguf"
+    assert gguf_path == "Qwen4-35B-A3B-UD-Q5_K_XL.gguf"  # tail after the last "/", labels gone
+    # a REAL full path is untouched (header evidence keeps its directory)
+    win = r"C:\Users\dev\models\KTS-Bilge-9B-Sohbet-Q8_0.gguf"
+    assert page._profile_target({"type": "gguf", "value": win}) == (_GGUF_B, win)
+    # plain HF repo ids pass through
+    assert page._profile_target({"type": "hf", "value": "Qwen/Qwen4-35B-A3B"}) == \
+        ("Qwen/Qwen4-35B-A3B", None)
+
+
+def test_tier2_gguf_path_for_resolves_split_shard_first(tmp_path: Path,
+                                                        monkeypatch: pytest.MonkeyPatch):
+    """Labelled ids strip cleanly; a base-name id falls back to its ``-00001-of-*`` shard."""
+    page = _load_page_module()
+    monkeypatch.setattr(page, "BASE_DIR", tmp_path)
+    models = tmp_path / "models"
+    models.mkdir()
+    shard = models / _SPLIT_SHARD_2
+    shard.write_bytes(b"gguf")
+
+    base_name = "Qwen4-35B-A3B-UD-Q5_K_XL.gguf"
+    assert page._tier2_gguf_path_for(f"{base_name} (2 parts)") == str(shard)  # label stripped
+    assert page._tier2_gguf_path_for(base_name) == str(shard)                 # shard fallback
+    assert page._tier2_gguf_path_for(_SPLIT_SHARD_2) == str(shard)            # models/ hit
+    assert page._tier2_gguf_path_for(f"{shard} (2 parts)") == str(shard)      # direct path + label
+    assert page._tier2_gguf_path_for("missing.gguf") is None
+    assert page._tier2_gguf_path_for("") is None
+
+
+def test_tier2_worker_quant_gguf_base_model_readme_merged_for_judge(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Tier-2 of a quant-repo GGUF: the UPSTREAM ``base_model`` card is merged into the prompt.
+
+    ``unsloth/Qwen4-35B-A3B-GGUF`` ships llama.cpp usage notes and declares
+    ``base_model:quantized:Qwen/Qwen4-35B-A3B`` — the worker must fetch the
+    upstream README (memoized helpers) and hand the judge BOTH cards, while the
+    analysis stays cached under the clean shard FILE NAME.
+    """
+    page = _load_page_module()
+    monkeypatch.setattr(mp, "resolve_hf_repo_for_gguf", lambda *a, **k: _QUANT_REPO_2)
+    monkeypatch.setattr(
+        mp, "fetch_readme_text",
+        lambda repo_id, hf_token=None: {
+            _QUANT_REPO_2: _QUANT_USAGE_MD_2, _UPSTREAM_REPO_2: _UPSTREAM_CAP_MD_2,
+        }.get(repo_id),
+    )
+    meta_calls: list[str] = []
+
+    def fake_meta(repo_id, hf_token=None):
+        meta_calls.append(repo_id)
+        if repo_id == _QUANT_REPO_2:
+            return {"tags": ["gguf", "base_model:quantized:Qwen/Qwen4-35B-A3B"]}
+        return None
+
+    monkeypatch.setattr(mp, "fetch_hf_metadata", fake_meta)
+
+    seen: dict[str, str] = {}
+
+    def fake_analyze(model_id, readme_text, **kw):
+        seen["model_id"] = str(model_id)
+        seen["readme"] = str(readme_text)
+        return {"model_id": model_id, "tier": 2, "llm_analysis": {"summary": "x"}}
+
+    monkeypatch.setattr(mp, "analyze_and_cache", fake_analyze)
+
+    state: dict = {"active": True, "stop_event": threading.Event(),
+                   "status": "", "progress": 0.0, "done_n": 0}
+    ctx = {"targets": [{"model_id": _SPLIT_SHARD_2}], "lang": "tr", "client": object(),
+           "model_name": "smoke-judge", "hf_token": "tok-123"}
+    page._tier2_worker(state, ctx)
+
+    # (1) The quant repo's metadata was read and it declared the upstream pointer.
+    assert _QUANT_REPO_2 in meta_calls
+    # (2) The judge saw BOTH cards: usage notes AND the real upstream capabilities.
+    assert seen["model_id"] == _SPLIT_SHARD_2
+    assert "llama-cli" in seen["readme"]
+    assert "GSM8K" in seen["readme"]
+    assert _UPSTREAM_REPO_2 in seen["readme"]  # provenance heading names the upstream repo
+    # (3) Clean completion, cached under the clean shard file name (never the repos).
+    assert state["done"] and state["done_n"] == 1 and state["status_final"] == "completed"
+    assert not state["notes"] and not state.get("error")
+    final_cache = mp.load_profile_cache(profile_cache_file)
+    assert _SPLIT_SHARD_2 in final_cache and final_cache[_SPLIT_SHARD_2].get("tier") == 2
+    assert _QUANT_REPO_2 not in final_cache and _UPSTREAM_REPO_2 not in final_cache

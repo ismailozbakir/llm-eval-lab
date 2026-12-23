@@ -2102,3 +2102,183 @@ def test_profile_model_hub_enrichment_touches_the_hub_once_per_session(monkeypat
     assert p1["hf_repo"] == p2["hf_repo"] == _HUB_REPO
     assert p1["hf_languages"] == p2["hf_languages"] == ["tr", "en"]
     assert "hf" in p1["evidence_sources"] and "hf" in p2["evidence_sources"]
+
+
+# --- (7) Split-GGUF display labels + base_model card fallback (2026-12-24 task) --------------------
+# The multi-part HF Cache entry "[HF Cache] unsloth/Qwen4-35B-A3B-GGUF /
+# Qwen4-35B-A3B-UD-Q5_K_XL.gguf (2 parts) (40.23 GB)" used to profile as
+# "General Chat — Confidence 0%": the "(2 parts)" label broke the shard/stem
+# resolution, and the quant repo's own README is llama.cpp USAGE instructions —
+# the real benchmarks/specialty signals live on the upstream ``base_model`` repo
+# (``Qwen/Qwen4-35B-A3B``) that the Hub metadata points at. Both legs are covered
+# here, fully offline (the module's network entry points are monkeypatched).
+
+_QUANT_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+_UPSTREAM_REPO = "Qwen/Qwen4-35B-A3B"
+_SPLIT_SHARD = "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf"
+_QUANT_USAGE_README = (
+    "# Qwen4-35B-A3B-GGUF\n\n"
+    "Quantized with Unsloth. Run it with llama.cpp:\n\n"
+    "    ./llama-cli -m Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf\n"
+)
+_UPSTREAM_CAP_README = (
+    "# Qwen4-35B-A3B\n\n"
+    "A Mixture-of-Experts model with strong coding and math reasoning.\n"
+    "Benchmarks: HumanEval 88, MBPP 74, GSM8K 95, MATH 80.\n"
+)
+
+
+def test_strip_gguf_display_labels_peels_tag_parts_and_size():
+    """``[HF Cache]`` tag + ``(N parts)`` + ``(40.23 GB)`` labels all peel; clean ids don't."""
+    assert mp.strip_gguf_display_labels(
+        "[HF Cache] unsloth/Qwen4-35B-A3B-GGUF / Qwen4-35B-A3B-UD-Q5_K_XL.gguf (2 parts) (40.23 GB)"
+    ) == "unsloth/Qwen4-35B-A3B-GGUF / Qwen4-35B-A3B-UD-Q5_K_XL.gguf"
+    # label order does not matter; singular "(1 part)" too
+    assert mp.strip_gguf_display_labels("X.gguf (40.23 GB) (2 parts)") == "X.gguf"
+    assert mp.strip_gguf_display_labels("X.gguf (1 part)") == "X.gguf"
+    # clean ids / repo ids pass through UNCHANGED; junk -> ""
+    assert mp.strip_gguf_display_labels(_GGUF_NAME) == _GGUF_NAME
+    assert mp.strip_gguf_display_labels(_HUB_REPO) == _HUB_REPO
+    assert mp.strip_gguf_display_labels(None) == ""
+    assert mp.strip_gguf_display_labels("   ") == ""
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        _SPLIT_SHARD,                                       # bare first-shard file name
+        "Qwen4-35B-A3B-UD-Q5_K_XL.gguf (2 parts)",          # the grouped display label
+        f"[HF Cache] {_QUANT_REPO} / Qwen4-35B-A3B-UD-Q5_K_XL.gguf (2 parts) (40.23 GB)",
+        "C:\\hf-cache\\models--unsloth--Qwen4-35B-A3B-GGUF\\snapshots\\abc"
+        "\\Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf (2 parts)",
+    ],
+)
+def test_gguf_search_stems_split_parts_labels_and_shard_suffixes(model_id):
+    """Every multi-part display shape yields the SAME identity stems (shard suffix peels too).
+
+    The ``-0000N-of-0000N`` shard suffix is packaging, so the ladder leads with
+    ``Qwen4-35B-A3B`` — the Hub search on ``<stem>-GGUF`` lands on the exact
+    quant repo (``unsloth/Qwen4-35B-A3B-GGUF``).
+    """
+    assert mp.gguf_search_stems(model_id) == ["Qwen4-35B-A3B", "Qwen4-35B-A3B-UD-Q5_K_XL"]
+
+
+def test_fetch_hf_metadata_extracts_base_model_from_card_data(monkeypatch):
+    """``info.card_data.base_model`` (str OR list) becomes the metadata's ``base_model``."""
+    for raw in ("Qwen/Qwen4-35B-A3B", ["Qwen/Qwen4-35B-A3B"]):
+        mp.clear_hub_lookup_caches()
+        info = SimpleNamespace(
+            tags=["gguf", "unsloth"], language=[], pipeline_tag="text-generation",
+            library_name="gguf", downloads=10, likes=1, safetensors=None,
+            card_data=SimpleNamespace(base_model=raw),
+        )
+        _fake_hf_api(monkeypatch, lambda calls, repo_id, _info=info: (calls.append(repo_id), _info)[1])
+        out = mp.fetch_hf_metadata(_QUANT_REPO)
+        assert out["base_model"] == _UPSTREAM_REPO
+
+
+def test_fetch_hf_metadata_extracts_base_model_from_quantized_tag(monkeypatch):
+    """No ``card_data`` -> the ``base_model:quantized:org/name`` TAG carries the pointer."""
+    info = SimpleNamespace(
+        tags=["gguf", "base_model:quantized:Qwen/Qwen4-35B-A3B"], language=[],
+        pipeline_tag="text-generation", library_name=None, downloads=None, likes=None,
+        safetensors=None, card_data=None,
+    )
+    _fake_hf_api(monkeypatch, lambda calls, repo_id, _info=info: (calls.append(repo_id), _info)[1])
+    out = mp.fetch_hf_metadata(_QUANT_REPO)
+    assert out["base_model"] == _UPSTREAM_REPO
+    # a repo WITHOUT any base_model declaration gets an explicit None (never raises)
+    mp.clear_hub_lookup_caches()
+    plain = SimpleNamespace(
+        tags=["chat"], language=["en"], pipeline_tag="text-generation", library_name=None,
+        downloads=None, likes=None, safetensors=None, card_data=None,
+    )
+    _fake_hf_api(monkeypatch, lambda calls, repo_id, _info=plain: (calls.append(repo_id), _info)[1])
+    assert mp.fetch_hf_metadata("org/plain")["base_model"] is None
+
+
+def test_resolve_base_model_repo_variants():
+    """The dict-level resolver: key first, tag fallback, strict ``org/repo`` shape only."""
+    assert mp.resolve_base_model_repo({"base_model": " Qwen/Qwen4-35B-A3B "}) == _UPSTREAM_REPO
+    assert mp.resolve_base_model_repo(
+        {"tags": ["base_model:quantized:Qwen/Qwen4-35B-A3B", "gguf"]}
+    ) == _UPSTREAM_REPO
+    assert mp.resolve_base_model_repo({"tags": ["base_model:Qwen/Qwen4-35B-A3B"]}) == _UPSTREAM_REPO
+    # junk / single-word / over-split candidates are never a repo id
+    assert mp.resolve_base_model_repo({"base_model": "Qwen4-35B-A3B"}) == ""
+    assert mp.resolve_base_model_repo({"base_model": "org/repo/extra"}) == ""
+    assert mp.resolve_base_model_repo({"tags": ["base_model:singleword"]}) == ""
+    assert mp.resolve_base_model_repo(None) == ""
+    assert mp.resolve_base_model_repo({"tags": None}) == ""
+
+
+def test_merge_base_model_evidence_no_base_model_is_a_zero_call_no_op(monkeypatch):
+    """Without a declared ``base_model`` the fetch helpers are NEVER touched."""
+    def _boom(*args, **kwargs):
+        raise AssertionError("upstream fetch must not run without a base_model pointer")
+
+    monkeypatch.setattr(mp, "fetch_hf_metadata", _boom)
+    monkeypatch.setattr(mp, "fetch_readme_text", _boom)
+    meta, readme, base = mp.merge_base_model_evidence(
+        {"tags": ["gguf"]}, "own card", hub_repo=_QUANT_REPO
+    )
+    assert (meta, readme, base) == ({"tags": ["gguf"]}, "own card", "")
+    # a pointer to the repo ITSELF is not an upstream either (no self-fetch)
+    meta, readme, base = mp.merge_base_model_evidence(
+        {"base_model": _QUANT_REPO}, "own card", hub_repo=_QUANT_REPO
+    )
+    assert base == ""
+
+
+def test_profile_model_quant_gguf_enriches_tier1_from_base_model_upstream(cache_path, monkeypatch):
+    """THE fix: a split multi-part GGUF of a quant repo scores the UPSTREAM card.
+
+    ``allow_network=True`` on ``...-00001-of-00002.gguf (2 parts)``: the display
+    label resolves to the quant repo, whose metadata declares
+    ``base_model:quantized:Qwen/Qwen4-35B-A3B`` — so the upstream metadata +
+    README merge into the evidence and Tier-1 lands on a REAL specialty with
+    non-zero confidence (previously "General Chat — Confidence 0%"), while the
+    cache KEY stays the clean shard file name.
+    """
+    meta_calls: list[str] = []
+    readme_calls: list[str] = []
+
+    def fake_meta(repo_id, hf_token=None):
+        meta_calls.append(repo_id)
+        if repo_id == _QUANT_REPO:
+            return {"tags": ["gguf", "unsloth", "base_model:quantized:Qwen/Qwen4-35B-A3B"],
+                    "language": [], "pipeline_tag": "text-generation"}
+        if repo_id == _UPSTREAM_REPO:
+            return {"tags": ["chat"], "language": ["en", "zh"], "pipeline_tag": "text-generation"}
+        return None
+
+    def fake_readme(repo_id, hf_token=None):
+        readme_calls.append(repo_id)
+        if repo_id == _QUANT_REPO:
+            return _QUANT_USAGE_README
+        if repo_id == _UPSTREAM_REPO:
+            return _UPSTREAM_CAP_README
+        return None
+
+    monkeypatch.setattr(mp, "resolve_hf_repo_for_gguf", lambda target, hf_token=None: _QUANT_REPO)
+    monkeypatch.setattr(mp, "fetch_hf_metadata", fake_meta)
+    monkeypatch.setattr(mp, "fetch_readme_text", fake_readme)
+
+    p = mp.profile_model(f"{_SPLIT_SHARD} (2 parts)", cache_path=cache_path,
+                         allow_network=True, use_local_hf_cache=False)
+
+    # (1) BOTH repos were consulted — the quant repo AND its upstream base_model.
+    assert meta_calls == [_QUANT_REPO, _UPSTREAM_REPO]
+    assert readme_calls == [_QUANT_REPO, _UPSTREAM_REPO]
+    # (2) The upstream card fed the evidence: real specialty, NON-ZERO confidence.
+    assert p["specialty"] in {"math_reasoning", "coding"}  # upstream README signals won
+    assert p["confidence"] > 0
+    assert "humaneval" in p["detected_benchmarks"] and "gsm8k" in p["detected_benchmarks"]
+    assert {"hf", "readme"} <= set(p["evidence_sources"])
+    assert set(p["hf_languages"]) == {"en", "zh"}  # languages UNIONed from upstream
+    # (3) Provenance + hermetic cache contract: upstream id recorded, KEY = shard name.
+    assert p["base_model"] == _UPSTREAM_REPO
+    assert p["model_id"] == _SPLIT_SHARD  # "(2 parts)" label stripped from the key
+    cache = mp.load_profile_cache(cache_path)
+    assert list(cache) == [_SPLIT_SHARD]
+    assert cache[_SPLIT_SHARD]["base_model"] == _UPSTREAM_REPO
