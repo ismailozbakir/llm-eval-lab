@@ -155,3 +155,179 @@ def test_judge_keeps_patchable_openai_attribute():
         assert cj._use_openai() is sentinel, "_use_openai() clobbered a patched global"
     finally:
         cj.OpenAI = original
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-23 cold-start pass 3: nvidia-smi-first GPU detection + the persistent
+# static-hardware cache (.cache/hardware_profile.json).
+#
+# Both contracts are probed in a FRESH subprocess for the same reason the
+# module-top ``import app`` probe is: inside the pytest session other modules may
+# legitimately have ``torch`` in ``sys.modules`` already, which would make an
+# in-process ``"torch" not in sys.modules`` assertion meaningless. Every probe
+# also stubs ``subprocess.check_output`` / ``shutil.which`` so the scripts run
+# offline and deterministically on hosts with and without an NVIDIA driver.
+# ---------------------------------------------------------------------------
+
+
+def _run_probe_script(script: str) -> subprocess.CompletedProcess:
+    """Run a standalone probe script in a clean interpreter rooted at the project."""
+    env = {
+        **os.environ,
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+    }
+    return subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=str(BASE_DIR),  # `python -c` puts the cwd on sys.path -> core.* resolve
+        timeout=_TIMEOUT_S,
+        env=env,
+    )
+
+
+# Phase 1 of both probes: seed a snapshot with nvidia-smi answering and every
+# other command (PowerShell / netsh / WMI) answering empty.
+_PROBE_HEADER = '''
+import os, sys, tempfile, time
+import subprocess as _sp
+import shutil as _sh
+import core.hardware as hw
+
+_tmp = tempfile.mkdtemp(prefix="hw_probe_")
+_cache = os.path.join(_tmp, "hardware_profile.json")
+_real_which = _sh.which
+_seen = []
+
+def _fake_which(name):
+    return "C:/fake/nvidia-smi.exe" if str(name) == "nvidia-smi" else _real_which(name)
+
+def _seeded_check(cmd, *a, **k):
+    joined = " ".join(str(c) for c in cmd)
+    _seen.append(joined)
+    if "nvidia-smi" in joined:
+        return "ProbeFake GPU 9090, 24576, 12288" + chr(10)
+    return ""
+
+_sh.which = _fake_which
+_sp.check_output = _seeded_check
+'''
+
+_PROBE_GPU_SCRIPT = _PROBE_HEADER + '''
+profile = hw.detect_hardware(_tmp, cache_file=_cache)
+
+print("TORCH:", "torch" in sys.modules)
+print("GPU:", profile.gpu_name)
+print("VRAM:", profile.vram_total_gb, profile.vram_free_gb)
+print("TIER:", profile.tier, profile.tier_label)
+print("SMI_CALLS:", sum(1 for s in _seen if "nvidia-smi" in s))
+print("POWERSHELL_CALLS:", sum(1 for s in _seen if "powershell" in s.lower()))
+print("CACHE_WRITTEN:", os.path.exists(_cache))
+'''
+
+_PROBE_WARM_SCRIPT = _PROBE_HEADER + '''
+cold = hw.detect_hardware(_tmp, cache_file=_cache)
+
+_calls = []
+def _boom(*a, **k):
+    _calls.append(repr(a[:1]))
+    raise AssertionError("subprocess on a warm cache hit: " + repr(a[:1]))
+
+_sp.check_output = _boom
+_sp.check_call = _boom
+_sp.run = _boom
+_sp.Popen = _boom
+
+_t0 = time.perf_counter()
+warm = hw.detect_hardware(_tmp, cache_file=_cache)
+_elapsed_ms = (time.perf_counter() - _t0) * 1000.0
+
+_live_total, _live_free = hw._detect_ram_gb()
+_disk = _sh.disk_usage(_tmp)
+_doc = hw.load_hardware_cache(_cache)
+_entry = _doc.get("entries", {}).get(hw.hardware_cache_key(_tmp), {})
+_LIVE_FIELDS = {"ram_free_gb", "disk_free_gb", "disk_total_gb", "cpu_usage_pct"}
+
+print("SUBPROC_CALLS:", len(_calls))
+print("TORCH:", "torch" in sys.modules)
+print("ELAPSED_MS:", round(_elapsed_ms, 3))
+print("GPU:", warm.gpu_name)
+print("TIER:", warm.tier, warm.tier_label)
+print("STATICS_MATCH:", all(getattr(warm, f) == getattr(cold, f) for f in hw._STATIC_FIELDS))
+print("LIVE_RAM_REFRESHED:", warm.ram_free_gb > 0.0)
+print("LIVE_DISK_REFRESHED:", abs(warm.disk_free_gb - round(_disk.free / 1024.0 ** 3, 1)) < 1.0)
+print("LIVE_CPU_REFRESHED:", 0.0 <= warm.cpu_usage_pct <= 100.0)
+print("NO_LIVE_FIELDS_CACHED:", not (_LIVE_FIELDS & set(_entry)))
+print("CACHE_BYTES:", os.path.getsize(_cache))
+'''
+
+
+def test_detect_hardware_resolves_gpu_via_nvidia_smi_without_importing_torch():
+    """THE cold-start guard for GPU detection: nvidia-smi answers, torch never loads.
+
+    ``import torch`` costs ~2.4 s and used to run on EVERY fresh server start,
+    inside ``_detect_gpu()``. If this fails, someone re-ordered the detection
+    ladder (or re-added a module-top torch import) and first paint regresses by
+    seconds.
+    """
+    proc = _run_probe_script(_PROBE_GPU_SCRIPT)
+    assert proc.returncode == 0, f"GPU probe failed:\n{proc.stderr}"
+    out = proc.stdout
+
+    assert "TORCH: False" in out, f"the nvidia-smi fast path imported torch:\n{out}\n{proc.stderr}"
+    assert "GPU: ProbeFake GPU 9090" in out, out
+    assert "VRAM: 24.0 12.0" in out, out  # MiB -> GiB, rounded like the torch path
+    assert "TIER: high High-End GPU" in out, out
+    assert "SMI_CALLS: 1" in out, "exactly one nvidia-smi query per detection"
+    assert "CACHE_WRITTEN: True" in out, "a cold probe must persist the snapshot"
+
+
+def test_warm_hardware_cache_skips_every_subprocess_and_still_refreshes_live_stats():
+    """A warm ``.cache/hardware_profile.json`` hit must be instantaneous AND honest.
+
+    Two halves, both required:
+
+    * **Instant** — zero subprocesses of any kind (no PowerShell, no WMI, no
+      netsh, no nvidia-smi), pinned by booby-trapping ``check_output`` /
+      ``check_call`` / ``run`` / ``Popen`` AFTER the snapshot is written.
+    * **Honest** — the live half (free RAM, free/total disk, CPU%) is re-measured
+      against the host on every call and is never read back from the file, so a
+      cache hit can only ever make startup faster, never serve stale utilization.
+    """
+    proc = _run_probe_script(_PROBE_WARM_SCRIPT)
+    assert proc.returncode == 0, f"warm-cache probe failed:\n{proc.stderr}"
+    out = proc.stdout
+
+    assert "SUBPROC_CALLS: 0" in out, f"a warm cache hit spawned a subprocess:\n{out}\n{proc.stderr}"
+    assert "TORCH: False" in out, f"the warm path imported torch:\n{out}"
+    assert "GPU: ProbeFake GPU 9090" in out, out
+    assert "TIER: high High-End GPU" in out, out
+    assert "STATICS_MATCH: True" in out, "the snapshot did not round-trip the static fields"
+    assert "LIVE_RAM_REFRESHED: True" in out, "free RAM was not re-measured"
+    assert "LIVE_DISK_REFRESHED: True" in out, "free disk was not re-measured"
+    assert "LIVE_CPU_REFRESHED: True" in out, "CPU% was not re-measured"
+    assert "NO_LIVE_FIELDS_CACHED: True" in out, "a live field leaked into the snapshot"
+    assert "CACHE_BYTES:" in out and int(out.split("CACHE_BYTES:")[1].split()[0]) > 0
+
+    elapsed_ms = float(out.split("ELAPSED_MS:")[1].splitlines()[0].strip())
+    assert elapsed_ms < 250.0, f"a warm cache hit took {elapsed_ms:.1f} ms (budget: 250 ms)"
+
+
+def test_ensure_torch_dll_path_locates_torch_without_importing_it():
+    """``importlib.util.find_spec`` must not execute ``torch/__init__.py``.
+
+    The Windows DLL hint is called immediately before the lazy ``import torch``;
+    if ``find_spec`` actually imported the package the whole cold-start refactor
+    would be for nothing — and on Windows it would additionally walk torch's
+    POSIX ``_load_global_deps()`` branch whenever ``platform.system`` is patched.
+    """
+    proc = _run_probe_script(
+        "import sys\n"
+        "import core.hardware as hw\n"
+        "hw._ensure_torch_dll_path()\n"
+        "print('TORCH:', 'torch' in sys.modules)\n"
+        "print('DLL_DIRS:', len(hw._TORCH_DLL_DIRS))\n"
+    )
+    assert proc.returncode == 0, f"DLL-path probe failed:\n{proc.stderr}"
+    assert "TORCH: False" in proc.stdout, f"_ensure_torch_dll_path imported torch:\n{proc.stdout}\n{proc.stderr}"

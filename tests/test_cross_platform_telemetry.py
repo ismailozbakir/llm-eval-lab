@@ -67,6 +67,76 @@ def test_windows_on_machine(real_hw: hw.HardwareProfile, is_native: bool) -> Non
         )
 
 
+def _fake_torch_module(
+    *,
+    cuda_available: bool,
+    gpu_name: str = "",
+    vram_free_gb: float = 0.0,
+    vram_total_gb: float = 0.0,
+    mps_available: bool = False,
+) -> types.SimpleNamespace:
+    """A stand-in ``torch`` module for the simulated-platform tests.
+
+    Injected with ``patch.dict(sys.modules, {"torch": fake})`` so the Linux/macOS
+    simulators stay HERMETIC. ``patch("torch.cuda.is_available", ...)`` used to
+    trigger a REAL ``import torch``, which is unsafe here for two independent
+    reasons:
+
+    1. **It crashes on Windows.** ``torch._load_global_deps()`` early-returns only
+       when ``platform.system() == "Windows"``; these tests patch that to
+       ``"Linux"``/``"Darwin"`` BEFORE the import, so torch walks its POSIX branch
+       and asks for ``libtorch_global_deps.so`` — a name that does not exist on
+       Windows (the wheel ships ``torch_global_deps.dll``) — and
+       ``ctypes.CDLL`` raises ``FileNotFoundError: Could not find module ...``.
+       That is an ``OSError``, not an ``ImportError``, so it is not caught by the
+       loader fallback either. On ``master`` the bug stayed hidden purely because
+       the session-scoped ``real_hw`` fixture imported torch early, while
+       ``platform.system`` was still the real ``"Windows"``; making
+       ``detect_hardware()`` skip torch (nvidia-smi fast path) unmasked it.
+    2. **It costs ~2.4 s** per simulated test — on the exact path the lazy-import
+       refactor exists to keep free.
+
+    A ``SimpleNamespace`` is enough: ``core.hardware._detect_gpu`` only touches
+    ``torch.cuda.{is_available,current_device,get_device_name,mem_get_info}`` and
+    ``torch.backends.mps.is_available``. It also keeps
+    ``_ensure_torch_dll_path()`` a no-op, since that helper bails out as soon as
+    ``torch`` is already present in ``sys.modules``.
+    """
+
+    return types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: cuda_available,
+            current_device=lambda: 0,
+            get_device_name=lambda _idx=0: gpu_name,
+            mem_get_info=lambda _idx=0: (int(vram_free_gb * 1024**3), int(vram_total_gb * 1024**3)),
+        ),
+        backends=types.SimpleNamespace(
+            mps=types.SimpleNamespace(is_available=lambda: mps_available),
+        ),
+    )
+
+
+def test_simulated_platform_probes_never_import_real_torch() -> None:
+    """Regression guard for the root cause documented on :func:`_fake_torch_module`.
+
+    ``_detect_gpu()`` must resolve the GPU through the injected stub — never by
+    importing the real torch under a patched ``platform.system``, which raises
+    ``FileNotFoundError`` on Windows (wrong native-library filename) and would
+    take the whole simulated suite down with it.
+    """
+    fake = _fake_torch_module(cuda_available=True, gpu_name="Stub Sim GPU", vram_total_gb=12.0, vram_free_gb=3.0)
+    with (
+        patch("platform.system", return_value="Linux"),
+        patch.dict(sys.modules, {"torch": fake}),
+        patch("shutil.which", return_value=None),  # no nvidia-smi -> force the torch ladder
+        patch("subprocess.check_output", side_effect=lambda *a, **k: ""),
+    ):
+        gpu_name, vram_total, vram_free = hw._detect_gpu()
+        # Asserted INSIDE the context: patch.dict restores sys.modules on exit.
+        assert sys.modules.get("torch") is fake, "the real torch module was imported by a simulated probe"
+    assert (gpu_name, vram_total, vram_free) == ("Stub Sim GPU", 12.0, 3.0)
+
+
 def test_linux_on_machine(real_hw: hw.HardwareProfile, is_native: bool) -> None:
     """Verify all 5 Linux telemetry cards using native /proc & /sys or simulated outputs."""
     if is_native:
@@ -125,12 +195,19 @@ def test_linux_on_machine(real_hw: hw.HardwareProfile, is_native: bool) -> None:
             return "/dev/nvme0n1p1\n"
         return ""
 
+    # Hermetic torch stub (see _fake_torch_module): patch("torch.cuda....") would
+    # import the REAL torch under a patched platform.system, which raises
+    # FileNotFoundError on Windows and costs ~2.4 s.
+    fake_torch = _fake_torch_module(
+        cuda_available=real_hw.vram_total_gb > 0,
+        gpu_name=real_hw.gpu_name,
+        vram_free_gb=real_hw.vram_free_gb,
+        vram_total_gb=real_hw.vram_total_gb,
+    )
+
     with (
         patch("platform.system", return_value="Linux"),
-        patch("torch.cuda.is_available", return_value=real_hw.vram_total_gb > 0),
-        patch("torch.cuda.current_device", return_value=0),
-        patch("torch.cuda.get_device_name", return_value=real_hw.gpu_name),
-        patch("torch.cuda.mem_get_info", return_value=(int(real_hw.vram_free_gb * 1024**3), int(real_hw.vram_total_gb * 1024**3))),
+        patch.dict(sys.modules, {"torch": fake_torch}),
         patch.object(Path, "exists", _fake_exists),
         patch.object(Path, "read_text", _fake_read_text),
         patch("subprocess.check_output", side_effect=_fake_check_output),
@@ -196,10 +273,12 @@ def test_macos_on_machine(real_hw: hw.HardwareProfile, is_native: bool) -> None:
             return "Hardware Port: Wi-Fi\nDevice: en0\n"
         return ""
 
+    # Hermetic torch stub — same rationale as in test_linux_on_machine.
+    fake_torch = _fake_torch_module(cuda_available=False, mps_available=True)
+
     with (
         patch("platform.system", return_value="Darwin"),
-        patch("torch.cuda.is_available", return_value=False),
-        patch("torch.backends.mps.is_available", return_value=True),
+        patch.dict(sys.modules, {"torch": fake_torch}),
         patch("subprocess.check_output", side_effect=_fake_check_output),
     ):
         gpu_name, vram_tot, _ = hw._detect_gpu()

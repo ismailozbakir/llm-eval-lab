@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
+import importlib.util
+import json
+import logging
 import os
 import platform
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -34,6 +38,87 @@ _SMBIOS_MEM_TYPES: dict[int, str] = {
     34: "DDR5",
     35: "LPDDR5",
 }
+
+logger = logging.getLogger(__name__)
+
+# --- Persistent static-hardware cache (.cache/hardware_profile.json) --------------------
+# Cold-start task (2026-12-23): `app.get_hardware_profile()` runs on EVERY fresh
+# Streamlit server start and used to re-probe the host from scratch each time —
+# a lazy `import torch` (~2.4 s), a RAM SMBIOS WMI query (~0.8 s), a disk
+# Get-Partition/Get-PhysicalDisk query (~2.5 s, which TIMED OUT on this host),
+# two `netsh wlan` calls and a torch-backed GPU query: ~6.5 s of pure probing
+# before the first paint, on every single restart.
+#
+# Almost none of that changes between restarts. The STATIC half of the profile
+# (GPU model + VRAM totals, RAM total/type, CPU model/cores, disk bus + friendly
+# name, network label/sublabel/tooltip, tier and the token budgets derived from
+# the tier) is snapshotted to `.cache/hardware_profile.json`, keyed by HOSTNAME +
+# WORKSPACE DISK MOUNT so one file can serve several machines/workspaces without
+# colliding. A warm hit reads one small JSON file and refreshes ONLY the cheap
+# live stats (GlobalMemoryStatusEx + shutil.disk_usage + a sleep-free
+# GetSystemTimes delta), skipping PowerShell/WMI/netsh/nvidia-smi entirely.
+#
+# The live half (ram_free_gb, disk_free_gb, disk_total_gb, cpu_usage_pct) is NEVER
+# read back from the file, so the cache can only make startup faster — it can
+# never serve stale utilization numbers.
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+HARDWARE_CACHE_FILE = _PROJECT_ROOT / ".cache" / "hardware_profile.json"
+# Bumped whenever the entry shape changes; a document written by an older build
+# is discarded (and rewritten) instead of being mis-read.
+HARDWARE_CACHE_SCHEMA = 1
+
+# The HardwareProfile fields static enough to snapshot. `tier_label` and
+# `disk_mount` are DERIVED on the way out (from the cached tier / the resolved
+# workspace), and the live stats (ram_free_gb, disk_free_gb, disk_total_gb,
+# cpu_usage_pct) are re-measured on every call.
+_STATIC_FIELDS: tuple[str, ...] = (
+    "gpu_name",
+    "vram_total_gb",
+    "vram_free_gb",
+    "ram_total_gb",
+    "ram_type",
+    "cpu_name",
+    "cpu_cores",
+    "disk_model",
+    "disk_friendly_name",
+    "net_label",
+    "net_sub",
+    "net_tooltip",
+    "tier",
+    "default_max_tokens",
+    "thinking_max_tokens",
+    "slider_max_tokens",
+)
+
+# tier -> (tier_label, default_max_tokens, thinking_max_tokens, slider_max_tokens).
+# These are EXACTLY the thresholds of the inline if/elif ladder the pre-cache
+# `detect_hardware()` used, so a cached profile and a freshly probed one can
+# never disagree about the tier or the token budgets.
+_TIER_BUDGETS: dict[str, tuple[str, int, int, int]] = {
+    "high": ("High-End GPU", 512, 2048, 8192),
+    "mid": ("Mid-Range GPU", 384, 1024, 4096),
+    "entry": ("Entry GPU / CPU", 256, 512, 2048),
+}
+
+# `nvidia-smi --query-gpu` is a ~0.1 s out-of-process query that needs NO Python
+# ML import, while `import torch` costs ~2.4 s. The timeout is deliberately
+# short: a wedged driver must fall through to the torch ladder instead of
+# stalling the boot.
+_NVIDIA_SMI_TIMEOUT_S = 1.5
+
+# The combined cold-cache Windows probe folds the RAM (SMBIOSMemoryType) and disk
+# (Get-Partition -> Get-Disk -> Get-PhysicalDisk) WMI queries into ONE PowerShell
+# invocation: measured 3.7 s on an RTX 5090 host, of which ~0.6 s is bare
+# PowerShell startup and ~0.8 s is WMI init that BOTH queries pay separately
+# today. It runs only on a COLD cache (once per machine/workspace), so it earns
+# a generous timeout — a warm start never reaches it.
+_WINDOWS_PROBE_TIMEOUT_S = 6.0
+
+# Shortest window (seconds) the sleep-free CPU sampler will measure over. Below
+# it the two GetSystemTimes snapshots sit too close together for a meaningful
+# ratio, so the sampler declines and the caller falls back to the two-shot
+# `_detect_cpu_usage_pct()`.
+_CPU_MIN_SAMPLE_WINDOW_S = 0.02
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +287,156 @@ def _detect_ram_type() -> str:
     return "System Memory"
 
 
+def _query_nvidia_smi_gpu() -> tuple[str, float, float] | None:
+    """Fast, torch-free GPU probe: ``(name, total_vram_gb, free_vram_gb)`` or ``None``.
+
+    ``nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits``
+    answers in ~0.1 s and needs no Python ML import, which is why it is tried
+    BEFORE ``torch`` (whose ``import torch`` alone costs ~2.4 s — the single
+    biggest line item in a cold ``detect_hardware()``). Returns ``None`` — the
+    caller then falls back to the torch CUDA/MPS ladder — when nvidia-smi is not
+    installed, times out, exits non-zero, or reports a non-NVIDIA/unreadable
+    device. Every field is parsed defensively: a driver that answers ``[Not
+    Supported]``/``N/A`` for one column degrades that column instead of throwing
+    the whole probe away.
+    """
+    try:
+        if shutil.which("nvidia-smi") is None:
+            return None
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=_NVIDIA_SMI_TIMEOUT_S,
+            creationflags=_NO_WINDOW,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return None
+
+    # First non-empty line = the first GPU (multi-GPU hosts report one line each;
+    # the profile has always been a single-GPU shape).
+    line = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+    if not line:
+        return None
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 3 or not parts[0]:
+        return None
+
+    def _mib(value: str) -> float | None:
+        """MiB -> GiB, or None when the driver answered N/A / [Not Supported]."""
+        try:
+            return float(value) / 1024.0
+        except (TypeError, ValueError):
+            return None
+
+    total_gb = _mib(parts[1])
+    if not total_gb or total_gb <= 0:
+        return None  # no usable VRAM figure -> not a usable GPU profile
+    free_gb = _mib(parts[2])
+    if free_gb is None or free_gb < 0:
+        free_gb = 0.0
+    return parts[0], round(total_gb, 1), round(min(free_gb, total_gb), 1)
+
+
+# NVMe model keywords that identify a Gen5 drive even when the PCIe link-speed
+# DEVPKEY is unavailable (it answers empty on a fair number of hosts — on this
+# one the disk probe used to fall all the way through to "Workspace (C:)").
+_NVME_GEN5_KEYWORDS = ("T700", "T705", "T710", "9100 PRO", "MP700", "SN8100", "SM2508", "E26")
+
+
+def _classify_disk(bus: str, media: str, raw_name: str, spd: str, disk_mount: str) -> tuple[str, str]:
+    """Map raw WMI bus/media/model/link-speed fields to ``(bus_generation, friendly_name)``.
+
+    Split out of the Windows branch of :func:`_detect_disk_info` VERBATIM so that
+    the standalone detector and the single combined cold-cache probe
+    (:func:`_probe_windows_static`) classify a disk through ONE code path and can
+    never drift apart.
+    """
+    bus_up = (bus or "").upper()
+    media_up = (media or "").upper()
+    name_up = (raw_name or "").upper()
+
+    m = re.search(r"CT\d+(T\d+|P\d+|BX\d+|MX\d+)SSD\d*", raw_name or "", re.IGNORECASE)
+    friendly = f"Crucial {m.group(1).upper()}" if m else (" ".join((raw_name or "").split()) or f"Workspace ({disk_mount})")
+
+    if "NVME" in bus_up or "NVME" in name_up:
+        if spd == "5" or any(k in name_up for k in _NVME_GEN5_KEYWORDS):
+            return "NVMe Gen5", friendly
+        if spd == "4":
+            return "NVMe Gen4", friendly
+        if spd == "3":
+            return "NVMe Gen3", friendly
+        return "NVMe SSD", friendly
+    if "SATA" in bus_up or "RAID" in bus_up:
+        return ("HDD" if "HDD" in media_up else "SATA SSD"), friendly
+    if "USB" in bus_up:
+        return "USB Drive", friendly
+    return f"Workspace ({disk_mount})", friendly
+
+
+# One PowerShell invocation for BOTH cold-cache WMI probes. ``__DRIVE__`` is
+# substituted with the single-letter workspace drive (the caller validates it).
+# Output is one pipe-delimited line: <SMBIOSMemoryType>|<BusType>|<MediaType>|<FriendlyName>|<LinkSpeed>
+# — the same field order ``_detect_disk_info`` already parsed, prefixed by the RAM
+# generation code ``_detect_ram_type`` asked for separately.
+_WINDOWS_STATIC_PROBE = (
+    "$ErrorActionPreference = 'SilentlyContinue'; "
+    "$m = (Get-CimInstance Win32_PhysicalMemory | Select-Object -First 1 -ExpandProperty SMBIOSMemoryType); "
+    "$d = Get-Partition -DriveLetter '__DRIVE__' | Get-Disk | Select-Object -First 1; "
+    "$phys = Get-PhysicalDisk | Where-Object { $_.DeviceId -eq $d.Number } | Select-Object -First 1; "
+    "$spd = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_BusRelations','{83da6326-97a6-4088-9453-a1923f573b29} 10' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Data); "
+    "Write-Output (\"{0}|{1}|{2}|{3}|{4}\" -f $m, $phys.BusType, $phys.MediaType, $d.FriendlyName, $spd)"
+)
+
+
+def _probe_windows_static(drive_letter: str) -> tuple[str, str, str]:
+    """ONE PowerShell invocation -> ``(ram_type, disk_bus_generation, disk_friendly_name)``.
+
+    Cold-cache only (see ``_WINDOWS_PROBE_TIMEOUT_S``). Two separate PowerShell
+    processes used to pay PowerShell startup + WMI initialization twice; folding
+    ``SMBIOSMemoryType`` and ``Get-Partition`` into one script halves that.
+    Any field the probe could not resolve comes back EMPTY so the caller can
+    fall back to the standalone detector for that field alone — a partial answer
+    (e.g. RAM resolved, disk WMI unavailable) still saves a process spawn.
+    """
+    script = _WINDOWS_STATIC_PROBE.replace("__DRIVE__", drive_letter)
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", script],
+            text=True,
+            timeout=_WINDOWS_PROBE_TIMEOUT_S,
+            creationflags=_NO_WINDOW,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return "", "", ""
+    if not out:
+        return "", "", ""
+    line = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+    parts = [p.strip() for p in line.split("|")] if line else []
+    if not parts:
+        return "", "", ""
+
+    ram_type = ""
+    if parts[0].isdigit():
+        gen = _SMBIOS_MEM_TYPES.get(int(parts[0]))
+        if gen:
+            ram_type = f"{gen} Memory"
+
+    bus = parts[1] if len(parts) > 1 else ""
+    media = parts[2] if len(parts) > 2 else ""
+    raw_name = parts[3] if len(parts) > 3 else ""
+    spd = parts[4] if len(parts) > 4 else ""
+    if not (bus or media or raw_name):
+        return ram_type, "", ""
+    disk_bus, disk_friendly = _classify_disk(bus, media, raw_name, spd, f"{drive_letter}:")
+    return ram_type, disk_bus, disk_friendly
+
+
 def _detect_disk_info(disk_mount: str) -> tuple[str, str]:
     """Return (bus_generation, friendly_drive_model) across Windows, Linux, and macOS."""
     sys_name = platform.system().lower()
@@ -226,25 +461,8 @@ def _detect_disk_info(disk_mount: str) -> tuple[str, str]:
                 bus = parts[0].upper() if len(parts) > 0 else ""
                 media = parts[1].upper() if len(parts) > 1 else ""
                 raw_name = parts[2] if len(parts) > 2 else ""
-                name_up = raw_name.upper()
                 spd = parts[3] if len(parts) > 3 else ""
-
-                m = re.search(r"CT\d+(T\d+|P\d+|BX\d+|MX\d+)SSD\d*", raw_name, re.IGNORECASE)
-                friendly = f"Crucial {m.group(1).upper()}" if m else (" ".join(raw_name.split()) or f"Workspace ({disk_mount})")
-
-                if "NVME" in bus or "NVME" in name_up:
-                    if spd == "5" or any(k in name_up for k in ("T700", "T705", "T710", "9100 PRO", "MP700", "SN8100", "SM2508", "E26")):
-                        return "NVMe Gen5", friendly
-                    if spd == "4":
-                        return "NVMe Gen4", friendly
-                    if spd == "3":
-                        return "NVMe Gen3", friendly
-                    return "NVMe SSD", friendly
-                if "SATA" in bus or "RAID" in bus:
-                    return ("HDD" if "HDD" in media else "SATA SSD"), friendly
-                if "USB" in bus:
-                    return "USB Drive", friendly
-                return f"Workspace ({disk_mount})", friendly
+                return _classify_disk(bus, media, raw_name, spd, disk_mount)
 
         if "linux" in sys_name:
             src = subprocess.check_output(["findmnt", "-n", "-o", "SOURCE", disk_mount], text=True, timeout=1.5).strip()
@@ -476,91 +694,607 @@ def _detect_cpu_usage_pct() -> float:
     return 0.0
 
 
+# --- Sleep-free CPU sampler (warm-cache path) ---------------------------------------------
+# `_detect_cpu_usage_pct()` measures CPU% with TWO GetSystemTimes snapshots 80 ms
+# apart, which is exactly right for a telemetry poll but costs 80 ms of dead time
+# on the boot path — the one place a millisecond matters. On a warm cache hit the
+# sampler below measures the SAME ratio over the window that ALREADY elapsed
+# since the previous snapshot (baseline seeded at import, updated by every call),
+# so it returns in microseconds. It declines (None) when there is no usable
+# baseline or the window is shorter than `_CPU_MIN_SAMPLE_WINDOW_S`, and the
+# caller then falls back to the well-tested two-shot sampler unchanged.
+# (monotonic timestamp, idle ticks, total ticks) of the previous sample.
+_PREV_CPU_SAMPLE: tuple[float, int, int] | None = None
+
+
+def _read_system_times() -> tuple[int, int] | None:
+    """``(idle, total)`` 100-ns ticks from ``GetSystemTimes``, or None.
+
+    Windows-only helper shared by the sleep-free sampler. The kernel32
+    prototypes are declared once at import (``_init_win32_prototypes``) with
+    explicit 64-bit argtypes/restype — mandatory, see the header comment.
+    """
+    if sys.platform != "win32":
+        return None
+    _init_win32_prototypes()
+
+    def _ft_to_int(ft: FILETIME) -> int:
+        return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+
+    try:
+        with _HW_LOCK:  # RLock: telemetry poll threads race the boot path here
+            idle, kern, user = FILETIME(), FILETIME(), FILETIME()
+            if not ctypes.windll.kernel32.GetSystemTimes(
+                ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)
+            ):
+                return None
+            return _ft_to_int(idle), _ft_to_int(kern) + _ft_to_int(user)
+    except Exception:
+        return None
+
+
+def _seed_cpu_baseline() -> None:
+    """Take the FIRST CPU sample at import so the boot path can measure for free.
+
+    Costs one GetSystemTimes call (~1 µs) and buys a usable measurement window of
+    however long the Streamlit boot takes between ``import core.hardware`` and
+    the first ``detect_hardware()`` — typically a second or more.
+    """
+    global _PREV_CPU_SAMPLE
+    sample = _read_system_times()
+    if sample is not None:
+        _PREV_CPU_SAMPLE = (time.monotonic(), sample[0], sample[1])
+
+
+def _fast_cpu_usage_pct(min_window_s: float = _CPU_MIN_SAMPLE_WINDOW_S) -> float | None:
+    """CPU% over the window since the previous sample, WITHOUT sleeping.
+
+    Returns ``None`` when there is no baseline yet or the elapsed window is too
+    short to be meaningful; the caller then falls back to the two-shot
+    :func:`_detect_cpu_usage_pct`. The baseline is only advanced when a reading
+    is actually produced (or seeded), so a burst of rapid calls widens the next
+    window instead of resetting it — the same "decline rather than lie" contract
+    ``psutil.cpu_percent(interval=None)`` uses.
+    """
+    global _PREV_CPU_SAMPLE
+    sample = _read_system_times()
+    if sample is None:
+        return None
+    now = time.monotonic()
+    prev = _PREV_CPU_SAMPLE
+    if prev is None:
+        _PREV_CPU_SAMPLE = (now, sample[0], sample[1])
+        return None
+    if (now - prev[0]) < min_window_s:
+        return None  # too fresh: keep the baseline so the next call measures wider
+    _PREV_CPU_SAMPLE = (now, sample[0], sample[1])
+    idle_delta = sample[0] - prev[1]
+    total_delta = sample[1] - prev[2]
+    if total_delta <= 0:
+        return None
+    pct = (1.0 - idle_delta / total_delta) * 100.0
+    return round(max(0.0, min(100.0, pct)), 1)
+
+
+# Most recent CPU% reading produced by the sampler above (or by the two-shot
+# fallback), so a call that lands inside `_CPU_MIN_SAMPLE_WINDOW_S` of the
+# previous one can reuse it instead of paying the two-shot sampler's 80 ms sleep.
+_LAST_CPU_PCT: float | None = None
+
+_seed_cpu_baseline()
+
+
+def _live_cpu_pct() -> float:
+    """CPU% for the profile path: sleep-free sampler -> last reading -> two-shot.
+
+    :func:`_detect_cpu_usage_pct` sleeps 80 ms by design (two snapshots apart),
+    which on a warm cache hit would be the single most expensive thing left in
+    ``detect_hardware()``. A window that is too fresh to re-measure therefore
+    reuses the previous reading; only a process that has NEVER sampled the
+    counters pays the 80 ms.
+    """
+    global _LAST_CPU_PCT
+    pct = _fast_cpu_usage_pct()
+    if pct is None:
+        pct = _LAST_CPU_PCT
+    if pct is None:
+        pct = _detect_cpu_usage_pct()
+    _LAST_CPU_PCT = pct
+    return pct
+
+
+# --- Windows late-`import torch` DLL search-path hardening -------------------------------
+# torch resolves its OWN native dependencies (libtorch_global_deps, c10, torch_cpu,
+# ...) through the Windows DLL search path, which only carries ``torch/lib`` for
+# as long as torch's ``__init__`` has registered it. Import torch EARLY (the old
+# module-top import) and that is invisible; import it LATE — from a probe, from a
+# background thread, or from a pytest session where the loader state has already
+# moved on — and the resolution can fail with
+#
+#     FileNotFoundError: Could not find module '...\torch\lib\libtorch_global_deps.so'
+#                        (or one of its dependencies)
+#
+# which is an ``OSError`` subclass, NOT the clean ``ImportError`` a naive
+# ``except ImportError`` catches — so it used to escape into whatever called
+# ``_detect_gpu()``. Registering ``site-packages/torch/lib`` with
+# ``os.add_dll_directory`` BEFORE the import removes the ambiguity.
+#
+# ``importlib.util.find_spec("torch")`` locates the package WITHOUT executing it
+# (it never runs ``torch/__init__.py`` and never populates ``sys.modules``), so
+# this costs ~0 and leaves the lazy-import contract intact.
+#
+# The cookies returned by ``add_dll_directory`` are kept alive in a module list:
+# garbage-collecting one REMOVES the directory from the search path again.
+_TORCH_DLL_DIRS: list = []
+
+
+def _ensure_torch_dll_path() -> None:
+    """Put ``site-packages/torch/lib`` on the Windows DLL search path (idempotent).
+
+    Safe to call unconditionally and repeatedly. No-ops on non-Windows hosts,
+    when torch is not installed, when torch is ALREADY imported (its native libs
+    are resolved, and ``sys.modules`` may hold a test stub without ``__spec__``),
+    and swallows every loader error: a broken or partially installed CUDA wheel
+    must never crash hardware detection — the caller degrades to "CPU Only".
+    """
+    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
+        return
+    if "torch" in sys.modules:
+        return  # already imported, or a test double: nothing to preload
+    try:
+        spec = importlib.util.find_spec("torch")
+    except Exception:
+        return  # ValueError/ImportError/AttributeError on a broken or partial install
+    if spec is None or not getattr(spec, "origin", None):
+        return  # torch not installed
+    torch_lib = Path(spec.origin).resolve().parent / "lib"
+    if not torch_lib.is_dir():
+        return
+    try:
+        _TORCH_DLL_DIRS.append(os.add_dll_directory(str(torch_lib)))
+    except OSError:
+        pass  # sandboxed loader / already registered / unreadable directory
+
+
 def _detect_gpu() -> tuple[str, float, float]:
-    """Return (gpu_name, total_vram_gb, free_vram_gb)."""
+    """Return (gpu_name, total_vram_gb, free_vram_gb).
+
+    Detection ladder (cold-start task, 2026-12-23):
+
+    1. :func:`_query_nvidia_smi_gpu` — ``nvidia-smi --query-gpu`` answers in
+       ~0.1 s with NO Python ML import. This is the fast path on every NVIDIA
+       host and the reason a cold ``detect_hardware()`` stopped paying torch's
+       ~2.4 s ``import torch``.
+    2. ``torch`` — imported LAZILY and ONLY when step 1 found nothing (AMD/Intel
+       GPUs, Apple Silicon MPS, or a driver that ships without nvidia-smi).
+       The function-local ``import`` still resolves ``torch`` from
+       ``sys.modules``, so ``patch("torch.cuda....")``-style test doubles keep
+       working exactly as they did when the import sat at module top — and so do
+       the ``patch.dict(sys.modules, {"torch": fake})`` hermetic stubs, which
+       :func:`_ensure_torch_dll_path` recognises and skips.
+    """
+    smi = _query_nvidia_smi_gpu()
+    if smi is not None:
+        return smi
+
+    torch = None
     try:
+        # Windows: torch/lib must be on the DLL search path BEFORE the import, or
+        # a late import can die with a FileNotFoundError from the loader.
+        _ensure_torch_dll_path()
         import torch  # lazy (cold-start task, 2026-12-23) — see module-top note
+    except (ImportError, OSError) as exc:
+        # A missing/mismatched CUDA wheel surfaces as FileNotFoundError/OSError
+        # from the DLL load, not as ImportError — GPU probing must never crash
+        # hardware detection over it.
+        logger.debug("torch unavailable for GPU detection (%s); falling back.", exc)
+        torch = None
+    except Exception as exc:  # belt-and-braces: never let GPU probing break the boot
+        logger.debug("torch GPU probe failed (%s); falling back.", exc)
+        torch = None
 
-        if torch.cuda.is_available():
-            idx = torch.cuda.current_device()
-            name = torch.cuda.get_device_name(idx)
-            free_b, total_b = torch.cuda.mem_get_info(idx)
-            gb = 1024 ** 3
-            return name, round(total_b / gb, 1), round(free_b / gb, 1)
-    except Exception:
-        pass
+    if torch is not None:
+        try:
+            if torch.cuda.is_available():
+                idx = torch.cuda.current_device()
+                name = torch.cuda.get_device_name(idx)
+                free_b, total_b = torch.cuda.mem_get_info(idx)
+                gb = 1024 ** 3
+                return name, round(total_b / gb, 1), round(free_b / gb, 1)
+        except Exception:
+            pass
 
-    try:
-        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            ram_tot, ram_free = _detect_ram_gb()
-            return "Apple Silicon (MPS Unified)", ram_tot, ram_free
-    except Exception:
-        pass
+        try:
+            if hasattr(torch, "backends") and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                ram_tot, ram_free = _detect_ram_gb()
+                return "Apple Silicon (MPS Unified)", ram_tot, ram_free
+        except Exception:
+            pass
 
     return "CPU Only (No CUDA / MPS GPU)", 0.0, 0.0
 
 
-def detect_hardware(workspace_path: str | Path = ".") -> HardwareProfile:
-    """Inspect system GPU, RAM, CPU, workspace disk, and active network type."""
+# ---------------------------------------------------------------------------
+# Persistent static-hardware cache (.cache/hardware_profile.json)
+# ---------------------------------------------------------------------------
+# Guards the read-modify-write of the document (the Streamlit boot thread and the
+# telemetry server's `_get_static_hw()` can both reach `detect_hardware()`).
+# Writes are ATOMIC (mkstemp in the same directory + os.replace), so a crash
+# mid-write can never leave a half-written cache behind — the previous snapshot
+# simply stays valid.
+_CACHE_LOCK = threading.Lock()
+
+
+def _disk_mount_of(target: Path) -> str:
+    """Drive letter (Windows) / filesystem anchor (POSIX) a resolved path lives on."""
+    return target.drive or str(target.anchor) or "/"
+
+
+def _resolve_cache_file(cache_file: str | Path | None) -> Path:
+    """Resolve the store at CALL time so tests can redirect it via monkeypatch."""
+    return Path(cache_file) if cache_file is not None else HARDWARE_CACHE_FILE
+
+
+# This machine's network name, resolved once. ``platform.node()`` is the canonical
+# cross-platform source, but its FIRST call inside a process costs ~45 ms on
+# Windows (it warms up ``platform.uname()``) — by itself more than the entire warm
+# cache read. ``COMPUTERNAME`` / ``os.uname().nodename`` answer the identical
+# string for free, so the slow canonical call is only a last-resort fallback.
+# Hardware identity cannot change under a running process, hence the memo.
+_HOSTNAME: str | None = None
+
+
+def _hostname() -> str:
+    """The host half of the cache key, memoized and subprocess-free."""
+    global _HOSTNAME
+    if _HOSTNAME is None:
+        name = ""
+        if sys.platform == "win32":
+            name = str(os.environ.get("COMPUTERNAME") or "").strip()
+        if not name:
+            try:
+                name = str(os.uname().nodename or "").strip()
+            except (AttributeError, OSError, ValueError):
+                name = ""
+        if not name:
+            try:
+                name = str(platform.node() or "").strip()
+            except Exception:
+                name = ""
+        _HOSTNAME = name or "localhost"
+    return _HOSTNAME
+
+
+def _key_for(hostname: str, mount: str) -> str:
+    """Assemble a cache key from an already-resolved hostname + mount pair."""
+    return f"{hostname}|{mount}"
+
+
+def hardware_cache_key(workspace_path: str | Path = ".") -> str:
+    """Cache key: ``<hostname>|<workspace disk mount>``.
+
+    Keying on the HOSTNAME + MOUNT (rather than using one flat object) means a
+    single ``hardware_profile.json`` can be shared by several machines and
+    several workspaces without anyone reading a stranger's snapshot — and a
+    profile copied between hosts re-probes instead of serving a wrong GPU model.
+    """
     target = Path(workspace_path).resolve()
+    return _key_for(_hostname(), _disk_mount_of(target))
+
+
+def _read_cache_document(path: Path) -> dict:
+    """Load the cache document; a missing OR corrupt file degrades to ``{}``."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        logger.debug("Hardware cache %s unreadable (%s); re-probing.", path, exc)
+        return {}
+    try:
+        doc = json.loads(raw)
+    except ValueError as exc:
+        logger.warning("Corrupt hardware cache %s (%s); re-probing and rewriting.", path, exc)
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _write_cache_document(doc: dict, path: Path) -> bool:
+    """Atomically persist the cache document; failures degrade to a warning."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(doc, ensure_ascii=False, indent=2))
+            os.replace(tmp_path, path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return True
+    except OSError as exc:
+        logger.warning("Could not write hardware cache %s: %s", path, exc)
+        return False
+
+
+def _cache_entries(doc: dict) -> dict:
+    """The ``entries`` mapping of a document ({} when absent or malformed)."""
+    entries = doc.get("entries")
+    return entries if isinstance(entries, dict) else {}
+
+
+def _store_cache_entry(key: str, entry: dict, path: Path) -> bool:
+    """Merge ONE host+mount entry into the document, preserving every other one."""
+    with _CACHE_LOCK:
+        doc = _read_cache_document(path)
+        if doc.get("schema") != HARDWARE_CACHE_SCHEMA or not isinstance(doc.get("entries"), dict):
+            doc = {"schema": HARDWARE_CACHE_SCHEMA, "entries": {}}
+        doc["entries"][key] = entry
+        doc["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        return _write_cache_document(doc, path)
+
+
+def load_hardware_cache(cache_file: str | Path | None = None) -> dict:
+    """Return the whole ``.cache/hardware_profile.json`` document (``{}`` if none)."""
+    return _read_cache_document(_resolve_cache_file(cache_file))
+
+
+def save_hardware_cache(doc: dict, cache_file: str | Path | None = None) -> bool:
+    """Atomically replace the whole cache document."""
+    if not isinstance(doc, dict):
+        raise TypeError(f"hardware cache document must be a dict, got {type(doc).__name__}")
+    with _CACHE_LOCK:
+        return _write_cache_document(doc, _resolve_cache_file(cache_file))
+
+
+def get_cached_hardware_entry(workspace_path: str | Path = ".", cache_file: str | Path | None = None) -> dict | None:
+    """The raw snapshot entry for this host+mount (``None`` when absent/corrupt).
+
+    Unvalidated on purpose: :func:`detect_hardware` applies the cheap
+    self-checks itself. Exposed for tests and for "what is actually cached?"
+    debugging.
+    """
+    doc = _read_cache_document(_resolve_cache_file(cache_file))
+    if not doc or doc.get("schema") != HARDWARE_CACHE_SCHEMA:
+        return None
+    entry = _cache_entries(doc).get(hardware_cache_key(workspace_path))
+    return entry if isinstance(entry, dict) else None
+
+
+def _static_fields_from_profile(profile: HardwareProfile) -> dict:
+    """Extract the snapshot-able fields of a profile (see ``_STATIC_FIELDS``)."""
+    return {name: getattr(profile, name) for name in _STATIC_FIELDS}
+
+
+def _with_cache_identity(static: dict, target: Path, mount: str) -> dict:
+    """Add the bookkeeping fields (host/mount/workspace/captured_at) to a snapshot."""
+    entry = dict(static)
+    entry.update({
+        "host": _hostname(),
+        "mount": mount,
+        "workspace": str(target),
+        "captured_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    return entry
+
+
+def set_cached_hardware_entry(profile: HardwareProfile, workspace_path: str | Path = ".", cache_file: str | Path | None = None) -> None:
+    """Snapshot a profile's static fields under the host+mount key."""
+    target = Path(workspace_path).resolve()
+    mount = _disk_mount_of(target)
+    entry = _with_cache_identity(_static_fields_from_profile(profile), target, mount)
+    _store_cache_entry(hardware_cache_key(target), entry, _resolve_cache_file(cache_file))
+
+
+def invalidate_hardware_cache(workspace_path: str | Path = ".", cache_file: str | Path | None = None) -> bool:
+    """Drop ONE host+mount entry; ``True`` when something was actually removed."""
+    path = _resolve_cache_file(cache_file)
+    with _CACHE_LOCK:
+        doc = _read_cache_document(path)
+        entries = _cache_entries(doc)
+        key = hardware_cache_key(workspace_path)
+        if key not in entries:
+            return False
+        entries.pop(key, None)
+        doc["entries"] = entries
+        return _write_cache_document(doc, path)
+
+
+def _tier_for_vram(vram_total_gb: float) -> str:
+    """Map total VRAM to a tier — the pre-cache thresholds, unchanged."""
+    if vram_total_gb >= 16.0:
+        return "high"
+    if vram_total_gb >= 8.0:
+        return "mid"
+    return "entry"
+
+
+def _budgets_for_tier(tier: str) -> tuple[str, int, int, int]:
+    """``(tier_label, default_max_tokens, thinking_max_tokens, slider_max_tokens)``."""
+    return _TIER_BUDGETS.get(tier) or _TIER_BUDGETS["entry"]
+
+
+def _validated_cache_entry(path: Path, mount: str) -> dict | None:
+    """Return the cached static snapshot for this host+mount, or ``None``.
+
+    ``None`` means "probe for real": no file, a foreign/old schema, a partial
+    entry, or a CHEAP self-validation failure. The validation only uses facts
+    that cost nothing to read (``GlobalMemoryStatusEx`` + ``os.cpu_count()``),
+    so a machine that gained RAM or cores re-probes instead of serving a
+    snapshot that no longer describes it.
+    """
+    doc = _read_cache_document(path)
+    if not doc or doc.get("schema") != HARDWARE_CACHE_SCHEMA:
+        return None
+    entry = _cache_entries(doc).get(_key_for(_hostname(), mount))
+    if not isinstance(entry, dict):
+        return None
+    if any(name not in entry for name in _STATIC_FIELDS):
+        return None  # partial / foreign entry -> re-probe rather than guess
+
+    ram_total, _ = _detect_ram_gb()
+    if ram_total > 0:  # 0.0 = the API hiccuped; don't punish a good snapshot for it
+        try:
+            cached_ram = float(entry.get("ram_total_gb") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if abs(cached_ram - ram_total) > 0.05:
+            return None  # RAM changed since the snapshot -> re-probe
+    try:
+        cached_cores = int(entry.get("cpu_cores") or 0)
+    except (TypeError, ValueError):
+        return None
+    if cached_cores != (os.cpu_count() or 1):
+        return None  # CPU/topology changed -> re-probe
+    return entry
+
+
+def _probe_static(target: Path, mount: str) -> dict:
+    """The expensive half of :func:`detect_hardware` — every subprocess-bound probe.
+
+    Runs on a COLD cache only (once per machine/workspace). On Windows the RAM
+    (``SMBIOSMemoryType``) and disk (``Get-Partition``) WMI queries are folded
+    into ONE PowerShell invocation; any field that probe could not resolve falls
+    back to its standalone detector, so a partial answer still saves a spawn.
+    """
+    drive = mount.rstrip(":\\/").strip()
+    ram_type = ""
+    disk_model = ""
+    disk_friendly_name = ""
+    if "windows" in platform.system().lower() and len(drive) == 1 and drive.isalpha():
+        ram_type, disk_model, disk_friendly_name = _probe_windows_static(drive)
+    if not ram_type:
+        ram_type = _detect_ram_type()
+    if not disk_model:
+        disk_model, disk_friendly_name = _detect_disk_info(mount)
+
+    net_label, net_sub, net_tooltip = _detect_network_info()
+    gpu_name, vram_total_gb, vram_free_gb = _detect_gpu()
+    ram_total_gb, _ram_free_gb = _detect_ram_gb()
+
+    tier = _tier_for_vram(vram_total_gb)
+    _tier_label, default_tok, think_tok, max_slider = _budgets_for_tier(tier)
+    return {
+        "gpu_name": gpu_name,
+        "vram_total_gb": vram_total_gb,
+        "vram_free_gb": vram_free_gb,
+        "ram_total_gb": ram_total_gb,
+        "ram_type": ram_type,
+        "cpu_name": _detect_cpu_name(),
+        "cpu_cores": os.cpu_count() or 1,
+        "disk_model": disk_model,
+        "disk_friendly_name": disk_friendly_name or f"Workspace ({mount})",
+        "net_label": net_label,
+        "net_sub": net_sub,
+        "net_tooltip": net_tooltip,
+        "tier": tier,
+        "default_max_tokens": default_tok,
+        "thinking_max_tokens": think_tok,
+        "slider_max_tokens": max_slider,
+    }
+
+
+def _assemble_profile(static: dict, target: Path, mount: str) -> HardwareProfile:
+    """Merge a static snapshot with the CHEAP live stats and build the profile.
+
+    The live refresh is three primitives and nothing else —
+    ``GlobalMemoryStatusEx``, ``shutil.disk_usage`` and the sleep-free
+    ``GetSystemTimes`` sampler (falling back to the two-shot one when the window
+    is too fresh to measure). No subprocess, no WMI, no PowerShell, no torch.
+
+    The tier and the token budgets are DERIVED from the snapshot's
+    ``vram_total_gb`` through the same thresholds the probes use, so a cached
+    profile and a freshly probed one can never disagree.
+    """
+    ram_total_gb, ram_free_gb = _detect_ram_gb()
+    if ram_total_gb <= 0:
+        # GlobalMemoryStatusEx hiccup: keep the snapshotted total instead of
+        # reporting a 0 GB machine.
+        try:
+            ram_total_gb = float(static.get("ram_total_gb") or 0.0)
+        except (TypeError, ValueError):
+            ram_total_gb = 0.0
+        ram_free_gb = min(ram_free_gb, ram_total_gb) if ram_free_gb else 0.0
+
     disk = shutil.disk_usage(target)
     gb = 1024 ** 3
     disk_total_gb = round(disk.total / gb, 1)
     disk_free_gb = round(disk.free / gb, 1)
-    disk_mount = target.drive or str(target.anchor) or "/"
-    disk_model, disk_friendly_name = _detect_disk_info(disk_mount)
-    net_label, net_sub, net_tooltip = _detect_network_info()
 
-    ram_total_gb, ram_free_gb = _detect_ram_gb()
-    ram_type = _detect_ram_type()
-    gpu_name, vram_total_gb, vram_free_gb = _detect_gpu()
-    cpu_name = _detect_cpu_name()
-    cpu_cores = os.cpu_count() or 1
-    cpu_usage_pct = _detect_cpu_usage_pct()
+    cpu_usage_pct = _live_cpu_pct()
 
-    if vram_total_gb >= 16.0:
-        tier = "high"
-        tier_label = "High-End GPU"
-        default_tok = 512
-        think_tok = 2048
-        max_slider = 8192
-    elif vram_total_gb >= 8.0:
-        tier = "mid"
-        tier_label = "Mid-Range GPU"
-        default_tok = 384
-        think_tok = 1024
-        max_slider = 4096
-    else:
-        tier = "entry"
-        tier_label = "Entry GPU / CPU"
-        default_tok = 256
-        think_tok = 512
-        max_slider = 2048
+    def _num(name: str, cast) -> float | int:
+        try:
+            return cast(static.get(name))
+        except (TypeError, ValueError):
+            return cast(0)
+
+    vram_total_gb = float(_num("vram_total_gb", float))
+    tier = _tier_for_vram(vram_total_gb)
+    tier_label, default_tok, think_tok, max_slider = _budgets_for_tier(tier)
 
     return HardwareProfile(
         tier=tier,
         tier_label=tier_label,
-        gpu_name=gpu_name,
+        gpu_name=str(static.get("gpu_name") or ""),
         vram_total_gb=vram_total_gb,
-        vram_free_gb=vram_free_gb,
+        vram_free_gb=float(_num("vram_free_gb", float)),
         ram_total_gb=ram_total_gb,
         ram_free_gb=ram_free_gb,
-        ram_type=ram_type,
-        cpu_name=cpu_name,
-        cpu_cores=cpu_cores,
+        ram_type=str(static.get("ram_type") or ""),
+        cpu_name=str(static.get("cpu_name") or ""),
+        cpu_cores=int(_num("cpu_cores", int)),
         cpu_usage_pct=cpu_usage_pct,
-        disk_mount=disk_mount,
-        disk_model=disk_model,
-        disk_friendly_name=disk_friendly_name,
+        disk_mount=mount,
+        disk_model=str(static.get("disk_model") or ""),
+        disk_friendly_name=str(static.get("disk_friendly_name") or ""),
         disk_total_gb=disk_total_gb,
         disk_free_gb=disk_free_gb,
-        net_label=net_label,
-        net_sub=net_sub,
-        net_tooltip=net_tooltip,
-        default_max_tokens=default_tok,
-        thinking_max_tokens=think_tok,
-        slider_max_tokens=max_slider,
+        net_label=str(static.get("net_label") or ""),
+        net_sub=str(static.get("net_sub") or ""),
+        net_tooltip=str(static.get("net_tooltip") or ""),
+        default_max_tokens=int(_num("default_max_tokens", int)),
+        thinking_max_tokens=int(_num("thinking_max_tokens", int)),
+        slider_max_tokens=int(_num("slider_max_tokens", int)),
     )
+
+
+def detect_hardware(
+    workspace_path: str | Path = ".",
+    *,
+    use_cache: bool = True,
+    cache_file: str | Path | None = None,
+) -> HardwareProfile:
+    """Inspect system GPU, RAM, CPU, workspace disk, and active network type.
+
+    Cold-start contract (2026-12-23): the STATIC half of the profile is served
+    from ``.cache/hardware_profile.json`` — keyed by hostname + workspace mount —
+    and only the cheap live stats are re-measured, so a warm start performs ZERO
+    subprocesses (no PowerShell, no WMI, no netsh, no nvidia-smi) and never
+    imports torch. The first call on a machine/workspace pays the full probe once
+    and writes the snapshot.
+
+    ``use_cache=False`` (or :func:`refresh_hardware_cache`) forces a re-probe and
+    rewrites the snapshot; :func:`invalidate_hardware_cache` just drops it.
+    """
+    target = Path(workspace_path).resolve()
+    mount = _disk_mount_of(target)
+    path = _resolve_cache_file(cache_file)
+
+    if use_cache:
+        cached = _validated_cache_entry(path, mount)
+        if cached is not None:
+            return _assemble_profile(cached, target, mount)
+
+    static = _probe_static(target, mount)
+    _store_cache_entry(hardware_cache_key(target), _with_cache_identity(static, target, mount), path)
+    return _assemble_profile(static, target, mount)
+
+
+def refresh_hardware_cache(workspace_path: str | Path = ".", *, cache_file: str | Path | None = None) -> HardwareProfile:
+    """Re-probe the host, OVERWRITE the snapshot, and return the fresh profile."""
+    return detect_hardware(workspace_path, use_cache=False, cache_file=cache_file)
 
 
 def recommended_context_size(max_tokens: int, hw: HardwareProfile) -> int:

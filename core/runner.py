@@ -58,9 +58,24 @@ def _use_torch():
 
     Honours monkeypatched globals (tests stub ``runner.torch``): a non-None
     value is returned as-is and never overwritten.
+
+    On Windows the DLL search path is hardened first (``core.hardware``
+    owns the single implementation): a LATE ``import torch`` resolves torch's
+    native deps through the Windows DLL search path and can die with
+    ``FileNotFoundError: Could not find module '...\\torch\\lib\\
+    libtorch_global_deps.so'`` — an ``OSError``, not an ``ImportError`` — when
+    ``torch/lib`` was never registered. ``_ensure_torch_dll_path`` no-ops when
+    torch is already imported or stubbed, so the test fixtures that inject
+    ``sys.modules["torch"]`` pay nothing.
     """
     global torch
     if torch is None:
+        try:  # single source of truth lives in core.hardware (no import cycle)
+            from core.hardware import _ensure_torch_dll_path
+
+            _ensure_torch_dll_path()
+        except Exception:
+            pass  # the DLL hint is best-effort; a failed import must not hide torch
         import torch as _torch
 
         torch = _torch
