@@ -8,6 +8,16 @@ Versions are tagged `v<version>` and published automatically as GitHub Releases
 (`.github/workflows/release.yml`) whenever `pyproject.toml` or this file changes
 on `main`/`master`.
 
+## [v0.3.5] - 2026-12-23
+
+### Changed
+
+- ci(release): update existing GitHub Releases on CHANGELOG edits and enrich v0.3.4 release notes
+
+### Fixed
+
+- fix(profiler,ui): retry Hugging Face API/README fetches on ConnectionResetError 10054 and silence Pylance fallback warnings
+
 ## [v0.3.4] - 2026-12-23
 
 ### Added
@@ -81,6 +91,8 @@ on `main`/`master`.
   - `hf_token` forwarded into the transformers eval path (gated/private repos download),
   - telemetry server binds directly on port 0 (no TOCTOU rebind race), degrades to an empty URL on `OSError`, and serves **no CORS header**,
   - cloud-judge credentials pre-validated with localized TR/EN errors before any SDK client is constructed; malformed judge catalogs degrade gracefully (sanitized, never a crash).
+
+[v0.3.5]: https://github.com/ismailozbakir/llm-eval-lab/releases/tag/v0.3.5
 
 [v0.3.4]: https://github.com/ismailozbakir/llm-eval-lab/releases/tag/v0.3.4
 
