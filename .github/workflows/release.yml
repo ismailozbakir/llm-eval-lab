@@ -1,15 +1,25 @@
-# Industry-standard GitHub Releases automation (v0.2.0 release task, 2026-12-22).
+# Industry-standard GitHub Releases automation (v0.2.0 release task, 2026-12-22;
+# release-note refresh added 2026-12-23).
 #
 # Flow: a push to master/main that touches pyproject.toml or CHANGELOG.md
-# reads the project version via tomllib, forms TAG="v${VERSION}" and — only if
-# that tag does not exist on origin yet — extracts the matching
-# "## [<TAG>]" section from CHANGELOG.md (dropping any leftover "TODO:"
-# placeholder lines and the empty headings they would leave behind) and
-# publishes a GitHub Release:
-# curated changelog notes prepended to GitHub's auto-generated notes
-# (GitHub API: when `body` AND `generate_release_notes` are both set, the body
-# is pre-pended to the generated notes), title "<TAG>", prerelease false,
-# latest true. `workflow_dispatch` allows manual runs at any time.
+# reads the project version via tomllib, forms TAG="v${VERSION}" and extracts
+# the matching "## [<TAG>]" section from CHANGELOG.md (dropping any leftover
+# "TODO:" placeholder lines and the empty headings they would leave behind).
+# The tag's state on origin then decides the action:
+#
+#   * tag does NOT exist yet  -> `gh release create`: publish the GitHub
+#     Release with the curated changelog section prepended to GitHub's
+#     auto-generated notes (GitHub API: when `body` AND
+#     `generate_release_notes` are both set, the body is pre-pended to the
+#     generated notes), title "<TAG>", prerelease false, latest true.
+#   * tag ALREADY exists      -> `gh release edit "$TAG" --notes-file
+#     "$NOTES_FILE"`: refreshing an already-published release (e.g. CHANGELOG.md
+#     was enriched post-tag, like v0.3.4) REPLACES the live Release body with
+#     the curated section, so pushing a changelog refinement automatically
+#     updates the GitHub Release page. With no usable section the live notes
+#     are left untouched (never wiped by an empty extraction).
+#
+# `workflow_dispatch` allows manual runs at any time.
 name: Release
 
 on:
@@ -25,7 +35,7 @@ permissions:
 
 jobs:
   github-release:
-    name: Create GitHub Release
+    name: Create or refresh the GitHub Release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -56,14 +66,18 @@ jobs:
           git fetch --tags --force origin >/dev/null 2>&1 || true
           if git rev-parse "$TAG" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Tag ${TAG} already exists on origin - nothing to do."
+            echo "Tag ${TAG} already exists on origin - its Release notes will be refreshed from CHANGELOG.md."
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
             echo "Tag ${TAG} is new - preparing the release."
           fi
 
+      # Runs for BOTH branches below: the create path feeds `gh release create`
+      # and the refresh path feeds `gh release edit`, so a CHANGELOG.md
+      # refinement pushed after the tag already exists still updates the live
+      # Release body. The TODO: stripping below therefore protects the edit
+      # path too - placeholder scaffolding can never reach a published page.
       - name: Extract the CHANGELOG.md section for the tag
-        if: steps.tagcheck.outputs.exists == 'false'
         id: notes
         env:
           TAG: v${{ steps.version.outputs.version }}
@@ -166,3 +180,28 @@ jobs:
             ARGS+=(--notes-file "$NOTES_FILE")
           fi
           gh "${ARGS[@]}"
+
+      - name: Refresh the existing GitHub Release notes
+        if: steps.tagcheck.outputs.exists == 'true'
+        env:
+          TAG: v${{ steps.version.outputs.version }}
+          NOTES_FOUND: ${{ steps.notes.outputs.found }}
+          NOTES_FILE: ${{ steps.notes.outputs.file }}
+          # Same auth policy as the create step: optional PAT with the `workflow`
+          # scope (required ONLY when the tagged commit itself touches
+          # .github/workflows/**), else the stock GITHUB_TOKEN.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "$NOTES_FOUND" = "true" ] && [ -s "$NOTES_FILE" ]; then
+            # The tag already existed (e.g. CHANGELOG.md was enriched AFTER the
+            # release was published, like the v0.3.4 notes) - replace the live
+            # Release body with the curated section. TODO: lines were already
+            # stripped by the extract step; --notes-file REPLACES the body here
+            # (no --generate-notes: the curated section IS the published note).
+            gh release edit "$TAG" --notes-file "$NOTES_FILE"
+            echo "Release ${TAG} notes refreshed from CHANGELOG.md."
+          else
+            # No usable CHANGELOG.md section: leave the live Release untouched
+            # rather than overwriting curated/auto-generated notes with nothing.
+            echo "No CHANGELOG.md section for ${TAG} - leaving the live Release notes as they are."
+          fi
