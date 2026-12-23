@@ -8,6 +8,20 @@ Versions are tagged `v<version>` and published automatically as GitHub Releases
 (`.github/workflows/release.yml`) whenever `pyproject.toml` or this file changes
 on `main`/`master`.
 
+## [v0.4.2] - 2026-12-23
+
+### Changed
+
+- **macOS hardware probes drop to the libc/Mach layer — a warm-cache hit now spawns ZERO subprocesses on every platform** — `core/hardware.py` gains a dedicated macOS probe section replacing the three process spawns a warm `detect_hardware()` used to pay on Darwin (`sysctl -n hw.memsize` ×2 + `top -l 2 -n 0`) with pure-libc ladders, each keeping the old subprocess call as a LAST-RESORT fallback so a host whose libc layer is dark degrades to pre-v0.4.2 behavior instead of breaking. Total RAM: `os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")` → `ctypes` `sysctlbyname("hw.memsize")` — read into a `uint64` with an 8-byte size, because a signed-32-bit read caps at the classic `2147483648` — → `sysctl` subprocess. Free RAM: Mach `host_statistics64(HOST_VM_INFO64)` → `os.sysconf("SC_AVPHYS_PAGES")` → `vm_stat`. CPU%: Mach `host_statistics(HOST_CPU_LOAD_INFO)` ticks two-shotted ~80 ms apart (the same discipline as the Windows sampler) → `top`. The `_VMStatistics64` ctypes struct mirrors XNU's `osfmk/mach/vm_statistics.h` field for field — verified at 160 bytes / 40 `natural_t`, exactly the kernel's `HOST_VM_INFO64_COUNT` — and sums the SAME free + speculative + inactive pages the `vm_stat` parser does, so the fast path and the fallback can never disagree. LibSystem loads lazily with explicit 64-bit Mach prototypes and caches a failed load (a `False` sentinel), so Windows/Linux hosts — and mocked-Darwin tests running on them — never retry the `dlopen` per call. Real-macOS bonus: the warm hit also sheds `top -l 2`'s ~1 s sample interval, keeping the `ELAPSED_MS < 250` warm-cache budget comfortable.
+
+- **Tests** — the fully offline suite stands at **972 passing tests** (1 skipped on Windows: the inverse-platform branch of the DLL-path guard). `tests/test_hardware.py` gains three mocked-Darwin tests pinning the new contract on ANY host, Windows CI included: `test_warm_cache_hit_on_mocked_darwin_sysconf_spawns_zero_subprocesses` answers `os.sysconf` from a fake 16 GiB table and tripwires all four subprocess entry points on the warm hit (statics round-trip from the snapshot, live free RAM re-measured, CPU% clamped); `test_warm_cache_hit_on_mocked_darwin_sysctlbyname_spawns_zero_subprocesses` forces the sysconf leg dark (`ValueError` — what CPython raises for names missing from `sysconf_names`) so total/free RAM must resolve through the `sysctlbyname`/Mach seams (32.0 / 6.0 exact); and `test_darwin_ram_ladder_falls_back_to_subprocesses_when_libc_goes_dark` pins that the legacy `sysctl` + `vm_stat` subprocesses still parse correctly when EVERY libc seam is dark. `tests/test_lazy_startup.py`'s `_PROBE_WARM_SCRIPT` is audited and documented in place: `LIVE_RAM_REFRESHED` is now deterministic across all three OSes because the seeded `""` answer for `sysctl` no longer feeds the macOS RAM path, and `SUBPROC_CALLS: 0` holds on the probe's OWN OS instead of only on Windows.
+
+### Fixed
+
+- **macos-latest CI: both warm-cache tripwires failed with THREE recorded subprocess spawns** — `test_warm_cache_hit_skips_subprocesses_but_refreshes_live_stats` (`tests/test_hardware.py:475`) and `test_warm_hardware_cache_skips_every_subprocess_and_still_refreshes_live_stats` (`tests/test_lazy_startup.py:302`) caught macOS paying `sysctl -n hw.memsize` TWICE per warm hit — once in the cache-validation RAM self-check (`_validated_cache_entry`) and once in the live refresh (`_assemble_profile`) — plus `top -l 2 -n 0` once for CPU%, where the Windows (`GlobalMemoryStatusEx` / `GetSystemTimes`) and Linux (`/proc/*`) warm paths spawn none. `vm_stat` was a latent fourth spawn, masked only because the first `sysctl` boom aborted the darwin block before it could run — fixing the total RAM alone would have left one spawn standing. With the ladders above, both tripwires pass on a mocked Darwin AND on the real thing, and `python -W error::SyntaxWarning` / the full 972-test suite confirm no Windows or Linux regression.
+
+- **`SyntaxWarning: invalid escape sequence '\s'` in `tests/test_eval_lab_ui.py:2729`** — the `_LEADING_EMOJI_RE` pattern's second string literal mixed `\uXXXX` character escapes with a bare `\s`, which Python 3.12+ flags at compile time (and `uv run python -W error::SyntaxWarning -m py_compile tests/test_eval_lab_ui.py` now refuses outright). The literal is a raw string — `r"\u2600-\u27bf\u2b00-\u2bff\ufe0f]+\s*"` — so `re` interprets the `\uXXXX` escapes itself and the compiled pattern is byte-for-byte the one that shipped in v0.4.1 (verified against nine sample labels: leading emoji runs, VS16 toggles, whitespace-only and plain-text inputs); a repo-wide compile scan of `core/`, `tests/` and `app.py` shows no other invalid escapes remain.
+
 ## [v0.4.1] - 2026-12-23
 
 ### Added
@@ -169,6 +183,8 @@ on `main`/`master`.
   - `hf_token` forwarded into the transformers eval path (gated/private repos download),
   - telemetry server binds directly on port 0 (no TOCTOU rebind race), degrades to an empty URL on `OSError`, and serves **no CORS header**,
   - cloud-judge credentials pre-validated with localized TR/EN errors before any SDK client is constructed; malformed judge catalogs degrade gracefully (sanitized, never a crash).
+
+[v0.4.2]: https://github.com/ismailozbakir/llm-eval-lab/releases/tag/v0.4.2
 
 [v0.4.1]: https://github.com/ismailozbakir/llm-eval-lab/releases/tag/v0.4.1
 
