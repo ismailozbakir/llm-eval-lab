@@ -8,6 +8,16 @@ Versions are tagged `v<version>` and published automatically as GitHub Releases
 (`.github/workflows/release.yml`) whenever `pyproject.toml` or this file changes
 on `main`/`master`.
 
+## [v0.4.4] - 2026-12-24
+
+### Changed
+
+- perf(pages,filter): defer page-level heavy imports in Arena/Eval Lab and key model_filter cache by path
+
+### Fixed
+
+- fix(profiler): retry fetch_hf_metadata on transient ConnectionResetError 10054 and avoid caching transient failures
+
 ## [v0.4.3] - 2026-12-24
 
 ### Changed
@@ -197,6 +207,8 @@ on `main`/`master`.
   - `hf_token` forwarded into the transformers eval path (gated/private repos download),
   - telemetry server binds directly on port 0 (no TOCTOU rebind race), degrades to an empty URL on `OSError`, and serves **no CORS header**,
   - cloud-judge credentials pre-validated with localized TR/EN errors before any SDK client is constructed; malformed judge catalogs degrade gracefully (sanitized, never a crash).
+
+[v0.4.4]: https://github.com/ismailozbakir/llm-eval-lab/releases/tag/v0.4.4
 
 [v0.4.3]: https://github.com/ismailozbakir/llm-eval-lab/releases/tag/v0.4.3
 
