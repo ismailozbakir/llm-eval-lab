@@ -8,6 +8,16 @@ Versions are tagged `v<version>` and published automatically as GitHub Releases
 (`.github/workflows/release.yml`) whenever `pyproject.toml` or this file changes
 on `main`/`master`.
 
+## [v0.3.8] - 2026-12-23
+
+### Changed
+
+- perf(profiler): cache resolved GGUF Hugging Face repo IDs and fetched READMEs in memory
+
+### Fixed
+
+- fix(ui,profiler,telemetry): enforce wide layout, enrich Tier-1 GGUF profiles from HF Hub, and fix 32-bit network wraparound
+
 ## [v0.3.7] - 2026-12-23
 
 ### Added
@@ -115,6 +125,8 @@ on `main`/`master`.
   - `hf_token` forwarded into the transformers eval path (gated/private repos download),
   - telemetry server binds directly on port 0 (no TOCTOU rebind race), degrades to an empty URL on `OSError`, and serves **no CORS header**,
   - cloud-judge credentials pre-validated with localized TR/EN errors before any SDK client is constructed; malformed judge catalogs degrade gracefully (sanitized, never a crash).
+
+[v0.3.8]: https://github.com/ismailozbakir/llm-eval-lab/releases/tag/v0.3.8
 
 [v0.3.7]: https://github.com/ismailozbakir/llm-eval-lab/releases/tag/v0.3.7
 
