@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import os
 import platform
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +29,71 @@ _SMBIOS_MEM_TYPES: dict[int, str] = {
     34: "DDR5",
     35: "LPDDR5",
 }
+
+
+# ---------------------------------------------------------------------------
+# Win32 ctypes prototypes — explicit argtypes/restype are MANDATORY on 64-bit
+# Windows. Without them, ctypes' default marshaling corrupts the 64-bit
+# FILETIME / MEMORYSTATUSEX pointers handed to GetSystemTimes /
+# GlobalMemoryStatusEx (truncated to 32-bit ints under the x64 ABI), and the
+# kernel writes through a garbage address -> 0xC0000005 access violation. The
+# crash surfaced intermittently while Polars/torch threads allocated heavily
+# during a telemetry poll (faulthandler trace 2026-12-23:
+# telemetry.do_GET -> collect_live_metrics -> _detect_cpu_usage_pct).
+# ---------------------------------------------------------------------------
+_HW_LOCK = threading.RLock()  # RLock: telemetry.collect_live_metrics() nests into _detect_cpu_usage_pct()
+_kernel32 = None              # configured WinDLL kernel32 handle (Windows only)
+
+
+class FILETIME(ctypes.Structure):
+    _fields_ = [
+        ("dwLowDateTime", ctypes.c_ulong),
+        ("dwHighDateTime", ctypes.c_ulong),
+    ]
+
+
+class MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+def _init_win32_prototypes() -> None:
+    """Declare explicit signatures for every kernel32 call in this module.
+
+    Idempotent and thread-safe. ``ctypes.windll`` caches DLL AND function
+    objects (verified: ``windll.kernel32.GetSystemTimes is`` the same object
+    across accesses), so configuring here also makes the signatures visible
+    through fresh ``ctypes.windll.kernel32.<fn>`` lookups — which is how the
+    test suite audits them permanently.
+    """
+    global _kernel32
+    if sys.platform != "win32":
+        return
+    with _HW_LOCK:
+        if _kernel32 is not None:
+            return
+        k32 = ctypes.windll.kernel32
+        k32.GetSystemTimes.argtypes = [
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+        ]
+        k32.GetSystemTimes.restype = ctypes.wintypes.BOOL
+        k32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
+        k32.GlobalMemoryStatusEx.restype = ctypes.wintypes.BOOL
+        _kernel32 = k32
+
+
+_init_win32_prototypes()
 
 
 @dataclass(frozen=True)
@@ -60,21 +127,11 @@ def _detect_ram_gb() -> tuple[float, float]:
     sys_name = platform.system().lower()
     try:
         if "windows" in sys_name:
-            class _MEMORYSTATUSEX(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            stat = _MEMORYSTATUSEX()
-            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            # Fix (2026-12-23): MEMORYSTATUSEX + GlobalMemoryStatusEx
+            # prototypes are module-level now (see _init_win32_prototypes) —
+            # explicit 64-bit argtypes/restype, declared once at import.
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
                 gb = 1024 ** 3
                 return round(stat.ullTotalPhys / gb, 1), round(stat.ullAvailPhys / gb, 1)
@@ -365,21 +422,29 @@ def _detect_cpu_usage_pct() -> float:
     sys_name = platform.system().lower()
     try:
         if "windows" in sys_name:
-            class _FILETIME(ctypes.Structure):
-                _fields_ = [("dwLowDateTime", ctypes.c_ulong), ("dwHighDateTime", ctypes.c_ulong)]
+            # Fix (2026-12-23): GetSystemTimes/FILETIME prototypes are declared
+            # ONCE at module level with explicit 64-bit argtypes + restype
+            # (_init_win32_prototypes). Without them ctypes truncates the
+            # FILETIME pointers under the Win64 ABI and the kernel writes
+            # through a garbage address -> 0xC0000005. The sample pair runs
+            # under _HW_LOCK so concurrent telemetry HTTP polls
+            # (ThreadingHTTPServer = one thread per request) + the Streamlit
+            # rerun thread can never race.
+            _init_win32_prototypes()
 
-            def _ft_to_int(ft: _FILETIME) -> int:
+            def _ft_to_int(ft: FILETIME) -> int:
                 return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
 
-            idle1, kern1, user1 = _FILETIME(), _FILETIME(), _FILETIME()
-            idle2, kern2, user2 = _FILETIME(), _FILETIME(), _FILETIME()
-            if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle1), ctypes.byref(kern1), ctypes.byref(user1)):
-                time.sleep(0.08)
-                if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle2), ctypes.byref(kern2), ctypes.byref(user2)):
-                    idle_d = _ft_to_int(idle2) - _ft_to_int(idle1)
-                    tot_d = (_ft_to_int(kern2) - _ft_to_int(kern1)) + (_ft_to_int(user2) - _ft_to_int(user1))
-                    if tot_d > 0:
-                        return round(max(0.0, min(100.0, (1.0 - idle_d / tot_d) * 100.0)), 1)
+            with _HW_LOCK:
+                idle1, kern1, user1 = FILETIME(), FILETIME(), FILETIME()
+                idle2, kern2, user2 = FILETIME(), FILETIME(), FILETIME()
+                if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle1), ctypes.byref(kern1), ctypes.byref(user1)):
+                    time.sleep(0.08)
+                    if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle2), ctypes.byref(kern2), ctypes.byref(user2)):
+                        idle_d = _ft_to_int(idle2) - _ft_to_int(idle1)
+                        tot_d = (_ft_to_int(kern2) - _ft_to_int(kern1)) + (_ft_to_int(user2) - _ft_to_int(user1))
+                        if tot_d > 0:
+                            return round(max(0.0, min(100.0, (1.0 - idle_d / tot_d) * 100.0)), 1)
 
         if "linux" in sys_name and Path("/proc/stat").exists():
             def _read_stat() -> tuple[int, int]:

@@ -13,7 +13,7 @@ from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from core.hardware import HardwareProfile, _detect_cpu_usage_pct, _detect_ram_gb, detect_hardware
+from core.hardware import HardwareProfile, _HW_LOCK, _detect_cpu_usage_pct, _detect_ram_gb, detect_hardware
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +23,21 @@ _NET_LOCK = threading.Lock()  # _PREV_NET, birden fazla HTTP handler thread'inde
 _TELEMETRY_URL: str | None = None
 _STATIC_HW: HardwareProfile | None = None
 _PREV_NET: tuple[float, int, int] | None = None
+
+if sys.platform == "win32":
+    # Fix (2026-12-23): explicit 64-bit signatures for iphlpapi.GetIfTable —
+    # the same Win64 pointer-truncation class as the kernel32.GetSystemTimes
+    # access violation fixed in core.hardware. Untyped byref()/BOOL args
+    # corrupt under the x64 ABI and can raise 0xC0000005 from telemetry poll
+    # threads. windll caches function objects, so configuring here applies to
+    # every later ctypes.windll.iphlpapi.GetIfTable(...) call in
+    # _detect_net_bytes.
+    try:
+        _get_if_table = ctypes.windll.iphlpapi.GetIfTable
+        _get_if_table.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG), wintypes.BOOL]
+        _get_if_table.restype = wintypes.DWORD
+    except OSError:  # pragma: no cover — iphlpapi is a core Windows system DLL
+        _get_if_table = None
 
 
 def _get_static_hw(workspace: str | Path = ".") -> HardwareProfile:
@@ -153,7 +168,21 @@ def _fmt_net_rate(bytes_per_sec: float) -> str:
 
 
 def collect_live_metrics(workspace: str | Path = ".") -> dict:
-    """Fast cross-platform live telemetry reader."""
+    """Fast cross-platform live telemetry reader.
+
+    Serialized by ``core.hardware._HW_LOCK`` (an RLock, so the nested
+    acquisition inside ``_detect_cpu_usage_pct`` is safe). Fix (2026-12-23):
+    the endpoint is a ``ThreadingHTTPServer`` — one thread per HTTP poll — and
+    concurrent polls used to race hardware sampling with the Streamlit rerun
+    thread (faulthandler trace: do_GET -> collect_live_metrics ->
+    _detect_cpu_usage_pct -> Windows 0xC0000005 access violation).
+    """
+    with _HW_LOCK:
+        return _collect_live_metrics_impl(workspace)
+
+
+def _collect_live_metrics_impl(workspace: str | Path = ".") -> dict:
+    """Unlocked body of :func:`collect_live_metrics`; caller holds ``_HW_LOCK``."""
     global _PREV_NET
 
     hw = _get_static_hw(workspace)

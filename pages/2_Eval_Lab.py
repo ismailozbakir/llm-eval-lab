@@ -396,7 +396,7 @@ def _judge_config_from_picker(picker: dict) -> ej.JudgeConfig | None:
 
 # --- Model-aware profiler card (Pillar 2) -------------------------------------------
 def _canonical_model_key(model_id: str) -> str:
-    """Canonical ``.cache/model_profiles.json`` key for one model id.
+    r"""Canonical ``.cache/model_profiles.json`` key for one model id.
 
     SINGLE source of truth for "which key does this model live under". A local
     GGUF file — full Windows/POSIX path (``C:\...\models\KTS-Bilge-9B-
@@ -979,7 +979,7 @@ def _render_merged_recs(columns: list[tuple[str, dict | None]]) -> None:
 # wall-clock watchdog and finalizes on the script thread (``_finalize_tier2``
 # -> localized flash + ``st.rerun()``).
 def _tier2_targets(model_id_a: str, model_id_b: str, *, is_ab: bool) -> list[dict]:
-    """Ordered Tier-2 targets for the unified panel: Model A, then Model B.
+    r"""Ordered Tier-2 targets for the unified panel: Model A, then Model B.
 
     EVERY resolved model is a target (2026-12-22 UX fix). This function used to
     keep only ``mp.is_hf_repo_id`` ids, which silently dropped a local GGUF

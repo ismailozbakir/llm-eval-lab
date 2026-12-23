@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes
+import inspect
 import platform
+import re
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -206,6 +214,143 @@ def test_macos_on_machine(real_hw: hw.HardwareProfile, is_native: bool) -> None:
             f"Storage: {disk_bus} ({disk_name}) | "
             f"Net: {net_lbl} ({net_sub})"
         )
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-23 regression suite — Windows 0xC0000005 access violation in
+# _detect_cpu_usage_pct (kernel32.GetSystemTimes called WITHOUT explicit
+# 64-bit argtypes/restype) + concurrent telemetry poll races. Everything
+# here runs OFFLINE: no network, no model loading, no GPU requirement.
+# ---------------------------------------------------------------------------
+
+IS_WINDOWS = sys.platform == "win32"
+
+
+def test_detect_cpu_usage_pct_concurrent_threads() -> None:
+    """Hammer _detect_cpu_usage_pct from N barrier-synced threads at once.
+
+    The telemetry endpoint is a ThreadingHTTPServer (one thread per HTTP
+    poll), so real-world load is N concurrent polls racing the Streamlit
+    rerun thread. With the _HW_LOCK guard + typed ctypes prototypes this
+    must never raise and must always return a sane percentage.
+    """
+    n = 12
+    results: list[float] = []
+    results_lock = threading.Lock()
+    barrier = threading.Barrier(n)
+
+    def worker() -> None:
+        barrier.wait(timeout=10)
+        pct = hw._detect_cpu_usage_pct()
+        with results_lock:
+            results.append(pct)
+
+    threads = [threading.Thread(target=worker) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+        assert not t.is_alive(), "telemetry worker deadlocked (lock-ordering regression?)"
+
+    assert len(results) == n
+    assert all(isinstance(p, float) and 0.0 <= p <= 100.0 for p in results)
+
+
+def test_detect_cpu_usage_pct_under_memory_pressure() -> None:
+    """Reproduce the original crash conditions: heavy allocation concurrent
+    with CPU sampling. The 0xC0000005 surfaced while Polars/torch threads
+    were allocating; untyped GetSystemTimes pointers were then corrupted
+    under heap pressure."""
+    stop = threading.Event()
+
+    def allocator() -> None:
+        blobs: list[bytearray] = []
+        while not stop.is_set():
+            blobs.append(bytearray(4 << 20))  # 4 MiB chunks, ~256 MiB total
+            if len(blobs) > 64:
+                blobs.pop(0)
+
+    t = threading.Thread(target=allocator, daemon=True)
+    t.start()
+    try:
+        for _ in range(10):
+            pct = hw._detect_cpu_usage_pct()
+            assert 0.0 <= pct <= 100.0
+    finally:
+        stop.set()
+        t.join(timeout=10)
+
+
+def test_collect_live_metrics_concurrent_polls() -> None:
+    """Simulate concurrent /metrics HTTP polls (the do_GET -> collect path
+    from the faulthandler trace). Any lock regression shows up as an
+    exception in a worker future; any ctypes regression as a hard crash."""
+    n = 8
+    out: list[dict] = []
+    out_lock = threading.Lock()
+
+    def poll() -> None:
+        payload = tel.collect_live_metrics(".")
+        with out_lock:
+            out.append(payload)
+
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        futures = [ex.submit(poll) for _ in range(n)]
+        for f in futures:
+            f.result(timeout=120)
+
+    assert len(out) == n
+    for payload in out:
+        assert isinstance(payload, dict)
+        assert 0.0 <= payload["cpu_pct"] <= 100.0
+        assert 0.0 <= payload["ram_pct"] <= 100.0
+
+
+def test_hw_lock_is_reentrant() -> None:
+    """collect_live_metrics holds _HW_LOCK while _detect_cpu_usage_pct
+    re-acquires it — a plain threading.Lock would deadlock here."""
+    with hw._HW_LOCK:
+        with hw._HW_LOCK:
+            pass
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="Win32 kernel32 prototypes")
+@pytest.mark.parametrize("target", ["GetSystemTimes", "GlobalMemoryStatusEx"])
+def test_kernel32_calls_have_explicit_signatures(target: str) -> None:
+    hw._init_win32_prototypes()
+    fn = getattr(ctypes.windll.kernel32, target)
+    structs = {"GetSystemTimes": hw.FILETIME, "GlobalMemoryStatusEx": hw.MEMORYSTATUSEX}
+    n_args = 3 if target == "GetSystemTimes" else 1
+    assert fn.argtypes is not None, f"{target}.argtypes not declared (Win64 AV risk)"
+    assert len(fn.argtypes) == n_args
+    assert all(a is ctypes.POINTER(structs[target]) for a in fn.argtypes)
+    assert fn.restype is ctypes.wintypes.BOOL
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="Win32 iphlpapi prototypes")
+def test_get_if_table_has_explicit_signatures() -> None:
+    fn = ctypes.windll.iphlpapi.GetIfTable
+    assert fn.argtypes is not None, "GetIfTable.argtypes not declared (Win64 AV risk)"
+    assert len(fn.argtypes) == 3
+    assert fn.argtypes[0] is ctypes.c_void_p
+    assert fn.argtypes[1] is ctypes.POINTER(ctypes.wintypes.ULONG)
+    assert fn.argtypes[2] is ctypes.wintypes.BOOL
+    assert fn.restype is ctypes.wintypes.DWORD
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="source audit is Win32-specific")
+def test_all_windll_calls_in_telemetry_modules_have_argtypes() -> None:
+    """Source-level audit: EVERY ctypes.windll.<dll>.<fn> call site in
+    core.hardware and core.telemetry must carry explicit argtypes — forever.
+    A new untyped Win32 call fails this test on Windows CI."""
+    hw._init_win32_prototypes()
+    sources = inspect.getsource(hw) + "\n" + inspect.getsource(tel)
+    call_sites = set(re.findall(r"windll\.(\w+)\.(\w+)", sources))
+    assert ("kernel32", "GetSystemTimes") in call_sites
+    assert ("kernel32", "GlobalMemoryStatusEx") in call_sites
+    for dll, fname in sorted(call_sites):
+        fn = getattr(getattr(ctypes.windll, dll), fname)
+        assert fn.argtypes is not None, f"ctypes.windll.{dll}.{fname} has no argtypes"
 
 
 def run_all_platforms() -> None:
