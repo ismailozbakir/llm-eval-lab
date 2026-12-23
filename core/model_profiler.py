@@ -108,10 +108,11 @@ HF_API_TIMEOUT_SEC = 8.0
 # Transient network resets (2026-12-23): Windows occasionally drops an established
 # huggingface.co connection mid-flight — WinError 10054 (WSAECONNRESET, "Varolan bir
 # bağlantı ... zorla kapatıldı" / "Connection aborted.") — and these are OCCASIONAL,
-# not fatal. Both Hub fetch primitives (_hf_api_json / fetch_readme_text) therefore
-# retry a bounded number of times with a short linear backoff before degrading to
-# None (convention #8). Deterministic failures (HTTP status, bad JSON) are NOT
-# retried — a 404 stays a 404 no matter how many times you ask.
+# not fatal. All three Hub fetch primitives (_hf_api_json / fetch_readme_text /
+# fetch_hf_metadata) therefore retry a bounded number of times with a short linear
+# backoff before degrading to None (convention #8). Deterministic failures (HTTP
+# status, bad JSON) are NOT retried — a 404 stays a 404 no matter how many times
+# you ask.
 HF_HTTP_MAX_ATTEMPTS = 3          # 1 initial try + 2 retries
 HF_HTTP_RETRY_BACKOFF_SEC = 0.35  # sleep = backoff * attempt (0.35s, then 0.70s)
 # Errnos treated as an occasional socket reset: 10054 = WSAECONNRESET (Windows);
@@ -151,7 +152,11 @@ HF_REPO_MATCH_MIN_SCORE = 120
 #   _README_TEXT_CACHE  (repo_id.strip(), bool(hf_token)) -> README text OR None (same rule).
 #   _HF_METADATA_CACHE  (repo_id.strip(), bool(hf_token)) -> metadata dict OR None (same rule).
 #                       Returned as a deep copy so a caller mutating the dict can never poison the
-#                       memoized entry for the rest of the session.
+#                       memoized entry for the rest of the session. EXCEPTION (2026-12-24): the
+#                       None is memoized ONLY for the Hub's DEFINITIVE HTTP-404 negative — a
+#                       transient failure whose retries were exhausted comes back as the
+#                       _HF_METADATA_RETRY_LATER sentinel and skips the memo entirely, so a
+#                       network hiccup can never poison the session (the next rerun re-queries).
 #
 # One re-entrant lock guards ALL THREE dicts (Tier-2 may run worker steps on threads), and NO
 # network I/O happens while it is held — the check -> fetch -> store pattern serializes dict
@@ -161,6 +166,12 @@ HF_REPO_MATCH_MIN_SCORE = 120
 _GGUF_REPO_CACHE: dict[str, str | None] = {}
 _README_TEXT_CACHE: dict[str, str | None] = {}
 _HF_METADATA_CACHE: dict[str, dict | None] = {}
+# Sentinel (2026-12-24): _fetch_hf_metadata_uncached returns THIS — not a plain None —
+# when every attempt failed WITHOUT a definitive answer (transient resets exhausted,
+# 5xx, offline, ...). fetch_hf_metadata still hands None to its caller, but leaves
+# _HF_METADATA_CACHE untouched: only a genuine HTTP-404 (the helper's plain None) is
+# a cacheable negative, so a later rerun recovers once the network settles.
+_HF_METADATA_RETRY_LATER = object()
 _HUB_CACHE_LOCK = threading.RLock()
 
 
@@ -445,10 +456,14 @@ def fetch_hf_metadata(repo_id: str, *, hf_token: str | None = None) -> dict | No
     outcome (metadata dict OR ``None``) is cached in ``_HF_METADATA_CACHE`` under
     ``(repo_id.strip(), bool(hf_token))``, so the repeated Tier-1 / Tier-2 calls
     for the same repo hit the Hub at most ONCE per session instead of once per
-    Streamlit rerun. A miss/``None`` is memoized too (an offline or 404 repo must
-    not re-query on every rerun), and a cached dict is handed back as a DEEP COPY
-    so no caller can mutate the memoized entry. ``clear_hub_lookup_caches()``
-    empties the cache — tests rely on that.
+    Streamlit rerun. A DEFINITIVE miss — the Hub's genuine HTTP-404 — is memoized
+    too (an absent repo must not re-query on every rerun), while a TRANSIENT
+    failure (every attempt reset/offline/5xx) comes back through the
+    ``_HF_METADATA_RETRY_LATER`` sentinel and is deliberately NOT memoized, so the
+    next Streamlit rerun still re-queries and recovers once the network settles;
+    a cached dict is handed back as a DEEP COPY so no caller can mutate the
+    memoized entry. ``clear_hub_lookup_caches()`` empties the cache — tests rely
+    on that.
     """
     s = str(repo_id or "").strip()
     if not s or "/" not in s:
@@ -458,6 +473,11 @@ def fetch_hf_metadata(repo_id: str, *, hf_token: str | None = None) -> dict | No
         if cache_key in _HF_METADATA_CACHE:
             return _copy_hub_payload(_HF_METADATA_CACHE[cache_key])
     meta = _fetch_hf_metadata_uncached(s, hf_token=hf_token)
+    if meta is _HF_METADATA_RETRY_LATER:
+        # Transient / non-definitive failure (e.g. WinError 10054 with ALL retries
+        # exhausted): return None to the caller but leave the memo untouched —
+        # only the genuine HTTP-404 negative may occupy a slot (2026-12-24).
+        return None
     with _HUB_CACHE_LOCK:
         # Store a COPY and hand back ANOTHER copy: a caller mutating the dict it
         # just received (even on the very first, uncached call) can never poison
@@ -466,8 +486,26 @@ def fetch_hf_metadata(repo_id: str, *, hf_token: str | None = None) -> dict | No
         return _copy_hub_payload(_HF_METADATA_CACHE[cache_key])
 
 
-def _fetch_hf_metadata_uncached(repo_id: str, *, hf_token: str | None = None) -> dict | None:
-    """One UNMEMOIZED ``fetch_hf_metadata`` run: a single ``HfApi.model_info`` call."""
+def _fetch_hf_metadata_uncached(repo_id: str, *, hf_token: str | None = None) -> Any:
+    """One UNMEMOIZED ``fetch_hf_metadata`` run: ``HfApi.model_info`` + transient retries.
+
+    Return contract (consumed by ``fetch_hf_metadata``'s memo policy):
+
+    * metadata dict on success — always memoized;
+    * plain ``None`` ONLY for the Hub's DEFINITIVE "repo does not exist" answer —
+      HTTP 404 (``RepositoryNotFoundError`` / ``EntryNotFoundError`` / an
+      ``HfHubHTTPError`` carrying a 404 response): a negative worth memoizing;
+    * ``_HF_METADATA_RETRY_LATER`` when every attempt failed WITHOUT a definitive
+      answer (transient resets exhausted — WinError 10054 and friends — or any
+      other non-404 error such as 5xx / offline): the caller hands ``None`` to
+      its own caller but skips the memo, so a later rerun can still recover.
+
+    Transient-reset retries (2026-12-24) mirror ``_hf_api_json`` /
+    ``fetch_readme_text``: up to ``HF_HTTP_MAX_ATTEMPTS`` total attempts with the
+    same short linear backoff (``HF_HTTP_RETRY_BACKOFF_SEC * attempt``), classified
+    by ``_is_transient_network_error``. Deterministic failures are never retried —
+    a 404 stays a 404 no matter how many times you ask.
+    """
     s = str(repo_id or "").strip()
     if not s or "/" not in s:
         return None
@@ -475,7 +513,29 @@ def _fetch_hf_metadata_uncached(repo_id: str, *, hf_token: str | None = None) ->
         from huggingface_hub import HfApi
 
         tok = (hf_token or os.getenv("HF_TOKEN") or "").strip() or None
-        info = HfApi(token=tok).model_info(repo_id=s)
+        api = HfApi(token=tok)
+    except Exception as exc:  # import/construction has nothing to retry
+        logger.warning("HF metadata fetch failed for %s: %s", s, exc)
+        return _HF_METADATA_RETRY_LATER
+
+    for attempt in range(1, HF_HTTP_MAX_ATTEMPTS + 1):
+        try:
+            info = api.model_info(repo_id=s)
+        except Exception as exc:
+            if attempt < HF_HTTP_MAX_ATTEMPTS and _is_transient_network_error(exc):
+                logger.info(
+                    "HF metadata fetch for %s: transient %s, retry %d/%d in %.2fs",
+                    s, type(exc).__name__, attempt, HF_HTTP_MAX_ATTEMPTS - 1,
+                    HF_HTTP_RETRY_BACKOFF_SEC * attempt,
+                )
+                time.sleep(HF_HTTP_RETRY_BACKOFF_SEC * attempt)
+                continue
+            if _is_hf_repo_not_found(exc):
+                # DEFINITIVE negative: memoize it (an absent repo must not re-query).
+                logger.info("HF metadata: %s does not exist (HTTP 404); memoizing the negative.", s)
+                return None
+            logger.warning("HF metadata fetch failed for %s: %s", s, exc)
+            return _HF_METADATA_RETRY_LATER
         st = getattr(info, "safetensors", None)
         params = getattr(st, "parameters", None) if st is not None else None
         out: dict[str, Any] = {
@@ -491,9 +551,7 @@ def _fetch_hf_metadata_uncached(repo_id: str, *, hf_token: str | None = None) ->
                 str(k): int(v) for k, v in params.items() if isinstance(v, (int, float))
             }
         return out
-    except Exception as exc:
-        logger.warning("HF metadata fetch failed for %s: %s", s, exc)
-        return None
+    return _HF_METADATA_RETRY_LATER  # pragma: no cover — the loop returns on every path inside the except
 
 
 def fetch_readme_text(repo_id: str, *, hf_token: str | None = None) -> str | None:
@@ -809,6 +867,45 @@ def _is_transient_network_error(exc: BaseException, _depth: int = 0) -> bool:
         return True
     for nested in (exc.__cause__, exc.__context__, getattr(exc, "error", None), *exc.args):
         if isinstance(nested, BaseException) and _is_transient_network_error(nested, _depth + 1):
+            return True
+    return False
+
+
+def _is_hf_repo_not_found(exc: BaseException, _depth: int = 0) -> bool:
+    """True when ``exc`` is the Hub's DEFINITIVE "this repo does not exist" answer.
+
+    Only HTTP 404 counts (``RepositoryNotFoundError`` / ``EntryNotFoundError``, or
+    an ``HfHubHTTPError`` carrying a 404 response) — the ONE negative
+    ``fetch_hf_metadata`` may memoize in ``_HF_METADATA_CACHE`` (2026-12-24).
+    Everything else (5xx, gated, offline, DNS, TCP resets) is NON-definitive: the
+    metadata leg returns the ``_HF_METADATA_RETRY_LATER`` sentinel for those, so a
+    transient WinError-10054 exhaustion never poisons the session memo.
+
+    The fault may sit wrapped (``__cause__`` / ``__context__`` / ``args``), so the
+    walk mirrors ``_is_transient_network_error``'s depth-capped chain scan; if
+    ``huggingface_hub`` cannot even be imported the answer is False (no memo).
+    """
+    if _depth > 4:
+        return False
+    try:
+        from huggingface_hub import errors as _hf_err
+    except Exception:
+        return False
+    not_found_classes = tuple(
+        cls for cls in (
+            getattr(_hf_err, "RepositoryNotFoundError", None),
+            getattr(_hf_err, "EntryNotFoundError", None),
+        ) if isinstance(cls, type)
+    )
+    if not_found_classes and isinstance(exc, not_found_classes):
+        return True
+    hub_http_error = getattr(_hf_err, "HfHubHTTPError", None)
+    if isinstance(hub_http_error, type) and isinstance(exc, hub_http_error):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status == 404:
+            return True
+    for nested in (exc.__cause__, exc.__context__, *exc.args):
+        if isinstance(nested, BaseException) and _is_hf_repo_not_found(nested, _depth + 1):
             return True
     return False
 

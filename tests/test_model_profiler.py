@@ -1565,14 +1565,16 @@ def test_profile_model_local_gguf_hub_discovery_is_opt_in(cache_path, monkeypatc
     assert list(mp.load_profile_cache(cache_path)) == [_GGUF_NAME]
 
 
-# --- Transient network resets: bounded retries in the two Hub fetch primitives (2026-12-23) ----------
+# --- Transient network resets: bounded retries in the three Hub fetch primitives (2026-12-23/24) ----
 # Windows drops occasional TCP resets against huggingface.co mid-flight (WinError 10054,
 # "Varolan bir bağlantı uzaktaki bir ana bilgisayar tarafından zorla kapatıldı" = "Connection
 # aborted."). The raw fault surfaces WRAPPED by requests — requests.exceptions.ConnectionError is
 # an OSError but NOT a built-in ConnectionError — so ``_is_transient_network_error`` must unwrap
-# the args/__cause__/__context__/.error chain. Both primitives (_hf_api_json / fetch_readme_text)
-# retry a bounded number of times (HF_HTTP_MAX_ATTEMPTS total, backoff HF_HTTP_RETRY_BACKOFF_SEC *
-# attempt) and still degrade to None — convention #8. OFFLINE and hermetic: requests.get is
+# the args/__cause__/__context__/.error chain. All three primitives (_hf_api_json / fetch_readme_text
+# / fetch_hf_metadata — the last joined on 2026-12-24 after the live terminal showed its single
+# attempt dying on the same fault the other two recovered from) retry a bounded number of times
+# (HF_HTTP_MAX_ATTEMPTS total, backoff HF_HTTP_RETRY_BACKOFF_SEC * attempt) and still degrade to
+# None — convention #8. OFFLINE and hermetic: requests.get / HfApi are
 # monkeypatched, time.sleep is recorded (never really waits), and no socket is opened.
 
 
@@ -1746,6 +1748,98 @@ def test_fetch_readme_text_exhausts_retries_and_returns_none(monkeypatch):
     assert len(calls) == mp.HF_HTTP_MAX_ATTEMPTS == 3
     assert delays == [pytest.approx(mp.HF_HTTP_RETRY_BACKOFF_SEC),
                       pytest.approx(2 * mp.HF_HTTP_RETRY_BACKOFF_SEC)]
+
+
+def _fake_hf_api(monkeypatch, model_info) -> list:
+    """Route ``huggingface_hub.HfApi`` (imported INSIDE the metadata helper at call
+    time) to a fake whose ``model_info(repo_id=...)`` is ``model_info``; returns a
+call recorder list."""
+    import huggingface_hub
+
+    calls: list = []
+
+    class _FakeHfApi:
+        def __init__(self, token=None):
+            self.token = token
+
+        def model_info(self, repo_id):
+            return model_info(calls, repo_id)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", _FakeHfApi)
+    return calls
+
+
+def test_fetch_hf_metadata_retries_transient_reset_then_succeeds(monkeypatch):
+    """Metadata leg (2026-12-24): attempt #1 raises ConnectionResetError(10054) -> #2 parses.
+
+    The live WinError-10054 fault — the "HF metadata fetch failed for ... zorla
+    kapatıldı" terminal line that used to end the lookup in ONE attempt — must no
+    longer be fatal: the retry loop recovers on attempt #2, and the recovered dict
+    is memoized like any success (a rerun is a pure cache hit, zero extra calls).
+    """
+    delays = _record_sleeps(monkeypatch)
+    info = SimpleNamespace(
+        tags=["chat", "turkish"], language=["tr"], pipeline_tag="text-generation",
+        library_name="transformers", downloads=1234, likes=56,
+        safetensors=SimpleNamespace(parameters={"Total": 9_000_000_000}),
+    )
+
+    def model_info(calls, repo_id):
+        calls.append(repo_id)
+        if len(calls) == 1:
+            raise _win_conn_reset_10054()
+        return info
+
+    repo = "AlperKTS/KTS-Bilge-9B-Sohbet-GGUF"
+    calls = _fake_hf_api(monkeypatch, model_info)
+
+    out = mp.fetch_hf_metadata(repo)
+    assert out is not None
+    assert out["tags"] == ["chat", "turkish"]
+    assert out["language"] == ["tr"]
+    assert out["safetensors_parameters"] == {"Total": 9_000_000_000}
+    assert calls == [repo] * 2  # exactly ONE retry, same repo
+    assert delays == [pytest.approx(mp.HF_HTTP_RETRY_BACKOFF_SEC)]  # 0.35s * attempt(1)
+
+    # The recovered dict is memoized: the next rerun is a pure cache hit.
+    assert mp.fetch_hf_metadata(repo) == out
+    assert len(calls) == 2 and len(delays) == 1
+
+
+def test_fetch_hf_metadata_transient_exhaustion_is_not_memoized_and_recovers(monkeypatch):
+    """ALL attempts reset -> None to the caller, NO memo entry — the next rerun recovers.
+
+    Pins the memo policy fix (2026-12-24): only a genuine HTTP-404 negative may
+    occupy ``_HF_METADATA_CACHE``; a transient WinError-10054 exhaustion (even after
+    all ``HF_HTTP_MAX_ATTEMPTS`` tries) must NOT poison the session, so once the
+    network settles the very next lookup re-queries and succeeds.
+    """
+    delays = _record_sleeps(monkeypatch)
+    ok_info = SimpleNamespace(
+        tags=["chat"], language=["tr"], pipeline_tag=None, library_name=None,
+        downloads=None, likes=None, safetensors=None,
+    )
+    network: dict = {"up": False}  # flipped to True below: the ONE shared recorder
+
+    def model_info(calls, repo_id):
+        calls.append(repo_id)
+        if not network["up"]:
+            raise _win_conn_reset_10054()
+        return ok_info
+
+    calls = _fake_hf_api(monkeypatch, model_info)
+    assert mp.fetch_hf_metadata("org/repo") is None  # degrades, never raises (convention #8)
+    assert len(calls) == mp.HF_HTTP_MAX_ATTEMPTS == 3
+    assert delays == [pytest.approx(mp.HF_HTTP_RETRY_BACKOFF_SEC),
+                      pytest.approx(2 * mp.HF_HTTP_RETRY_BACKOFF_SEC)]
+    assert mp._HF_METADATA_CACHE == {}  # a transient failure NEVER occupies a memo slot
+
+    # The rerun (network settled): the SAME key re-queries and recovers.
+    network["up"] = True
+    out = mp.fetch_hf_metadata("org/repo")
+    assert out is not None and out["tags"] == ["chat"]
+    assert len(calls) == 4  # 3 exhausted attempts + 1 recovered lookup
+    assert mp._HF_METADATA_CACHE  # ... and THIS success is memoized
 
 
 # --- (5) In-memory session cache: the Hub is queried at most ONCE per session ----------------------
