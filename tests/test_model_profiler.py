@@ -32,6 +32,21 @@ def cache_path(tmp_path) -> Path:
     return tmp_path / "cache" / "model_profiles.json"
 
 
+@pytest.fixture(autouse=True)
+def _clear_hub_lookup_caches():
+    """Isolate EVERY test in this module from the session-scoped Hub lookup caches (2026-12-23).
+
+    ``resolve_hf_repo_for_gguf`` / ``fetch_readme_text`` memoize their outcomes in the
+    module-level ``_GGUF_REPO_CACHE`` / ``_README_TEXT_CACHE`` for the lifetime of the
+    process; without this hook, a cached entry from one test would silently satisfy — or
+    mask — the next test's stubs. Cleared before AND after each test so the suite is
+    order-independent in both directions.
+    """
+    mp.clear_hub_lookup_caches()
+    yield
+    mp.clear_hub_lookup_caches()
+
+
 # --- Taxonomy asset (externalized data, convention #7/#8) ------------------------------
 
 def test_load_taxonomy_real_asset(taxonomy):
@@ -1441,12 +1456,18 @@ def test_resolve_hf_repo_for_gguf_prefers_the_gguf_header_over_a_search(monkeypa
 
 
 def test_resolve_hf_repo_for_gguf_is_none_when_offline_or_unmatched(monkeypatch):
-    """Offline / raising transport / unmatched hits / stemless names all -> ``None``."""
+    """Offline / raising transport / unmatched hits / stemless names all -> ``None``.
+
+    Each phase re-stubs the transport, so the session cache is cleared between phases:
+    without that, the ``None`` memoized by phase (a) would silently satisfy — and mask
+    the stubs of — phases (b)/(c). Every assert below must exercise what it claims.
+    """
     _search_leg_only(monkeypatch)
 
     # (a) OFFLINE: the single network primitive degrades to None for every query.
     monkeypatch.setattr(mp, "_hf_api_json", lambda url, **kw: None)
     assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) is None
+    mp.clear_hub_lookup_caches()  # phase isolation: the memoized None must not mask what follows
 
     # (b) a transport that RAISES is contained too — discovery is never a failure mode.
     def _reset(url, **kw):
@@ -1454,6 +1475,7 @@ def test_resolve_hf_repo_for_gguf_is_none_when_offline_or_unmatched(monkeypatch)
 
     monkeypatch.setattr(mp, "_hf_api_json", _reset)
     assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) is None
+    mp.clear_hub_lookup_caches()
 
     # (c) UNMATCHED: hits that never clear the acceptance floor. Popularity alone is
     #     capped BELOW it, so a substring coincidence can never masquerade as an answer.
@@ -1463,6 +1485,7 @@ def test_resolve_hf_repo_for_gguf_is_none_when_offline_or_unmatched(monkeypatch)
         {"id": "someone/else", "downloads": "not-a-number", "likes": None},
     ])
     assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) is None
+    mp.clear_hub_lookup_caches()
 
     # (d) a name with no usable stem never spends a round-trip at all.
     calls: list[str] = []
@@ -1723,3 +1746,143 @@ def test_fetch_readme_text_exhausts_retries_and_returns_none(monkeypatch):
     assert len(calls) == mp.HF_HTTP_MAX_ATTEMPTS == 3
     assert delays == [pytest.approx(mp.HF_HTTP_RETRY_BACKOFF_SEC),
                       pytest.approx(2 * mp.HF_HTTP_RETRY_BACKOFF_SEC)]
+
+
+# --- (5) In-memory session cache: the Hub is queried at most ONCE per session ----------------------
+# Tier-1 profiling (Model A + Model B) and the Tier-2 worker steps resolve the SAME local GGUF and
+# fetch the SAME repo README over and over (once per Streamlit rerun). ``_GGUF_REPO_CACHE`` /
+# ``_README_TEXT_CACHE`` (guarded by ``_HUB_CACHE_LOCK``, reset through ``clear_hub_lookup_caches()``
+# — see the autouse fixture at the top of this file) memoize those lookups INCLUDING their negative
+# results, so a rerun never re-queries huggingface.co. OFFLINE and hermetic like the rest of the
+# suite: the transport primitives are monkeypatched and every round-trip is counted.
+
+
+def test_resolve_hf_repo_for_gguf_hits_the_hub_exactly_once_per_session(monkeypatch):
+    """Two resolves of the same GGUF name -> exactly ONE ``_hf_api_json`` round-trip."""
+    calls: list[str] = []
+
+    def fake_api(url, *, params=None, hf_token=None, timeout=None):
+        calls.append(url)
+        if (params or {}).get("search") == "KTS-Bilge-9B-Sohbet-GGUF":
+            return [{"id": _HUB_REPO, "downloads": 1_234, "likes": 42,
+                     "siblings": [{"rfilename": _GGUF_NAME}]}]
+        return []
+
+    monkeypatch.setattr(mp, "_hf_api_json", fake_api)
+    _search_leg_only(monkeypatch)  # no on-disk file to probe: force the Hub-search leg
+
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) == _HUB_REPO
+    assert len(calls) == 1  # the "<stem>-GGUF" query settles it in one round-trip
+    # Second call (the Tier-2 rerun, another page, whatever): pure cache hit, zero extra traffic.
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) == _HUB_REPO
+    assert len(calls) == 1
+
+
+def test_resolve_hf_repo_for_gguf_cache_key_is_the_canonical_file_name(monkeypatch):
+    """Path shapes / casing of the SAME file share ONE entry; token presence splits the key."""
+    calls: list[str] = []
+
+    def fake_api(url, *, params=None, hf_token=None, timeout=None):
+        calls.append(url)
+        if (params or {}).get("search") == "KTS-Bilge-9B-Sohbet-GGUF":
+            return [{"id": _HUB_REPO, "downloads": 1, "likes": 1,
+                     "siblings": [{"rfilename": _GGUF_NAME}]}]
+        return []
+
+    monkeypatch.setattr(mp, "_hf_api_json", fake_api)
+    _search_leg_only(monkeypatch)
+
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) == _HUB_REPO
+    # Same file through other path shapes / spellings -> SAME canonical key -> cache hits.
+    for spelling in (f"models/{_GGUF_NAME}", f"  {_GGUF_NAME}  ", _GGUF_NAME.upper(),
+                     _GGUF_NAME.replace(".gguf", ".GGUF")):
+        assert mp.resolve_hf_repo_for_gguf(spelling) == _HUB_REPO, spelling
+        assert len(calls) == 1, spelling
+    # Token PRESENCE is part of the key: a token-supplied lookup is a different entry -> one more query.
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME, hf_token="hf_secret") == _HUB_REPO
+    assert len(calls) == 2
+    # ... and the token-less entry is still there, still free:
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) == _HUB_REPO
+    assert len(calls) == 2
+
+
+def test_resolve_hf_repo_for_gguf_caches_negative_results(monkeypatch):
+    """An unmatched/offline GGUF is memoized as None: reruns never re-query the Hub."""
+    calls: list[str] = []
+    monkeypatch.setattr(mp, "_hf_api_json", lambda url, **kw: calls.append(url))
+    _search_leg_only(monkeypatch)
+
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) is None
+    n = len(calls)
+    assert n >= 1  # the search ladder really ran (and found nothing)
+    # Rerun: the NEGATIVE result is served from cache — zero extra round-trips.
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) is None
+    assert len(calls) == n
+
+
+def test_fetch_readme_text_hits_requests_get_exactly_once_per_session(monkeypatch):
+    """Two fetches of the same repo -> exactly ONE ``requests.get`` round-trip."""
+    import requests
+
+    calls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        return _http_response(text=_HUB_README)
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(mp, "_hf_snapshot_dir", lambda repo_id: None)  # skip the offline leg
+
+    repo = "AlperKTS/KTS-Bilge-9B-Sohbet-GGUF"
+    assert mp.fetch_readme_text(repo) == _HUB_README
+    assert len(calls) == 1
+    # Same repo, whitespace-padded -> the key STRIPS it -> same cache entry, zero extra traffic.
+    assert mp.fetch_readme_text(f"  {repo}  ") == _HUB_README
+    assert len(calls) == 1
+
+
+def test_fetch_readme_text_caches_misses_too(monkeypatch):
+    """A missing README (HTTP 404 -> None) is memoized: it must not re-fetch per rerun."""
+    import requests
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        requests, "get",
+        lambda url, **kw: (calls.append(url), _http_response(status_code=404))[1],
+    )
+    monkeypatch.setattr(mp, "_hf_snapshot_dir", lambda repo_id: None)
+
+    assert mp.fetch_readme_text("org/no-readme-here") is None
+    assert len(calls) == 1  # a 404 is deterministic: ONE attempt, no retries
+    assert mp.fetch_readme_text("org/no-readme-here") is None
+    assert len(calls) == 1  # negative result served from cache
+
+
+def test_clear_hub_lookup_caches_empties_both_session_caches(monkeypatch):
+    """The reset hook (used by the autouse fixture) empties BOTH dicts — and re-queries after."""
+    import requests
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        requests, "get",
+        lambda url, **kw: (calls.append(url), _http_response(text=_HUB_README))[1],
+    )
+    monkeypatch.setattr(mp, "_hf_snapshot_dir", lambda repo_id: None)
+    monkeypatch.setattr(mp, "_repo_id_from_gguf_header", lambda path: "")
+    monkeypatch.setattr(
+        mp, "_hf_api_json",
+        lambda url, **kw: [{"id": _HUB_REPO, "siblings": [{"rfilename": _GGUF_NAME}]}],
+    )
+
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) == _HUB_REPO
+    assert mp.fetch_readme_text(_HUB_REPO) == _HUB_README
+    assert mp._GGUF_REPO_CACHE and mp._README_TEXT_CACHE  # both populated ...
+
+    mp.clear_hub_lookup_caches()
+    assert mp._GGUF_REPO_CACHE == {} and mp._README_TEXT_CACHE == {}  # ... and emptied
+
+    # After the reset the very next calls go to the transport again (no stale memo):
+    # the README is fetched once per cache generation -> 2 requests.get hits in total.
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) == _HUB_REPO
+    assert mp.fetch_readme_text(_HUB_REPO) == _HUB_README
+    assert len(calls) == 2

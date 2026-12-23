@@ -134,6 +134,52 @@ HF_SCORE_POPULARITY_MAX = 30
 # is rejected — a loose substring hit must never masquerade as the model's repo.
 HF_REPO_MATCH_MIN_SCORE = 120
 
+# --- In-memory SESSION cache for the two Hub lookup primitives (2026-12-23) -----------------------
+# Tier-1 profiling (Model A + Model B) and the Tier-2 worker steps resolve the SAME local GGUF
+# (``resolve_hf_repo_for_gguf``) and fetch the SAME repo card (``fetch_readme_text``) over and
+# over — once per Streamlit rerun — so the app re-queried huggingface.co/api/models and re-
+# downloaded the same README on every rerun. Both lookups are pure within a session, so their
+# outcomes are memoized HERE (in-memory only — nothing touches disk):
+#
+#   _GGUF_REPO_CACHE    canonical GGUF file name (lower-cased) + token presence -> repo id OR None.
+#                       Negative results ARE cached: an unmatched/offline GGUF must not re-query
+#                       the Hub on every rerun either.
+#   _README_TEXT_CACHE  (repo_id.strip(), bool(hf_token)) -> README text OR None (same rule).
+#
+# One re-entrant lock guards BOTH dicts (Tier-2 may run worker steps on threads), and NO network
+# I/O happens while it is held — the check -> fetch -> store pattern serializes dict access only,
+# never the HTTP calls. A benign race (two threads resolving the same file at once, last store
+# wins) is acceptable for an idempotent lookup. ``clear_hub_lookup_caches()`` is the test-
+# isolation hook and the escape hatch for a long-lived process that must re-resolve.
+_GGUF_REPO_CACHE: dict[str, str | None] = {}
+_README_TEXT_CACHE: dict[str, str | None] = {}
+_HUB_CACHE_LOCK = threading.RLock()
+
+
+def clear_hub_lookup_caches() -> None:
+    """Empty BOTH in-memory Hub lookup caches (tests / deliberate re-resolution)."""
+    with _HUB_CACHE_LOCK:
+        _GGUF_REPO_CACHE.clear()
+        _README_TEXT_CACHE.clear()
+
+
+def _gguf_repo_cache_key(gguf_path_or_name: Any, hf_token: str | None) -> str:
+    """Session-cache key: canonical file name (lower-cased; stripped string as fallback) + token presence.
+
+    The token VALUE never enters the key — only whether one was supplied (the dicts live for the
+    whole process, so no credential may be stored in them). Path shapes collapse onto the same
+    file name, so a bare name, ``models/X.gguf`` and an absolute path share ONE entry per session.
+    """
+    raw = str(gguf_path_or_name or "").strip()
+    name = Path(raw).name.lower() or raw
+    return f"{name}|{1 if hf_token else 0}"
+
+
+def _readme_cache_key(repo_id: str, hf_token: str | None) -> str:
+    """Session-cache key: stripped repo id + token presence (see ``_gguf_repo_cache_key``)."""
+    return f"{str(repo_id or '').strip()}|{1 if hf_token else 0}"
+
+
 __all__ = [
     "TAXONOMY_FILE",
     "PROFILE_CACHE_FILE",
@@ -150,6 +196,7 @@ __all__ = [
     "fetch_hf_metadata",
     "fetch_readme_text",
     "resolve_hf_repo_for_gguf",
+    "clear_hub_lookup_caches",
     "gguf_search_stems",
     "collect_evidence",
     "score_specialties",
@@ -400,7 +447,25 @@ def fetch_readme_text(repo_id: str, *, hf_token: str | None = None) -> str | Non
     total attempts with the same short linear backoff as ``_hf_api_json`` — see
     ``_is_transient_network_error`` for what counts as transient. Like before, it
     never raises: ``None`` when every attempt fails (or the repo has no README).
+
+    Session memoization (2026-12-23): the outcome — card text OR ``None`` — is cached in
+    ``_README_TEXT_CACHE`` under ``(repo_id.strip(), bool(hf_token))``, so the repeated
+    Tier-1 + Tier-2 calls for the same repo never hit the network twice in one session
+    (a miss/None is memoized too: it must not re-fetch on every Streamlit rerun either).
+    ``clear_hub_lookup_caches()`` empties it — tests rely on that.
     """
+    cache_key = _readme_cache_key(repo_id, hf_token)
+    with _HUB_CACHE_LOCK:
+        if cache_key in _README_TEXT_CACHE:
+            return _README_TEXT_CACHE[cache_key]
+    text = _fetch_readme_text_uncached(repo_id, hf_token=hf_token)
+    with _HUB_CACHE_LOCK:
+        _README_TEXT_CACHE[cache_key] = text
+    return text
+
+
+def _fetch_readme_text_uncached(repo_id: str, *, hf_token: str | None = None) -> str | None:
+    """One UNMEMOIZED ``fetch_readme_text`` run: snapshot leg first, then the network."""
     s = str(repo_id or "").strip()
     snap = _hf_snapshot_dir(s)
     if snap is not None:
@@ -914,13 +979,38 @@ def resolve_hf_repo_for_gguf(
     Offline-safe by contract: a dead Hub, a timeout, an HTTP error or "no match"
     all return ``None`` and never raise, so Tier-1 profiling and the Tier-2 model
     card keep working exactly as before on a machine with no connectivity.
+
+    Session memoization (2026-12-23): the discovered repo id — INCLUDING ``None``
+    (offline / unmatched) — is cached in ``_GGUF_REPO_CACHE`` under the canonical
+    file name + token presence, so Tier-1 (Model A + Model B) and the Tier-2
+    worker steps resolve the same local GGUF with ONE Hub search per session
+    instead of one per call. The ``org/repo`` passthrough is deliberately NOT
+    cached: it performs no lookup, and its lossy file-name key must never shadow
+    a different repo. ``clear_hub_lookup_caches()`` empties the cache.
     """
     raw = str(gguf_path_or_name or "").strip()
     if not raw:
         return None
     if is_hf_repo_id(raw):
         return raw  # already a repo id — nothing to discover
+    cache_key = _gguf_repo_cache_key(raw, hf_token)
+    with _HUB_CACHE_LOCK:
+        if cache_key in _GGUF_REPO_CACHE:
+            return _GGUF_REPO_CACHE[cache_key]
+    repo = _discover_hf_repo_for_gguf(raw, hf_token=hf_token, timeout=timeout, limit=limit)
+    with _HUB_CACHE_LOCK:
+        _GGUF_REPO_CACHE[cache_key] = repo
+    return repo
 
+
+def _discover_hf_repo_for_gguf(
+    raw: str,
+    *,
+    hf_token: str | None = None,
+    timeout: float = HF_API_TIMEOUT_SEC,
+    limit: int = HF_SEARCH_LIMIT,
+) -> str | None:
+    """One UNMEMOIZED discovery run: GGUF header first, Hub search ladder second."""
     # 1) GGUF header first: authoritative and free (no HTTP at all).
     header_repo = _repo_id_from_gguf_header(raw)
     if header_repo:
