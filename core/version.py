@@ -18,7 +18,7 @@ Keep ``VERSION_FALLBACK`` (and ``app.APP_VERSION_FALLBACK``) in sync with
 from __future__ import annotations
 
 PACKAGE_NAME = "llm-eval-lab"
-VERSION_FALLBACK = "0.4.4"
+VERSION_FALLBACK = "0.4.5"
 
 # Lazy memo: the metadata lookup scans sys.path and outbound-request headers
 # are built per call, so resolve once per process. ``refresh=True`` re-resolves
