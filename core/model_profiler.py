@@ -11,7 +11,12 @@ Hugging Face datasets via a 2-tier hybrid design (TASK_SPEC §1 Pillar 2):
   architecture), ``config.json``, optional HF API metadata (``tags``, ``language``,
   ``pipeline_tag``) and ``README.md`` — with Polars vectorized string matching
   (``str.count_matches`` in literal mode). Results cache disk-first into
-  ``.cache/model_profiles.json``.
+  ``.cache/model_profiles.json``. A LOCAL GGUF file is no longer blind to the Hub:
+  ``resolve_hf_repo_for_gguf`` discovers its official repo (header
+  ``general.repo_url`` first, then a quant-stripped Hub search), so an
+  ``allow_network=True`` profile of ``models/KTS-Bilge-9B-Sohbet-Q8_0.gguf``
+  ingests the very same README / tags / languages that a profile of its Hub repo
+  (``AlperKTS/KTS-Bilge-9B-Sohbet-GGUF``) would.
 * **Tier 2 — optional LLM deep analysis (smart truncation, UI-language aware):**
   ``analyze_model_card_with_llm`` sends the README to the active judge (cloud or
   local, through ``core.runner._create_completion`` per project convention #3) and
@@ -83,6 +88,35 @@ DEFAULT_RECOMMENDATION_LIMIT = 6
 # lives in the taxonomy; e.g. a card mentioning GSM8K signals math_reasoning).
 BENCHMARK_SPECIALTY_BOOST = 2.0
 
+# --- Hugging Face repo discovery for LOCAL GGUF files (2026-12-23) ---------------------------
+# A locally downloaded GGUF (``models/KTS-Bilge-9B-Sohbet-Q8_0.gguf``) carries no
+# ``org/`` prefix, so ``is_hf_repo_id`` treats it as purely offline and the whole
+# Hub half of the evidence (``README.md`` / tags / languages) stayed unreachable
+# even though its official repo (``AlperKTS/KTS-Bilge-9B-Sohbet-GGUF``) ships a
+# rich model card. ``resolve_hf_repo_for_gguf`` closes that gap (see its docstring).
+HF_API_MODELS_URL = "https://huggingface.co/api/models"
+# Deliberately short: repo discovery is a best-effort enrichment INSIDE Tier-1 /
+# Tier-2, so a slow or dead Hub must never stall the caller (convention #8).
+HF_API_TIMEOUT_SEC = 8.0
+HF_SEARCH_LIMIT = 5
+# Below this stem length a Hub search only produces noise (every repo "matches").
+HF_SEARCH_MIN_STEM_LEN = 4
+# How many hits may be detail-fetched for their file list per search (bounded HTTP).
+HF_REPO_DETAIL_FETCH_LIMIT = 2
+# Match ladder of one Hub hit (see ``_score_hub_repo``): the repo that actually
+# SHIPS the file outranks every name-only match, and downloads/likes are a
+# tie-break capped strictly below the acceptance floor.
+HF_SCORE_EXACT_FILE = 1000
+HF_SCORE_STEM_GGUF_FILE = 400
+HF_SCORE_TAIL_IS_STEM_GGUF = 350
+HF_SCORE_TAIL_STARTS_WITH_STEM = 150
+HF_SCORE_TAIL_CONTAINS_STEM = 60
+HF_SCORE_SHIPS_GGUF = 20
+HF_SCORE_POPULARITY_MAX = 30
+# Acceptance floor: a repo whose id merely CONTAINS the stem (60 + 20 + 30 = 110)
+# is rejected — a loose substring hit must never masquerade as the model's repo.
+HF_REPO_MATCH_MIN_SCORE = 120
+
 __all__ = [
     "TAXONOMY_FILE",
     "PROFILE_CACHE_FILE",
@@ -98,6 +132,8 @@ __all__ = [
     "load_config_json",
     "fetch_hf_metadata",
     "fetch_readme_text",
+    "resolve_hf_repo_for_gguf",
+    "gguf_search_stems",
     "collect_evidence",
     "score_specialties",
     "detect_languages",
@@ -368,6 +404,465 @@ def fetch_readme_text(repo_id: str, *, hf_token: str | None = None) -> str | Non
     except Exception as exc:
         logger.warning("README fetch failed for %s: %s", s, exc)
         return None
+
+
+# --- Hugging Face repo discovery for local GGUF files -----------------------------------------
+# ``KTS-Bilge-9B-Sohbet-Q8_0.gguf`` (downloaded by hand, or by the installer) is
+# NOT an ``org/repo`` id, yet its official Hub repo ships the model card, the
+# tags and the language list the profiler scores on. ``resolve_hf_repo_for_gguf``
+# recovers that repo id in two steps and stays strictly best-effort:
+#
+#   1. GGUF HEADER (authoritative, zero network) — converters bake the source
+#      repo into ``general.repo_url`` / ``general.url``;
+#   2. HUB SEARCH — the quantization suffix is peeled off the file name
+#      (``-Q8_0`` / ``-Q5_K_M`` / ``-Q4_K_M`` / ``-UD-Q5_K_XL`` / ``-BF16`` ->
+#      stem ``KTS-Bilge-9B-Sohbet``) and the Hub search API is queried with
+#      ``<stem>-GGUF`` first, then ``<stem>``; the best-scoring hit whose file
+#      list contains the GGUF (or a sibling carrying the stem) wins.
+#
+# Every failure path — offline, DNS/timeout, HTTP error, rate limit, no match —
+# returns ``None`` and never raises (convention #8), so an offline machine and a
+# Hub that happens to be down behave exactly like they did before this existed.
+
+# File-name suffix -> bare name (separator-agnostic, Windows backslash safe).
+_GGUF_EXT_RE = re.compile(r"\.gguf$", re.IGNORECASE)
+# A TRAILING quantization / precision suffix of a GGUF file name (separator +
+# optional Unsloth "UD-" marker + the quant token). Deliberately narrow: it
+# matches quant methods and packaging tags ONLY, never a model identity token
+# ("Sohbet", "9B", "Instruct", "Qwen3", "DPO" all survive the peel).
+_GGUF_QUANT_SUFFIX_RE = re.compile(
+    r"[-_.\s]+(?:(?:ud|unsloth|dynamic)[-_.\s]+)?"              # UD-Q5_K_XL / unsloth-Q4_K_M
+    r"(?:i?q\d+(?:_[a-z0-9]+)*"                                # Q8_0, Q5_K_M, Q4_K_XL, IQ4_XS
+    r"|bf16|f16|fp16|f32|fp32|fp8(?:[_-][a-z0-9]+)*"            # BF16 / FP8_E4M3 precision labels
+    r"|int4|int8|awq|gptq|nvfp4|mxfp4|imat(?:rix)?|mlx|gguf"    # quant methods + packaging tags
+    r")$",
+    re.IGNORECASE,
+)
+# GGUF header keys a converter may stamp with the source repo URL.
+_GGUF_REPO_URL_KEYS = ("general.repo_url", "general.url", "general.source_url")
+# ``https://huggingface.co/<org>/<repo>`` (``hf.co`` short links too). The match
+# stops at the next path segment, so ".../org/repo/tree/main" still yields org+repo.
+_HF_REPO_URL_RE = re.compile(
+    r"(?:huggingface\.co|hf\.co)/([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*)"
+)
+
+
+def _gguf_file_name(gguf_path_or_name: Any) -> str:
+    """Bare file name of a GGUF path — separator-agnostic (Windows backslashes too)."""
+    s = str(gguf_path_or_name or "").strip()
+    tail = s.replace("\\", "/").rstrip("/")
+    return tail.rsplit("/", 1)[-1].strip()
+
+
+def gguf_search_stems(gguf_path_or_name: Any) -> list[str]:
+    """Ordered Hub-search stems derived from a GGUF file name (pure, never raises).
+
+    ``KTS-Bilge-9B-Sohbet-Q8_0.gguf`` -> ``["KTS-Bilge-9B-Sohbet"]``. The
+    extension and every trailing quantization / precision token are peeled off
+    (``-Q8_0``, ``-Q5_K_M``, ``-Q4_K_M``, ``-UD-Q5_K_XL``, ``-BF16``,
+    ``-imatrix``, ...) while the model identity is kept intact. When the peeling
+    eats too much, the extension-stripped original stays as a second candidate so
+    a search always tries the widest stem first. Junk in -> ``[]`` out.
+    """
+    name = _gguf_file_name(gguf_path_or_name)
+    bare = _GGUF_EXT_RE.sub("", name).strip(" -_.")
+    if not bare:
+        return []
+    stem = bare
+    while True:
+        m = _GGUF_QUANT_SUFFIX_RE.search(stem)
+        if not m or m.start() == 0:
+            break
+        stem = stem[: m.start()].strip(" -_.")
+    out: list[str] = []
+    for cand in (stem, bare):
+        cand = cand.strip(" -_.")
+        if len(cand) >= HF_SEARCH_MIN_STEM_LEN and cand not in out:
+            out.append(cand)
+    return out
+
+
+def _gguf_header_string_meta(gguf_path: Any, keys) -> dict[str, str]:
+    """Selected STRING metadata of a GGUF v2/v3 header — header-only, sub-millisecond.
+
+    Mirrors ``core.runner._read_gguf_metadata``'s KV walk but keeps ONLY the
+    requested string keys and never imports torch-heavy ``core.runner``: the
+    (multi-GB) tensor data is seek-skipped, so probing a 9.6 GB quant stays a
+    header read. Missing file / non-GGUF magic / unsupported version / truncated
+    KV block degrade to whatever was parsed so far (``{}`` when nothing was).
+    """
+    p = Path(str(gguf_path or "").strip())
+    wanted = {str(k) for k in (keys or ()) if str(k)}
+    out: dict[str, str] = {}
+    if not wanted or not p.is_file():
+        return out
+    import struct
+
+    scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    len_chunk = 65_536  # uint64 length prefixes per bulk read (512 KiB)
+    try:
+        with p.open("rb") as fh:
+            if fh.read(4) != b"GGUF":
+                return out
+            head = fh.read(20)
+            if len(head) < 20:
+                return out
+            version, _tensor_count, kv_count = struct.unpack("<IQQ", head)
+            if version < 2 or version > 3 or kv_count > 100_000:
+                return out
+
+            def _read_raw_str() -> bytes:
+                raw = fh.read(8)
+                if len(raw) < 8:
+                    raise EOFError
+                slen = struct.unpack("<Q", raw)[0]
+                if slen > 1_000_000:
+                    raise ValueError("GGUF string length out of range")
+                data = fh.read(slen)
+                if len(data) < slen:
+                    raise EOFError
+                return data
+
+            def _skip_string_array(count: int) -> None:
+                """Bulk-skip ``count`` GGUF strings (uint64 length + bytes each).
+
+                A GGUF string array is FLAT: every entry's length prefix is
+                immediately followed by that entry's bytes, so the prefixes are
+                NOT contiguous — a "read all prefixes, then seek past the total"
+                walk desynchronises on the first payload byte (the 2026-12-23
+                smoke check caught exactly that on the 144k-token Qwen3 vocab).
+                This walker buffers ~512 KiB chunks and parses entries across
+                chunk boundaries — a vocab + merge table costs a handful of reads
+                (~70 ms end-to-end on a real 9.6 GB quant, vs seconds one read at
+                a time) — and finally SEEKS BACK over any buffered-but-unconsumed
+                bytes so the caller's file position stays exact.
+                """
+                remaining = int(count)
+                buf = b""
+                off = 0
+                while remaining > 0:
+                    # (1) buffer at least one full length prefix
+                    while len(buf) - off < 8:
+                        chunk = fh.read(len_chunk)
+                        if not chunk:
+                            raise EOFError("truncated GGUF string array")
+                        buf, off = buf[off:] + chunk, 0
+                    (slen,) = struct.unpack_from("<Q", buf, off)
+                    if slen > 1_000_000:  # same sanity cap as _read_raw_str
+                        raise ValueError("GGUF string length out of range")
+                    # (2) buffer the entry payload too (entries may span chunks)
+                    missing = 8 + slen - (len(buf) - off)
+                    if missing > 0:
+                        chunk = fh.read(missing)
+                        if len(chunk) < missing:
+                            raise EOFError("truncated GGUF string array")
+                        buf, off = buf[off:] + chunk, 0
+                        continue
+                    # (3) consume the entry
+                    off += 8 + slen
+                    remaining -= 1
+                # The last chunk may hold bytes BEYOND the array (the next KV
+                # header): hand the file position back so the walk stays aligned.
+                leftover = len(buf) - off
+                if leftover:
+                    fh.seek(-leftover, 1)
+
+            def _skip(vtype: int, depth: int = 0) -> None:
+                if depth > 4:
+                    raise ValueError("nested GGUF array")
+                if vtype in scalar_sizes:
+                    fh.seek(scalar_sizes[vtype], 1)
+                elif vtype == 8:  # STRING
+                    _read_raw_str()  # the reader ALREADY consumed it — discard
+                elif vtype == 9:  # ARRAY
+                    elem_type, count = struct.unpack("<IQ", fh.read(12))
+                    if count > 2_000_000:
+                        raise ValueError("GGUF array too long")
+                    if elem_type in scalar_sizes:
+                        fh.seek(scalar_sizes[elem_type] * count, 1)
+                    elif elem_type == 8:
+                        _skip_string_array(count)
+                    else:
+                        raise ValueError(f"unsupported GGUF array element type {elem_type}")
+                else:
+                    raise ValueError(f"unknown GGUF value type {vtype}")
+
+            for _ in range(int(kv_count)):
+                key = _read_raw_str().decode("utf-8", errors="replace")
+                vbuf = fh.read(4)
+                if len(vbuf) < 4:
+                    break
+                vtype = struct.unpack("<I", vbuf)[0]
+                if vtype == 8 and key in wanted:
+                    out[key] = _read_raw_str().decode("utf-8", errors="replace")
+                else:
+                    _skip(vtype)
+    except Exception as exc:  # truncated / corrupt header: keep what was parsed
+        logger.debug("GGUF header probe stopped for %s: %s: %s", p, type(exc).__name__, exc)
+    return out
+
+
+def _repo_id_from_gguf_header(gguf_path: Any) -> str:
+    """Official HF repo id baked into a GGUF header (``general.repo_url`` et al.), else "".
+
+    Header-only and offline: the URL is authoritative, so no Hub round-trip is
+    spent on verifying it (a stale URL degrades later — ``fetch_hf_metadata`` /
+    ``fetch_readme_text`` return ``None`` for an unknown repo, never raises).
+    """
+    try:
+        meta = _gguf_header_string_meta(gguf_path, _GGUF_REPO_URL_KEYS)
+    except Exception as exc:  # never let a header quirk break repo discovery
+        logger.warning("GGUF header repo probe failed for %s: %s", gguf_path, exc)
+        return ""
+    for key in _GGUF_REPO_URL_KEYS:
+        m = _HF_REPO_URL_RE.search(str(meta.get(key) or ""))
+        if m:
+            return f"{m.group(1)}/{m.group(2)}"
+    return ""
+
+
+def _hf_api_json(
+    url: str,
+    *,
+    params: dict | None = None,
+    hf_token: str | None = None,
+    timeout: float = HF_API_TIMEOUT_SEC,
+) -> Any:
+    """One Hugging Face Hub API GET -> parsed JSON; ``None`` on ANY failure.
+
+    The single network primitive of repo discovery (every call is monkeypatchable
+    in tests): carries the project's dynamic ``llm-eval-lab/<version>`` User-Agent
+    and an optional bearer token, and turns offline / timeout / HTTP / JSON errors
+    into a logged ``None`` — callers degrade instead of raising (convention #8).
+    """
+    try:
+        import requests
+
+        from core.version import user_agent
+
+        headers = {"User-Agent": user_agent()}
+        tok = str(hf_token or os.getenv("HF_TOKEN") or "").strip()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        resp = requests.get(url, params=params, headers=headers, timeout=timeout)
+        if getattr(resp, "status_code", None) != 200:
+            logger.warning("HF API %s returned HTTP %s", url, getattr(resp, "status_code", "?"))
+            return None
+        return resp.json()
+    except Exception as exc:
+        logger.warning("HF API call failed (%s): %s: %s", url, type(exc).__name__, exc)
+        return None
+
+
+def _hf_int(value: Any) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
+
+
+def _hf_hit_repo_id(hit: dict) -> str:
+    """Repo id of one Hub search hit (``id``/``modelId``), "" when unusable."""
+    for key in ("id", "modelId", "name"):
+        s = str(hit.get(key) or "").strip()
+        if "/" in s:
+            return s
+    return ""
+
+
+def _hf_hit_sibling_names(hit: dict) -> list[str] | None:
+    """File names of one hit's ``siblings``; ``None`` when the payload has none.
+
+    ``None`` (not ``[]``) is the signal for "the search response carried no file
+    list" — the caller then detail-fetches the repo so the EXACT-file match can
+    still be scored. An empty list means the repo genuinely ships no files.
+    """
+    sibs = hit.get("siblings")
+    if not isinstance(sibs, list):
+        return None
+    names: list[str] = []
+    for s in sibs:
+        raw = str((s or {}).get("rfilename") or "") if isinstance(s, dict) else str(s or "")
+        if raw.strip():
+            names.append(raw.strip().rsplit("/", 1)[-1])
+    return names
+
+
+def _hf_model_sibling_names(
+    repo_id: str, *, hf_token: str | None = None, timeout: float = HF_API_TIMEOUT_SEC
+) -> list[str] | None:
+    """File list of ONE repo via the detail endpoint; ``None`` when unfetchable."""
+    data = _hf_api_json(f"{HF_API_MODELS_URL}/{repo_id}", hf_token=hf_token, timeout=timeout)
+    if not isinstance(data, dict):
+        return None
+    return _hf_hit_sibling_names(data)
+
+
+def _score_hub_repo(
+    repo_id: str,
+    siblings: list[str] | None,
+    *,
+    file_name: str,
+    stems: list[str],
+    downloads: int = 0,
+    likes: int = 0,
+) -> int:
+    """Match score of one Hub repo for one GGUF file (0 = no match at all).
+
+    Ladder (see the ``HF_SCORE_*`` constants): shipping EXACTLY this file wins
+    outright, then a ``.gguf`` sibling carrying the stem, then the repo-id shapes
+    ``<stem>-GGUF`` / ``<stem>...`` / ``...<stem>...``, plus a small bonus for
+    shipping any GGUF at all. Downloads/likes only break ties and are capped
+    below ``HF_REPO_MATCH_MIN_SCORE`` so popularity can never promote a
+    substring match into an answer.
+    """
+    rid = str(repo_id or "").strip()
+    if not rid or "/" not in rid:
+        return 0
+    tail = rid.rsplit("/", 1)[-1].lower()
+    stems_l = [str(s).lower() for s in (stems or ()) if str(s).strip()]
+    if not stems_l:
+        return 0
+    fn_l = str(file_name or "").strip().lower()
+    sib_names = [str(s).strip().lower() for s in (siblings or []) if str(s).strip()]
+    gguf_sibs = [n for n in sib_names if n.endswith(".gguf")]
+    score = 0
+    if fn_l and fn_l in sib_names:
+        score += HF_SCORE_EXACT_FILE
+    if gguf_sibs and any(any(st in n for st in stems_l) for n in gguf_sibs):
+        score += HF_SCORE_STEM_GGUF_FILE
+    if tail in {f"{st}-gguf" for st in stems_l}:
+        score += HF_SCORE_TAIL_IS_STEM_GGUF
+    elif any(tail.startswith(st) for st in stems_l):
+        score += HF_SCORE_TAIL_STARTS_WITH_STEM
+    elif any(st in tail for st in stems_l):
+        score += HF_SCORE_TAIL_CONTAINS_STEM
+    if gguf_sibs:
+        score += HF_SCORE_SHIPS_GGUF
+    popularity = min(downloads / 1000.0, HF_SCORE_POPULARITY_MAX - 10.0) + min(likes, 10.0)
+    return int(score + min(popularity, HF_SCORE_POPULARITY_MAX))
+
+
+def _resolve_from_hits(
+    hits: list,
+    *,
+    file_name: str,
+    stems: list[str],
+    hf_token: str | None = None,
+    timeout: float = HF_API_TIMEOUT_SEC,
+) -> str:
+    """Best repo id among Hub search hits ("" when nothing clears the floor).
+
+    Hits that arrived WITHOUT a file list (``expand[]=siblings`` unsupported) are
+    provisionally ranked on repo-id shape only; the most plausible few get their
+    file list detail-fetched and are re-scored, so the exact-file match can still
+    win. Bounded: at most ``HF_REPO_DETAIL_FETCH_LIMIT`` extra HTTP calls.
+    """
+    rows: list[dict] = []
+    for hit in hits or []:
+        if not isinstance(hit, dict):
+            continue
+        repo_id = _hf_hit_repo_id(hit)
+        if not repo_id:
+            continue
+        rows.append({
+            "repo_id": repo_id,
+            "siblings": _hf_hit_sibling_names(hit),
+            "downloads": _hf_int(hit.get("downloads")),
+            "likes": _hf_int(hit.get("likes")),
+        })
+    if not rows:
+        return ""
+
+    def _score(row: dict) -> int:
+        return _score_hub_repo(
+            row["repo_id"], row["siblings"], file_name=file_name, stems=stems,
+            downloads=row["downloads"], likes=row["likes"],
+        )
+
+    rows.sort(key=_score, reverse=True)
+    fetched = 0
+    for row in rows:
+        if row["siblings"] is not None or fetched >= HF_REPO_DETAIL_FETCH_LIMIT:
+            continue
+        if _score(row) < HF_REPO_MATCH_MIN_SCORE // 2:  # not plausible: skip the call
+            continue
+        row["siblings"] = _hf_model_sibling_names(row["repo_id"], hf_token=hf_token, timeout=timeout) or []
+        fetched += 1
+    rows.sort(key=_score, reverse=True)
+    best = rows[0] if rows else None
+    if best is None or _score(best) < HF_REPO_MATCH_MIN_SCORE:
+        return ""
+    return str(best["repo_id"])
+
+
+def resolve_hf_repo_for_gguf(
+    gguf_path_or_name: Any,
+    hf_token: str | None = None,
+    *,
+    timeout: float = HF_API_TIMEOUT_SEC,
+    limit: int = HF_SEARCH_LIMIT,
+) -> str | None:
+    """Official Hugging Face repo id behind a LOCAL GGUF file — ``None`` when unknown.
+
+    ``resolve_hf_repo_for_gguf("KTS-Bilge-9B-Sohbet-Q8_0.gguf")`` ->
+    ``"AlperKTS/KTS-Bilge-9B-Sohbet-GGUF"``: the file carries no ``org/`` prefix,
+    but its official repo ships the ``README.md`` / tags / languages the Tier-1
+    scorer and the Tier-2 judge prompt live on. Resolution order:
+
+    1. an ``org/repo`` id passed straight through (idempotent — callers may hand
+       either shape to the same helper);
+    2. the GGUF header's ``general.repo_url`` / ``general.url`` (authoritative,
+       zero network — a converted file names its own source repo);
+    3. a Hub search on the quant-stripped file-name stem
+       (``gguf_search_stems`` -> ``<stem>-GGUF``, then ``<stem>``), scored by
+       :func:`_score_hub_repo` so the repo that actually SHIPS the file wins and
+       substring coincidences are rejected.
+
+    Offline-safe by contract: a dead Hub, a timeout, an HTTP error or "no match"
+    all return ``None`` and never raise, so Tier-1 profiling and the Tier-2 model
+    card keep working exactly as before on a machine with no connectivity.
+    """
+    raw = str(gguf_path_or_name or "").strip()
+    if not raw:
+        return None
+    if is_hf_repo_id(raw):
+        return raw  # already a repo id — nothing to discover
+
+    # 1) GGUF header first: authoritative and free (no HTTP at all).
+    header_repo = _repo_id_from_gguf_header(raw)
+    if header_repo:
+        logger.info("Resolved local GGUF %r -> HF repo %r (GGUF header)", _gguf_file_name(raw), header_repo)
+        return header_repo
+
+    # 2) Hub search on the quant-stripped stem(s).
+    stems = gguf_search_stems(raw)
+    if not stems:
+        return None
+    file_name = _gguf_file_name(raw)
+    for stem in stems:
+        for query in (f"{stem}-GGUF", stem):
+            try:
+                data = _hf_api_json(
+                    HF_API_MODELS_URL,
+                    params={"search": query, "limit": int(limit), "expand[]": "siblings"},
+                    hf_token=hf_token,
+                    timeout=timeout,
+                )
+            except Exception as exc:  # a stubbed/odd transport must not escape
+                logger.warning("HF repo search failed for %r: %s: %s", query, type(exc).__name__, exc)
+                continue
+            if not isinstance(data, list):
+                continue
+            repo = _resolve_from_hits(
+                data, file_name=file_name, stems=stems, hf_token=hf_token, timeout=timeout
+            )
+            if repo:
+                logger.info("Resolved local GGUF %r -> HF repo %r (search %r)", file_name, repo, query)
+                return repo
+    logger.info("No Hugging Face repo found for local GGUF %r (offline or unmatched)", file_name)
+    return None
 
 
 # --- Tier 1: evidence collection --------------------------------------------------------
@@ -684,6 +1179,14 @@ def profile_model(
     Network is strictly opt-in (``allow_network=True``). With
     ``use_local_hf_cache=True`` (default) an already-downloaded HF snapshot
     contributes ``config.json``/``README.md`` offline — disk-first, zero cost.
+
+    Local-GGUF Hub discovery (2026-12-23): when ``allow_network=True`` and the
+    target is a local GGUF file (``gguf_path`` or a ``.gguf`` ``model_id``),
+    :func:`resolve_hf_repo_for_gguf` recovers the file's official Hub repo and
+    its ``README.md`` / tags / languages feed Tier-1 exactly like a repo-id
+    profile's do (the resolved id is recorded as ``profile['hf_repo']``; the
+    cache KEY stays the canonical local file name). Offline or unmatched -> no
+    enrichment, no error.
     """
     sid = str(model_id or "").strip()
     if not sid:
@@ -706,21 +1209,40 @@ def profile_model(
 
     # Optional enrichment: network (opt-in) and local HF snapshot (disk-first).
     is_repo = is_hf_repo_id(sid)
-    if hf_metadata is None and allow_network and is_repo:
-        hf_metadata = fetch_hf_metadata(sid, hf_token=hf_token)
-    if readme_text is None and is_repo:
+    # Local-GGUF Hub discovery (2026-12-23): a downloaded GGUF has no ``org/``
+    # prefix, so without this the Hub half of the evidence (README.md / tags /
+    # languages) stayed unreachable for it. ``resolve_hf_repo_for_gguf`` recovers
+    # the OFFICIAL repo of the file (GGUF header ``general.repo_url`` first, then
+    # a quant-stripped Hub search) and the profile then ingests exactly the same
+    # evidence a repo-id profile gets. Network stays strictly opt-in and the
+    # result is best-effort: offline / unmatched -> "" and the profile is
+    # unchanged (the cache key stays the canonical local file name).
+    resolved_repo = ""
+    is_gguf = str(gguf_path or "").strip().lower().endswith(".gguf") or sid.lower().endswith(".gguf")
+    if allow_network and is_gguf and not is_repo:
+        try:
+            resolved_repo = str(
+                resolve_hf_repo_for_gguf(gguf_path or sid, hf_token=hf_token) or ""
+            ).strip()
+        except Exception as exc:  # discovery is an enrichment, never a failure mode
+            logger.warning("HF repo discovery failed for %s: %s: %s", sid, type(exc).__name__, exc)
+            resolved_repo = ""
+    hub_repo = sid if is_repo else resolved_repo
+    if hf_metadata is None and allow_network and hub_repo:
+        hf_metadata = fetch_hf_metadata(hub_repo, hf_token=hf_token)
+    if readme_text is None and hub_repo:
         if allow_network:
-            readme_text = fetch_readme_text(sid, hf_token=hf_token)
+            readme_text = fetch_readme_text(hub_repo, hf_token=hf_token)
         elif use_local_hf_cache:
-            snap = _hf_snapshot_dir(sid)
+            snap = _hf_snapshot_dir(hub_repo)
             readme_file = snap / "README.md" if snap is not None else None
             if readme_file is not None and readme_file.is_file():
                 try:
                     readme_text = readme_file.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     readme_text = None
-    if config is None and config_path is None and use_local_hf_cache and is_repo:
-        snap = _hf_snapshot_dir(sid)
+    if config is None and config_path is None and use_local_hf_cache and hub_repo:
+        snap = _hf_snapshot_dir(hub_repo)
         if snap is not None:
             config = load_config_json(snap / "config.json")
     if config is None and config_path is not None:
@@ -765,6 +1287,11 @@ def profile_model(
     _, gguf_extras = _gguf_signals(gguf_path)
     if gguf_extras:
         profile["gguf_info"] = gguf_extras
+    if resolved_repo:
+        # Provenance of the Hub evidence a local GGUF profile just ingested
+        # (the cache KEY stays the canonical local file name — this is a
+        # reference, never a key).
+        profile["hf_repo"] = resolved_repo
 
     # Preserve existing Tier-2 analyses (stored per UI language) unless this is an
     # explicit refresh: Tier-1 recomputation is free, Tier-2 judge calls are not.

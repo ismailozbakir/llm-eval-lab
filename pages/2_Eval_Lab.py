@@ -76,6 +76,7 @@ if str(BASE_DIR) not in sys.path:
 
 from app import (
     _SIDEBAR_NAV_CSS,
+    _attach_script_run_ctx,
     get_hardware_profile,
     model_selector,
     render_chat_filter_toggle,
@@ -985,12 +986,14 @@ def _tier2_targets(model_id_a: str, model_id_b: str, *, is_ab: bool) -> list[dic
     keep only ``mp.is_hf_repo_id`` ids, which silently dropped a local GGUF
     Model B (``KTS-...-Q8_0.gguf``): the trigger stayed singular
     (``✨ Analyze Model Card with LLM``) and the candidate model never received a
-    Tier-2 card. A local GGUF file / bare name has no Hub ``README.md``, but the
-    worker now resolves a MODEL CARD per target instead of requiring a Hub repo
-    (:func:`_tier2_synthetic_card` builds one from the Tier-1 profile), so
-    ``single`` mode yields at most ONE target and ``ab`` mode at most TWO — the
-    trigger reads ``✨ Analyze Both Models with LLM`` and both models are
-    analyzed sequentially (A first — the worker mirrors the benchmark's order).
+    Tier-2 card. Targeting a local GGUF no longer requires it to BE a Hub repo
+    id: the worker resolves a MODEL CARD per target instead — the real Hub
+    ``README.md`` of the file's official repo when :func:`_tier2_hub_repo_for`
+    discovers one (2026-12-23), else the synthetic Tier-1 card
+    (:func:`_tier2_synthetic_card`) — so ``single`` mode yields at most ONE
+    target and ``ab`` mode at most TWO — the trigger reads ``✨ Analyze Both
+    Models with LLM`` and both models are analyzed sequentially (A first — the
+    worker mirrors the benchmark's order).
 
     Cache-key canonicalization (2026-12-22 fix): every target id passes through
     :func:`_canonical_model_key`, so a full local-GGUF path
@@ -1008,12 +1011,16 @@ def _tier2_targets(model_id_a: str, model_id_b: str, *, is_ab: bool) -> list[dic
 
 # --- Tier-2 model-card resolution (2026-12-22 UX fix): local GGUF parity ------------------
 # The judge prompt reads "the model card" — it does not care WHERE the card came
-# from. HF repo ids get their Hub ``README.md``; local GGUF files / endpoint
-# models (and a Hub model whose README could not be fetched) get a clean
-# SYNTHETIC card assembled from the Tier-1 profile the profiler section already
-# produced (specialty + scores, HF languages, detected benchmarks, GGUF
-# filename / quantization / architecture / size). Everything below is pure and
-# unit-testable; the worker only wires it into ``mp.analyze_and_cache``.
+# from. HF repo ids get their Hub ``README.md``; a LOCAL GGUF target gets the
+# REAL Hub ``README.md`` of its official repo whenever :func:`_tier2_hub_repo_for`
+# discovers one (2026-12-23: GGUF header ``general.repo_url`` first, quant-
+# stripped Hub search second — the file name alone was never the whole story);
+# endpoint models and anything the Hub does not know (plus a Hub README that is
+# missing/unfetchable) still get a clean SYNTHETIC card assembled from the
+# Tier-1 profile the profiler section already produced (specialty + scores, HF
+# languages, detected benchmarks, GGUF filename / quantization / architecture /
+# size). Everything below is pure and unit-testable; the worker only wires it
+# into ``mp.analyze_and_cache``.
 #
 # Quantization token of a file name ('KTS-Bilge-9B-Sohbet-Q8_0.gguf' -> 'Q8_0'):
 # the union of ``core.eval_runner._QUANT_RE``'s GGUF quant patterns and
@@ -1066,6 +1073,31 @@ def _tier2_gguf_path_for(model_id: str) -> str | None:
         return str(candidate) if candidate.is_file() else None
     except (OSError, ValueError):
         return None
+
+
+def _tier2_hub_repo_for(model_id: str, hf_token: str | None = None) -> str:
+    """Official Hugging Face repo id behind one local-GGUF target — "" when unknown.
+
+    A bare file name (``KTS-Bilge-9B-Sohbet-Q8_0.gguf``) is not an ``org/repo``
+    id, yet its official Hub repo ships the ``README.md`` / tags the judge prompt
+    lives on. :func:`mp.resolve_hf_repo_for_gguf` recovers it: the ON-DISK file
+    when one exists (:func:`_tier2_gguf_path_for` — the GGUF header's
+    ``general.repo_url`` is authoritative and costs zero network), else the bare
+    file name (quant-stripped Hub search). Best-effort by contract (convention
+    #8): offline / unmatched / ANY exception -> ``""``, so the worker simply
+    keeps its :func:`_tier2_synthetic_card` fallback — discovery is an
+    enrichment, never a failure mode.
+    """
+    mid = str(model_id or "").strip()
+    if not mid:
+        return ""
+    try:
+        resolved = mp.resolve_hf_repo_for_gguf(
+            _tier2_gguf_path_for(mid) or mid, hf_token=hf_token
+        )
+    except Exception:
+        return ""
+    return str(resolved or "").strip()
 
 
 def _tier2_profile_for(model_id: str) -> dict:
@@ -1243,12 +1275,18 @@ def _tier2_worker(state: dict, ctx: dict) -> None:
     mid-run ⏹️ keeps everything already analyzed on disk and skips the rest —
     the partial-result guarantee the old per-card buttons never had.
 
-    Model-card resolution (2026-12-22 UX fix): every target gets a card, no
-    matter its source. An HF repo id contributes its Hub ``README.md``; a local
-    GGUF file / endpoint model (or a Hub model whose README is missing or
-    unfetchable) contributes :func:`_tier2_synthetic_card` — a clean card built
-    from the Tier-1 profile — so the judge prompt is identical for both and a
-    local Model B is analyzed exactly like a Hub one.
+    Model-card resolution (2026-12-22 UX fix, Hub-README upgrade 2026-12-23):
+    every target gets a card, no matter its source. An HF repo id contributes
+    its Hub ``README.md``; a LOCAL GGUF target contributes the REAL Hub
+    ``README.md`` of its official repo whenever :func:`_tier2_hub_repo_for`
+    discovers one (GGUF header ``general.repo_url`` first, quant-stripped Hub
+    search second); endpoint models, GGUF files the Hub does not know and Hub
+    READMEs that are missing or unfetchable fall back to
+    :func:`_tier2_synthetic_card` — a clean card built from the Tier-1 profile
+    — so the judge prompt is identical for both and a local Model B is analyzed
+    exactly like a Hub one. The cache KEY is ALWAYS the canonical file name
+    (:func:`_canonical_model_key`) whichever card text the judge saw, so the
+    result renders in Model B's column on rerun.
     """
     targets = list(ctx.get("targets") or [])
     n = len(targets)
@@ -1298,11 +1336,31 @@ def _tier2_worker(state: dict, ctx: dict) -> None:
                     logger.warning(
                         "Tier-2 README fetch failed for %r: %s: %s", model_id, type(exc).__name__, exc
                     )
+            elif str(model_id).lower().endswith(".gguf"):
+                # Local-GGUF Hub discovery (2026-12-23): a bare file name is not
+                # an ``org/repo`` id, but the OFFICIAL repo behind it ships the
+                # real model card. ``_tier2_hub_repo_for`` recovers it (GGUF
+                # header first, quant-stripped Hub search second; "" offline or
+                # unmatched — endpoint model names never reach this branch) and
+                # its README.md then goes to the judge exactly like a Hub
+                # model's. The cache KEY stays the canonical file name either
+                # way — only the card text changes.
+                hub_repo = _tier2_hub_repo_for(model_id, hf_token)
+                if hub_repo:
+                    try:
+                        readme = mp.fetch_readme_text(hub_repo, hf_token=hf_token)
+                    except RunStopped:
+                        raise  # user's ⏹️ — the outer handler marks the job cancelled
+                    except Exception as exc:
+                        logger.warning(
+                            "Tier-2 Hub README fetch failed for %r (repo %r): %s: %s",
+                            model_id, hub_repo, type(exc).__name__, exc,
+                        )
             if not str(readme or "").strip():
-                # No Hub card to send (local GGUF / endpoint model, or a README
-                # that is missing/unfetchable): analyze the Tier-1-derived
-                # synthetic card instead — never skip the model, never fail the
-                # whole job because ONE source was unavailable.
+                # No Hub card to send (endpoint model, a local GGUF the Hub does
+                # not know / whose README is missing or unfetchable): analyze the
+                # Tier-1-derived synthetic card instead — never skip the model,
+                # never fail the whole job because ONE source was unavailable.
                 readme = _tier2_synthetic_card(model_id, _tier2_profile_for(model_id))
             if stop_check():
                 status = "stopped"
@@ -1393,6 +1451,10 @@ def _start_tier2_job(targets: list[dict], judge: dict) -> None:
     }
     th = threading.Thread(target=_tier2_worker, args=(state, ctx), daemon=True)
     state["thread"] = th
+    # "missing ScriptRunContext!" noise fix (2026-12-23): attach the script
+    # thread's context BEFORE start() — attach-only; the worker still writes
+    # ONLY plain state dicts + disk caches (never st.session_state / st.*).
+    _attach_script_run_ctx(th)
     th.start()
     st.rerun()
 
@@ -1511,16 +1573,20 @@ def _finalize_tier2(state: dict) -> None:
 def _render_tier2_panel(targets: list[dict]) -> None:
     """The ONE unified Tier-2 panel: judge picker + trigger — or the live poller.
 
-    ``ab`` mode calls this ONCE BELOW the two Tier-1 columns (ONE shared judge
-    picker on ``_TIER2_JUDGE_SLOT`` — the old per-slot ``eval2_tier2_a``/``_b``
-    buttons are gone); ``single`` mode calls it under the profile stats. While
-    the job is active the panel degrades to the poller (cancel + progress bar
-    + watchdog) until :func:`_finalize_tier2` takes over.
+    ``ab`` mode calls this ONCE BELOW the two Tier-1 columns AND the merged
+    recommendation list (ONE shared judge picker on ``_TIER2_JUDGE_SLOT`` — the
+    old per-slot ``eval2_tier2_a``/``_b`` buttons are gone); ``single`` mode
+    calls it under the profile stats. While the job is active the panel degrades
+    to the poller (cancel + progress bar + watchdog) until
+    :func:`_finalize_tier2` takes over.
 
     Placement matters (2026-12-22 UX fix): the poller BLOCKS this script run
     (``time.sleep`` + ``st.rerun()`` until the worker finishes), so everything
     it should stay visible for must already be rendered ABOVE it — which is why
-    the Tier-1 Model A / Model B cards come first.
+    the Tier-1 Model A / Model B cards (and the merged recs) come first.
+    (2026-12-23: the cached Tier-2 result expanders render BELOW this panel in
+    a dedicated result row — while the poller blocks they are intentionally
+    off-screen; the finalize rerun brings the fresh results back.)
     """
     st.markdown(_TIER2_PANEL_HEADLINE)
     job = st.session_state.get("eval2_tier2_job")
@@ -1597,20 +1663,25 @@ def _render_profiler_section(
 
     ``single`` mode renders ONE attributed card (a ``Model: <label>`` sub-caption
     under the heading): stats, recommendations, the UNIFIED Tier-2 panel and the
-    model's cached Tier-2 expander. ``ab`` mode profiles BOTH specs and renders
-    them side by side in two columns plus one merged recommendation list, with
-    the ONE Tier-2 panel rendered BELOW the columns and each model's cached
-    Tier-2 expander inside its OWN column (per-model header/footer attribution).
-    When only one of the two ``ab`` specs resolves to a model id (fresh clone /
-    empty selector / profiling failure) the section degrades to a single
-    attributed card instead of drawing an empty half-column.
+    model's cached Tier-2 expander (directly below the panel). ``ab`` mode
+    profiles BOTH specs and renders them side by side in two columns plus one
+    merged recommendation list, with the ONE Tier-2 panel below them and BOTH
+    models' cached Tier-2 expanders in a dedicated 2-column RESULT ROW directly
+    below the panel (per-model header/footer attribution). When only one of the
+    two ``ab`` specs resolves to a model id (fresh clone / empty selector /
+    profiling failure) the section degrades to a single attributed card instead
+    of drawing an empty half-column.
 
-    Render order (2026-12-22 UX fix): in ``ab`` mode the Tier-1 Model A / Model B
-    cards come FIRST and the unified Tier-2 panel sits right below them. The
-    panel's progress poller blocks this script run until the worker finishes, so
-    a panel ABOVE the columns used to wipe both Tier-1 cards off the screen for
-    the whole Tier-2 analysis (the user stared at a bare progress bar with no
-    model context). Now the cards stay visible throughout the analysis.
+    Render order (2026-12-22 UX fix + 2026-12-23 layout fix), top to bottom in
+    ``ab`` mode: Tier-1 Model A / Model B cards + merged HF-dataset
+    recommendations FIRST, the unified Tier-2 panel in the MIDDLE, and the
+    cached Tier-2 result expanders LAST. The panel's progress poller blocks
+    this script run until the worker finishes, so a panel ABOVE the cards used
+    to wipe both Tier-1 cards off screen for the whole analysis — and the
+    expanders used to sit INSIDE the Tier-1 columns, ABOVE the panel that
+    produces them (results appearing before the "Analyze" button — upside
+    down). Now the cards stay visible throughout the analysis, and results
+    only ever render BELOW the control panel that produced them.
 
     Returns the profiles so the caller can feed ``mp.to_meta_profile`` into
     ``run_evaluation``'s ``model_*_meta`` — exactly like the old per-card helper.
@@ -1648,22 +1719,33 @@ def _render_profiler_section(
     # Tier-1 cards FIRST (2026-12-22 UX fix): the unified Tier-2 panel — and the
     # progress poller it turns into while a job runs — renders BELOW them, so
     # both Model A and Model B stay on screen for the whole Tier-2 analysis.
-    # Each column keeps its OWN cached-card expander, so the attribution
-    # (headline + "Target model:" footer) stays per-model.
     col_a, col_b = st.columns(2)
     with col_a:
         st.markdown(f"##### 🅰️ Model A (Baseline): {label_a}")
         _render_profile_stats(profile_a)
-        _render_llm_analysis(profile_a, label_a)
     with col_b:
         st.markdown(f"##### 🅱️ Model B (Candidate): {label_b}")
         _render_profile_stats(profile_b)
-        _render_llm_analysis(profile_b, label_b)
-
-    _render_tier2_panel(_tier2_targets(model_id_a, model_id_b, is_ab=True))
 
     st.markdown(_PROFILER_MERGED_HEADLINE)
     _render_merged_recs([("Model A", profile_a), ("Model B", profile_b)])
+
+    # Unified Tier-2 control panel: headline + judge picker + ONE "✨ Analyze..."
+    # trigger — or the blocking progress poller (⏹️ cancel) while a job runs.
+    _render_tier2_panel(_tier2_targets(model_id_a, model_id_b, is_ab=True))
+
+    # 2026-12-23 layout fix: the cached Tier-2 result expanders render LAST, in
+    # a dedicated 2-column row (col_res_a / col_res_b) directly BELOW the panel —
+    # results must never appear above the header + Analyze button that produces
+    # them. While a job is ACTIVE the panel's poller interrupts this script run
+    # before reaching here, so stale expanders stay off-screen for the whole
+    # analysis (the Tier-1 cards + merged recs above remain visible); the
+    # finalize rerun brings the fresh results back at the bottom.
+    col_res_a, col_res_b = st.columns(2)
+    with col_res_a:
+        _render_llm_analysis(profile_a, label_a)
+    with col_res_b:
+        _render_llm_analysis(profile_b, label_b)
     return profile_a, profile_b
 
 

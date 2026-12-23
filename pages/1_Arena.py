@@ -29,6 +29,7 @@ if str(BASE_DIR) not in sys.path:
 
 from app import (
     _SIDEBAR_NAV_CSS,
+    _attach_script_run_ctx,
     get_hardware_profile,
     model_selector,
     PROBE_WATCHDOG_SEC,
@@ -1300,6 +1301,10 @@ def _judge_bulk_run(entries_list: list[dict], picker: dict) -> None:
 
     th = threading.Thread(target=_worker, daemon=True)
     state["thread"] = th
+    # "missing ScriptRunContext!" noise fix (2026-12-23): attach the script
+    # thread's context BEFORE start() — attach-only; the worker still writes
+    # ONLY plain state dicts + disk caches (never st.session_state / st.*).
+    _attach_script_run_ctx(th)
     th.start()
     st.rerun()
 
@@ -1562,6 +1567,10 @@ def _start_local_models_probe(pfx: str, base_url: str, server_label: str, tr: bo
 
     th = threading.Thread(target=_worker, daemon=True)
     state["thread"] = th
+    # "missing ScriptRunContext!" noise fix (2026-12-23): attach the script
+    # thread's context BEFORE start() — attach-only; the worker still writes
+    # ONLY plain state dicts + disk caches (never st.session_state / st.*).
+    _attach_script_run_ctx(th)
     th.start()
     return state
 

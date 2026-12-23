@@ -9,6 +9,7 @@ real ``assets/model_taxonomy.json`` is exercised as a read-only integration chec
 from __future__ import annotations
 
 import json
+import struct
 import sys
 import types
 from pathlib import Path
@@ -1097,3 +1098,443 @@ def test_is_temperature_param_error_only_matches_real_rejections():
     assert not _is_temperature_param_error(_FakeStatusError("Rate limit", 429))
     assert not _is_temperature_param_error(_FakeStatusError("temperature is a fine parameter", 400))  # no complaint
     assert not _is_temperature_param_error(RuntimeError(TEMPERATURE_400))  # no status_code
+
+
+# --- Hugging Face repo discovery for LOCAL GGUF files (2026-12-23) --------------------------------
+# A locally downloaded quant (``models/KTS-Bilge-9B-Sohbet-Q8_0.gguf``) carries no ``org/``
+# prefix, so ``is_hf_repo_id`` treated it as purely offline and the whole Hub half of the
+# evidence (``README.md`` / tags / languages) stayed unreachable — even though its official
+# repo (``AlperKTS/KTS-Bilge-9B-Sohbet-GGUF``) ships a rich model card. ``resolve_hf_repo_for_gguf``
+# closes that gap: the GGUF header's ``general.repo_url`` / ``general.url`` first (authoritative,
+# zero network), then a quant-stripped Hub search over ``gguf_search_stems``; ``profile_model``
+# then ingests that repo's README/tags for a local-GGUF profile — WITHOUT ever moving the
+# cache key off the file name.
+#
+# OFFLINE and HERMETIC by construction: the module's single network primitive
+# (``mp._hf_api_json``) is monkeypatched everywhere, and every GGUF header is SYNTHETIC
+# (built byte-exact under ``tmp_path``) — this suite never reads the real multi-GB quants
+# under ``models/`` and never opens a socket.
+
+_HUB_REPO = "AlperKTS/KTS-Bilge-9B-Sohbet-GGUF"
+_GGUF_NAME = "KTS-Bilge-9B-Sohbet-Q8_0.gguf"
+_HUB_README = (
+    "# KTS-Bilge-9B-Sohbet-GGUF\n\n"
+    "Türkçe sohbet asistanı — Qwen2 tabanlı 9B model.\n"
+    "Benchmarklar: MMLU-TR, Turkish MMLU, GSM8K, HumanEval.\n"
+)
+_HUB_METADATA = {
+    "tags": ["turkish", "chat", "mmlu-tr", "code-generation"],
+    "language": ["tr", "en"],
+    "pipeline_tag": "text-generation",
+}
+
+
+# --- (1) gguf_search_stems: quant-peeled Hub search stems ------------------------------------------
+
+@pytest.mark.parametrize(
+    ("file_name", "stem", "bare"),
+    [
+        # the quants actually shipped under ``models/`` + the Unsloth XL packaging tag
+        ("KTS-Bilge-9B-Sohbet-Q8_0.gguf", "KTS-Bilge-9B-Sohbet", "KTS-Bilge-9B-Sohbet-Q8_0"),
+        ("KTS-Bilge-9B-Sohbet-Q5_K_M.gguf", "KTS-Bilge-9B-Sohbet", "KTS-Bilge-9B-Sohbet-Q5_K_M"),
+        ("KTS-Bilge-9B-Sohbet-UD-Q5_K_XL.gguf", "KTS-Bilge-9B-Sohbet", "KTS-Bilge-9B-Sohbet-UD-Q5_K_XL"),
+        # precision labels peel too; the widest stem stays as the second candidate
+        ("KTS-Bilge-9B-Sohbet-BF16.gguf", "KTS-Bilge-9B-Sohbet", "KTS-Bilge-9B-Sohbet-BF16"),
+        ("Qwen3-8B-IQ4_XS.gguf", "Qwen3-8B", "Qwen3-8B-IQ4_XS"),
+        # IDENTITY tokens survive the peel (only quant / packaging tokens are dropped)
+        ("KTS-Bilge-9B-Sohbet-Instruct-Q8_0.gguf", "KTS-Bilge-9B-Sohbet-Instruct",
+         "KTS-Bilge-9B-Sohbet-Instruct-Q8_0"),
+        ("KTS-Bilge-9B-Sohbet-DPO-Q8_0.gguf", "KTS-Bilge-9B-Sohbet-DPO", "KTS-Bilge-9B-Sohbet-DPO-Q8_0"),
+    ],
+)
+def test_gguf_search_stems_peel_quantization_suffixes(file_name, stem, bare):
+    """Trailing quant/precision tokens peel off; the widest stem stays as 2nd candidate.
+
+    ``[stem, bare]`` is the search ladder: ``resolve_hf_repo_for_gguf`` queries
+    ``<stem>-GGUF`` first, then ``<stem>``, then the same two shapes of ``bare``.
+    """
+    assert mp.gguf_search_stems(file_name) == [stem, bare]
+    # the widest (quant-stripped) stem leads; the bare name stays as the fallback candidate
+    assert bare.startswith(f"{stem}-") and bare != stem
+    assert len(stem) >= mp.HF_SEARCH_MIN_STEM_LEN  # every emitted stem clears the search floor
+
+
+def test_gguf_search_stems_are_separator_agnostic():
+    """Windows backslashes / POSIX paths / relative paths / bare names -> SAME stems."""
+    expected = ["KTS-Bilge-9B-Sohbet", "KTS-Bilge-9B-Sohbet-Q8_0"]
+    for form in (
+        _GGUF_NAME,
+        r"C:\Users\dev\projects\models\KTS-Bilge-9B-Sohbet-Q8_0.gguf",
+        r"..\models\KTS-Bilge-9B-Sohbet-Q8_0.gguf",
+        "/home/dev/projects/models/KTS-Bilge-9B-Sohbet-Q8_0.gguf",
+        f"models/{_GGUF_NAME}",
+        f"  {_GGUF_NAME}  ",
+    ):
+        assert mp.gguf_search_stems(form) == expected, form
+    # the extension match is case-insensitive (some downloaders keep an upper-case suffix)
+    assert mp.gguf_search_stems("KTS-Bilge-9B-Sohbet-Q8_0.GGUF")[:1] == ["KTS-Bilge-9B-Sohbet"]
+
+
+def test_gguf_search_stems_junk_yields_no_stems():
+    """Junk in -> ``[]`` out: never raises, and a search on junk would be pure noise."""
+    for junk in ("", "   ", None, ".gguf", "  .GGUF  ", "models/.gguf", "Q.gguf", "abc.gguf",
+                 123, [], {}):
+        assert mp.gguf_search_stems(junk) == [], junk
+    # ``HF_SEARCH_MIN_STEM_LEN`` (4) is the floor: a bare quant token is all there is,
+    # so it is kept (searching "Q8_0" beats searching nothing) — one char shorter is junk.
+    assert mp.gguf_search_stems("Q8_0.gguf") == ["Q8_0"]
+    assert mp.gguf_search_stems("Q4.gguf") == []
+
+
+# --- (2) synthetic GGUF v3 headers: repo_url stamped AFTER a giant tokenizer array -----------------
+# The production header walk must survive the FLAT string arrays a real converter bakes in
+# (``tokenizer.ggml.tokens`` is 144k entries in the 9.6 GB reference quant). These fixtures
+# reproduce the hard case SYNTHETICALLY: a ~70k-entry STRING array (~1.6 MB — several 512 KiB
+# buffered-chunk refills, with entries straddling those boundaries) placed BEFORE
+# ``general.repo_url`` / ``general.url``, so a walker that drifts by even ONE byte over the
+# arrays fails on every KV that follows them.
+
+_GGUF_READ_CHUNK = 512 * 1024  # ``_gguf_header_string_meta``'s buffered chunk size
+_GGUF_TOKEN_COUNT = 70_000     # ~1.6 MB of STRING array -> multiple chunk refills
+_GGUF_MERGE_COUNT = 5_000
+_LATE_TEMPLATE = "{% for message in messages %}{{ '<|im_start|>' + message.role }}\n"
+
+
+def _synthetic_vocab(count: int = _GGUF_TOKEN_COUNT) -> list[str]:
+    """Varying-length vocabulary (uniform entries would never straddle a chunk boundary)."""
+    return [f"tok{i:06d}" + "x" * (i % 24) for i in range(count)]
+
+
+def _gguf_kv_str(key: str, value: str) -> bytes:
+    """One GGUF KV pair: key STRING + vtype 8 (STRING) + value STRING."""
+    kb, vb = key.encode("utf-8"), value.encode("utf-8")
+    return struct.pack("<Q", len(kb)) + kb + struct.pack("<I", 8) + struct.pack("<Q", len(vb)) + vb
+
+
+def _gguf_kv_u32(key: str, value: int) -> bytes:
+    """One GGUF KV pair: key STRING + vtype 4 (UINT32) + little-endian uint32."""
+    kb = key.encode("utf-8")
+    return struct.pack("<Q", len(kb)) + kb + struct.pack("<I", 4) + struct.pack("<I", value)
+
+
+def _gguf_kv_str_array(key: str, values: list[str]) -> bytes:
+    """GGUF ARRAY KV (vtype 9) of ``len(values)`` FLAT strings (uint64 length + bytes each)."""
+    kb = key.encode("utf-8")
+    head = struct.pack("<Q", len(kb)) + kb + struct.pack("<I", 9) + struct.pack("<IQ", 8, len(values))
+    return head + b"".join(struct.pack("<Q", len(v.encode("utf-8"))) + v.encode("utf-8") for v in values)
+
+
+def _build_synthetic_gguf(
+    path: Path,
+    *,
+    repo_url: str | None = None,
+    url: str | None = None,
+    token_count: int = _GGUF_TOKEN_COUNT,
+    merge_count: int = _GGUF_MERGE_COUNT,
+    trailer: bytes = b"TENSOR-DATA" + b"\x00" * 56,
+) -> dict:
+    """Write a SYNTHETIC GGUF v3 file and return its exact byte layout.
+
+    KV order mirrors a real converter's output: identity/architecture scalars, the GIANT
+    ``tokenizer.ggml.tokens`` STRING array, a second (``merges``) string array, and ONLY
+    THEN ``general.repo_url`` / ``general.url`` plus one late KV. The returned layout maps
+    every KV — and both array PAYLOADS — to its byte range, so a test can prove the array
+    crossed the reader's 512 KiB chunk boundaries and still landed exactly on the KVs after.
+    """
+    entries: list[tuple[str, bytes]] = [
+        ("general.name", _gguf_kv_str("general.name", "KTS-Bilge-9B-Sohbet")),
+        ("general.architecture", _gguf_kv_str("general.architecture", "qwen2")),
+        ("general.layer_count", _gguf_kv_u32("general.layer_count", 48)),
+        ("tokenizer.ggml.tokens", _gguf_kv_str_array("tokenizer.ggml.tokens", _synthetic_vocab(token_count))),
+        ("tokenizer.ggml.merges", _gguf_kv_str_array(
+            "tokenizer.ggml.merges", [f"{i % 997} {i % 991}" for i in range(merge_count)])),
+    ]
+    if repo_url is not None:
+        entries.append(("general.repo_url", _gguf_kv_str("general.repo_url", repo_url)))
+    if url is not None:
+        entries.append(("general.url", _gguf_kv_str("general.url", url)))
+    entries.append(("tokenizer.chat_template", _gguf_kv_str("tokenizer.chat_template", _LATE_TEMPLATE)))
+
+    preamble = 4 + struct.calcsize("<IQQ")  # magic + version(3) + tensor_count + kv_count
+    body, spans = b"", {}
+    pos = preamble
+    for key, blob in entries:
+        spans[key] = (pos, pos + len(blob))
+        pos += len(blob)
+        body += blob
+    kv_end = pos
+
+    def _payload_span(key: str) -> tuple[int, int]:
+        """Byte range of an ARRAY KV's payload (past key + vtype + elem_type + count)."""
+        start, end = spans[key]
+        return start + 8 + len(key) + 4 + 12, end
+
+    path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, len(entries)) + body + trailer)
+    return {
+        "preamble": preamble,
+        "kv": spans,
+        "payloads": {k: _payload_span(k) for k in ("tokenizer.ggml.tokens", "tokenizer.ggml.merges")},
+        "kv_end": kv_end,
+        "size": kv_end + len(trailer),
+        "trailer": trailer,
+    }
+
+
+@pytest.fixture(scope="module")
+def big_synthetic_gguf(tmp_path_factory) -> tuple[Path, dict]:
+    """The ~1.6 MB synthetic GGUF, built ONCE per module (it is this file's big fixture)."""
+    path = tmp_path_factory.mktemp("gguf") / _GGUF_NAME
+    repo_url = f"https://huggingface.co/{_HUB_REPO}"
+    return path, _build_synthetic_gguf(path, repo_url=repo_url, url=repo_url)
+
+
+def test_repo_id_from_gguf_header_reads_url_stamped_after_giant_token_array(big_synthetic_gguf):
+    """Header-only repo recovery across a chunk-crossing STRING array (2026-12-23).
+
+    ``general.repo_url`` / ``general.url`` sit AFTER a ~70k-entry ``tokenizer.ggml.tokens``
+    STRING array (~1.6 MB, several 512 KiB refills, entries straddling the boundaries) and
+    after a second ``merges`` array — the shape that broke the first "read every length
+    prefix, then seek past the total" walk. The contract: the repo id comes back AND every
+    KV around/after the arrays parses byte-exact (exact stream alignment).
+    """
+    path, layout = big_synthetic_gguf
+    assert path.stat().st_size == layout["size"]  # the fixture is exactly what we think it is
+
+    # (a) the array is GENUINELY huge: it spans several 512 KiB reader chunks and
+    #     individual entries straddle those chunk boundaries.
+    p0, p1 = layout["payloads"]["tokenizer.ggml.tokens"]
+    assert p1 - p0 > _GGUF_READ_CHUNK
+    boundaries = [p0 + k * _GGUF_READ_CHUNK for k in range(1, (p1 - p0) // _GGUF_READ_CHUNK + 1)]
+    cursor, straddles = p0, 0
+    for tok in _synthetic_vocab():
+        end = cursor + 8 + len(tok.encode("utf-8"))
+        straddles += sum(1 for b in boundaries if cursor < b < end)
+        cursor = end
+    assert cursor == p1  # the builder's math and the payload span agree
+    assert straddles >= 2, "the vocab must cross the reader's chunk boundaries to be a real test"
+    assert layout["kv"]["general.repo_url"][0] > p1  # ... and repo_url sits AFTER them
+
+    # (b) THE contract: the repo id is recovered from a header whose arrays come first.
+    assert mp._repo_id_from_gguf_header(path) == _HUB_REPO
+
+    # (c) exact stream alignment: EVERY KV before/after the arrays parses byte-exact.
+    #     A one-byte drift over the arrays would corrupt the key lengths and lose these.
+    meta = mp._gguf_header_string_meta(
+        path, ("general.architecture", "general.repo_url", "general.url", "tokenizer.chat_template")
+    )
+    assert meta == {
+        "general.architecture": "qwen2",
+        "general.repo_url": f"https://huggingface.co/{_HUB_REPO}",
+        "general.url": f"https://huggingface.co/{_HUB_REPO}",
+        "tokenizer.chat_template": _LATE_TEMPLATE,
+    }
+
+
+def test_repo_id_from_gguf_header_degrades_on_junk_and_truncation(tmp_path):
+    """Non-GGUF / missing / truncated headers degrade to "" — they never raise (convention #8)."""
+    junk = tmp_path / "not-a-model.bin"
+    junk.write_bytes(b"NOTGGUF" + b"\x00" * 64)
+    assert mp._repo_id_from_gguf_header(junk) == ""
+    assert mp._gguf_header_string_meta(junk, mp._GGUF_REPO_URL_KEYS) == {}
+    assert mp._repo_id_from_gguf_header(tmp_path / "missing.gguf") == ""  # absent file
+    assert mp._repo_id_from_gguf_header("") == ""  # junk input
+    assert mp._gguf_header_string_meta(tmp_path, mp._GGUF_REPO_URL_KEYS) == {}  # a DIRECTORY
+    assert mp._gguf_header_string_meta(junk, ()) == {}  # nothing wanted -> no read at all
+
+    # Truncated INSIDE the giant array -> the walk keeps whatever it parsed ({} here).
+    big = tmp_path / _GGUF_NAME
+    _build_synthetic_gguf(big, repo_url=f"https://huggingface.co/{_HUB_REPO}",
+                          token_count=4_096, merge_count=0)
+    cut = tmp_path / "cut.gguf"
+    cut.write_bytes(big.read_bytes()[:4_096])
+    assert mp._repo_id_from_gguf_header(cut) == ""
+    assert mp._gguf_header_string_meta(cut, mp._GGUF_REPO_URL_KEYS) == {}
+
+
+# --- (3) resolve_hf_repo_for_gguf: header first, Hub search second, None when offline -------------
+
+def _search_leg_only(monkeypatch) -> None:
+    """Force the SEARCH leg (no on-disk file to probe) — hermetic regardless of the cwd."""
+    monkeypatch.setattr(mp, "_repo_id_from_gguf_header", lambda path: "")
+
+
+def test_resolve_hf_repo_for_gguf_finds_the_official_repo_via_hub_search(monkeypatch):
+    """Quant-stripped Hub search: the repo that SHIPS the file outranks a name-only mirror."""
+    calls: list[tuple[str, dict]] = []
+
+    def fake_api(url, *, params=None, hf_token=None, timeout=None):
+        calls.append((url, dict(params or {})))
+        if (params or {}).get("search") == "KTS-Bilge-9B-Sohbet-GGUF":
+            return [
+                # a name-only mirror: hugely popular, but it ships NO gguf at all
+                {"id": "mirror-of/KTS-Bilge-9B-Sohbet-GGUF-copy", "downloads": 9_000, "likes": 300,
+                 "siblings": [{"rfilename": "README.md"}]},
+                # the OFFICIAL repo: it actually ships this exact quant
+                {"id": _HUB_REPO, "downloads": 1_234, "likes": 42,
+                 "siblings": [{"rfilename": "README.md"}, {"rfilename": _GGUF_NAME},
+                              {"rfilename": "KTS-Bilge-9B-Sohbet-Q4_K_M.gguf"}]},
+            ]
+        return []
+
+    monkeypatch.setattr(mp, "_hf_api_json", fake_api)
+    _search_leg_only(monkeypatch)
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) == _HUB_REPO
+    # Exactly ONE round-trip: the "<stem>-GGUF" query already settles it (no bare-stem retry).
+    assert calls == [(mp.HF_API_MODELS_URL,
+                      {"search": "KTS-Bilge-9B-Sohbet-GGUF", "limit": mp.HF_SEARCH_LIMIT,
+                       "expand[]": "siblings"})]
+
+
+def test_resolve_hf_repo_for_gguf_detail_fetches_hits_that_carry_no_file_list(monkeypatch):
+    """``expand[]=siblings`` unsupported -> the detail endpoint rescues the exact-file match."""
+    calls: list[str] = []
+
+    def fake_api(url, *, params=None, hf_token=None, timeout=None):
+        calls.append(url)
+        if url == mp.HF_API_MODELS_URL:  # the SEARCH response carries no file list at all
+            return [{"id": _HUB_REPO, "downloads": 7, "likes": 2}]
+        if url.endswith(f"/{_HUB_REPO}"):  # the DETAIL response does
+            return {"id": _HUB_REPO, "siblings": [{"rfilename": _GGUF_NAME}]}
+        return None
+
+    monkeypatch.setattr(mp, "_hf_api_json", fake_api)
+    _search_leg_only(monkeypatch)
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) == _HUB_REPO
+    assert calls == [mp.HF_API_MODELS_URL, f"{mp.HF_API_MODELS_URL}/{_HUB_REPO}"]
+
+
+def test_resolve_hf_repo_for_gguf_passes_repo_ids_through_without_any_probe(monkeypatch):
+    """Idempotent by contract: an ``org/repo`` id is returned as-is, probing nothing."""
+    calls: list[str] = []
+    monkeypatch.setattr(mp, "_hf_api_json", lambda url, **kw: calls.append(url))
+    monkeypatch.setattr(
+        mp, "_repo_id_from_gguf_header", lambda path: calls.append(f"header:{path}") or ""
+    )
+    assert mp.resolve_hf_repo_for_gguf(_HUB_REPO) == _HUB_REPO
+    assert mp.resolve_hf_repo_for_gguf(f"  {_HUB_REPO}  ") == _HUB_REPO
+    assert calls == []  # neither a header probe nor a search
+    for junk in ("", "   ", None):
+        assert mp.resolve_hf_repo_for_gguf(junk) is None, junk
+    assert calls == []
+
+
+def test_resolve_hf_repo_for_gguf_prefers_the_gguf_header_over_a_search(monkeypatch, tmp_path):
+    """A stamped ``general.repo_url`` short-circuits the Hub search entirely (zero network)."""
+    path = tmp_path / _GGUF_NAME
+    _build_synthetic_gguf(path, repo_url=f"https://huggingface.co/{_HUB_REPO}",
+                          token_count=64, merge_count=8)
+    calls: list[str] = []
+    monkeypatch.setattr(mp, "_hf_api_json", lambda url, **kw: calls.append(url))
+    assert mp.resolve_hf_repo_for_gguf(str(path)) == _HUB_REPO
+    assert calls == []  # the header is authoritative: no round-trip is spent on it
+
+    # ``general.url`` alone is enough (fallback key), and a URL carrying extra path
+    # segments ("/tree/main") still yields the bare org/repo.
+    other = tmp_path / "only-url.gguf"
+    _build_synthetic_gguf(other, url=f"https://huggingface.co/{_HUB_REPO}/tree/main",
+                          token_count=8, merge_count=0)
+    assert mp._repo_id_from_gguf_header(other) == _HUB_REPO
+    assert mp.resolve_hf_repo_for_gguf(str(other)) == _HUB_REPO
+    assert calls == []
+
+
+def test_resolve_hf_repo_for_gguf_is_none_when_offline_or_unmatched(monkeypatch):
+    """Offline / raising transport / unmatched hits / stemless names all -> ``None``."""
+    _search_leg_only(monkeypatch)
+
+    # (a) OFFLINE: the single network primitive degrades to None for every query.
+    monkeypatch.setattr(mp, "_hf_api_json", lambda url, **kw: None)
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) is None
+
+    # (b) a transport that RAISES is contained too — discovery is never a failure mode.
+    def _reset(url, **kw):
+        raise ConnectionResetError("hub unreachable")
+
+    monkeypatch.setattr(mp, "_hf_api_json", _reset)
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) is None
+
+    # (c) UNMATCHED: hits that never clear the acceptance floor. Popularity alone is
+    #     capped BELOW it, so a substring coincidence can never masquerade as an answer.
+    monkeypatch.setattr(mp, "_hf_api_json", lambda url, **kw: [
+        {"id": "random-user/completely-different-model", "downloads": 1_000_000, "likes": 9_999,
+         "siblings": [{"rfilename": "README.md"}]},
+        {"id": "someone/else", "downloads": "not-a-number", "likes": None},
+    ])
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) is None
+
+    # (d) a name with no usable stem never spends a round-trip at all.
+    calls: list[str] = []
+    monkeypatch.setattr(mp, "_hf_api_json", lambda url, **kw: calls.append(url))
+    assert mp.resolve_hf_repo_for_gguf(".gguf") is None
+    assert calls == []
+
+
+# --- (4) profile_model: opt-in Hub ingestion, cache keyed by the GGUF FILE NAME -------------------
+
+def _stub_hub_evidence(monkeypatch, repo: str = _HUB_REPO) -> dict[str, list]:
+    """Route the three network entry points to recorders; returns the recorded calls."""
+    calls: dict[str, list] = {"resolve": [], "meta": [], "readme": []}
+    monkeypatch.setattr(
+        mp, "resolve_hf_repo_for_gguf",
+        lambda target, hf_token=None: (calls["resolve"].append(str(target)), repo)[1],
+    )
+    monkeypatch.setattr(
+        mp, "fetch_hf_metadata",
+        lambda repo_id, hf_token=None: (calls["meta"].append(repo_id), dict(_HUB_METADATA))[1],
+    )
+    monkeypatch.setattr(
+        mp, "fetch_readme_text",
+        lambda repo_id, hf_token=None: (calls["readme"].append(repo_id), _HUB_README)[1],
+    )
+    return calls
+
+
+def test_profile_model_local_gguf_ingests_hub_evidence_but_caches_under_the_file_name(
+    cache_path, monkeypatch
+):
+    """``allow_network=True``: a local GGUF ingests its repo's README/tags, cache key = FILE NAME."""
+    calls = _stub_hub_evidence(monkeypatch)
+    p = mp.profile_model(_GGUF_NAME, cache_path=cache_path, allow_network=True,
+                         use_local_hf_cache=False)
+
+    assert calls["resolve"] == [_GGUF_NAME]  # discovery ran for the FILE ...
+    assert calls["meta"] == calls["readme"] == [_HUB_REPO]  # ... whose Hub evidence was ingested
+    assert p["model_id"] == _GGUF_NAME
+    assert p["hf_repo"] == _HUB_REPO  # provenance of the evidence — never a cache key
+    assert p["hf_languages"] == ["tr", "en"]
+    assert {"name", "hf", "readme"} <= set(p["evidence_sources"])
+    assert p["specialty"] == "turkish"
+    cache = mp.load_profile_cache(cache_path)
+    assert list(cache) == [_GGUF_NAME]  # THE cache key stays the GGUF file name
+    assert cache[_GGUF_NAME]["hf_repo"] == _HUB_REPO
+
+
+def test_profile_model_local_gguf_discovery_target_is_the_gguf_path_argument(
+    cache_path, monkeypatch, tmp_path
+):
+    """With ``gguf_path=`` set, THAT file is the discovery target (not the bare model id)."""
+    calls = _stub_hub_evidence(monkeypatch)
+    gguf_arg = tmp_path / "KTS-Bilge-9B-Sohbet-Q4_K_M.gguf"  # absent on disk: no header to read
+    p = mp.profile_model("my-local-quant", gguf_path=gguf_arg, cache_path=cache_path,
+                         allow_network=True, use_local_hf_cache=False)
+    assert calls["resolve"] == [str(gguf_arg)]
+    assert calls["meta"] == calls["readme"] == [_HUB_REPO]
+    assert p["hf_repo"] == _HUB_REPO
+    assert "my-local-quant" in mp.load_profile_cache(cache_path)
+
+
+def test_profile_model_local_gguf_hub_discovery_is_opt_in(cache_path, monkeypatch):
+    """``allow_network=False`` (the default): NO discovery, NO Hub evidence, no error."""
+    def _boom(*args, **kwargs):
+        raise AssertionError("Hub discovery must not run without allow_network=True")
+
+    monkeypatch.setattr(mp, "resolve_hf_repo_for_gguf", _boom)
+    monkeypatch.setattr(mp, "fetch_hf_metadata", _boom)
+    monkeypatch.setattr(mp, "fetch_readme_text", _boom)
+    monkeypatch.setattr(mp, "_hf_snapshot_dir", _boom)
+
+    p = mp.profile_model(_GGUF_NAME, cache_path=cache_path, refresh=True, use_local_hf_cache=False)
+    assert "hf_repo" not in p
+    assert p["hf_languages"] == []
+    assert p["evidence_sources"] == ["name"]  # name-only, like every other offline GGUF
+    assert list(mp.load_profile_cache(cache_path)) == [_GGUF_NAME]

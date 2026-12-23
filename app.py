@@ -192,6 +192,56 @@ def render_progress_bar(slot, fraction: float, text: str) -> None:
     )
 
 
+def _attach_script_run_ctx(thread: threading.Thread) -> None:
+    """Attach the CURRENT ScriptRunContext to ``thread`` — call it right BEFORE
+    ``thread.start()`` for every daemon worker (2026-12-23 console-noise task).
+
+    Streamlit's framework internals (delta bookkeeping, telemetry, the
+    Arrow-bytes profiler, ...) call ``get_script_run_ctx()`` on WHATEVER thread
+    happens to run the code; on a bare worker thread that logs
+    ``Thread '<name>': missing ScriptRunContext! This warning can be ignored
+    when running in bare mode.`` — the console noise this helper removes.
+    ``add_script_run_ctx(thread, ctx)`` copies the script thread's live context
+    onto the worker so those internal lookups resolve quietly.
+
+    STRICT RULE (unchanged): attaching the context only silences framework
+    noise — daemon workers KEEP writing exclusively into their plain state
+    dicts and on-disk caches; they never touch ``st.session_state`` and never
+    call a single ``st.*`` render/widget function.
+
+    Defensive by design: the import falls back across Streamlit releases and
+    the whole body is wrapped in ``try/except Exception``, so bare-mode callers
+    (plain ``pytest`` runs, scripts outside ``streamlit run`` — where
+    ``get_script_run_ctx(suppress_warning=True)`` returns ``None``) degrade to
+    a silent no-op instead of raising.
+    """
+    try:
+        try:
+            # Canonical public re-export path (Streamlit >= 1.32).
+            from streamlit.runtime.scriptrunner import (
+                add_script_run_ctx,
+                get_script_run_ctx,
+            )
+        except ImportError:  # pragma: no cover — legacy Streamlit module layout
+            try:
+                from streamlit.runtime.scriptrunner.script_run_context import (
+                    add_script_run_ctx,
+                    get_script_run_ctx,
+                )
+            except ImportError:  # pragma: no cover — current internal layout
+                from streamlit.runtime.scriptrunner_utils.script_run_context import (
+                    add_script_run_ctx,
+                    get_script_run_ctx,
+                )
+        ctx = get_script_run_ctx(suppress_warning=True)
+        if ctx is not None:
+            add_script_run_ctx(thread, ctx)
+    except Exception:
+        # Bare mode / unexpected Streamlit build: silent no-op — never break
+        # the caller (unit tests run without any script-run context).
+        pass
+
+
 @st.cache_resource
 def get_hardware_profile() -> HardwareProfile:
     return detect_hardware(BASE_DIR)
@@ -1362,6 +1412,10 @@ def model_selector(label: str, key_prefix: str, gguf_files: list[Path], default_
 
             th = threading.Thread(target=_worker, daemon=True)
             state["thread"] = th
+            # "missing ScriptRunContext!" noise fix (2026-12-23): attach the
+            # script thread's context BEFORE start() — attach-only; the worker
+            # still writes ONLY plain state dicts + disk caches (never st.*).
+            _attach_script_run_ctx(th)
             th.start()
 
         probe = st.session_state.get(probe_key)

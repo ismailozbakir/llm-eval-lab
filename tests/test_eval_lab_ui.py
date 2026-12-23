@@ -18,9 +18,15 @@ to the synthetic card, never to a "fetch failed" note) and the full-path
 local-GGUF Model B cache-key regression (2026-12-22: a full-path ``spec_b``
 canonicalizes to the FILE-NAME key through ``_tier2_targets`` →
 ``_tier2_worker`` → ``mp.analyze_and_cache`` → ``mp.cache_profile`` so the
-Tier-2 expander renders inside ``col_b`` on rerun, and worker failure/skip
+Tier-2 expander renders in the dedicated Tier-2 RESULT ROW below the panel on rerun, and worker failure/skip
 notes render below the Tier-2 panel instead of vanishing into the never-read
-``eval2_tier2_notes`` key).
+``eval2_tier2_notes`` key), plus the 2026-12-23 profiler layout fix (the
+cached Tier-2 expanders moved OUT of the Tier-1 columns into their own
+2-column row rendered BELOW ``_render_tier2_panel``: Tier-1 cards → control
+panel → result expanders), plus the 2026-12-23 local-GGUF Hub-README upgrade
+(a ``.gguf`` target whose official repo is discovered contributes that repo's
+REAL ``README.md`` to the judge while the analysis stays cached under the GGUF
+FILE NAME).
 
 Fully offline and hermetic:
 
@@ -31,7 +37,11 @@ Fully offline and hermetic:
   ``compute_nlp_metrics_v2``/``build_unjudged_judge_rows``/
   ``compute_summary_metrics`` + ``build_meta``/``save_meta``) — no model
   execution, no judge calls, no network, no HF access;
-* the real ``runs/eval`` on disk is never touched (Sütun 5 test hygiene).
+* the real ``runs/eval`` on disk is never touched (Sütun 5 test hygiene);
+* ``mp.resolve_hf_repo_for_gguf`` is stubbed to ``None`` by a module-scoped
+  autouse fixture (``_offline_hf_repo_discovery``), so no test can reach for the
+  Hub or read the real multi-GB quant under ``models/`` — the ONE discovery test
+  re-patches it explicitly.
 """
 from __future__ import annotations
 
@@ -159,6 +169,24 @@ def _build_run(runs_dir: Path, name: str, mode: str, *, judged: bool = False) ->
 
 
 # --- Fixtures ---------------------------------------------------------------------------
+
+@pytest.fixture(scope="module", autouse=True)
+def _offline_hf_repo_discovery():
+    """Keep EVERY test in this module hermetic w.r.t. local-GGUF Hub discovery (2026-12-23).
+
+    ``_tier2_worker`` now asks ``mp.resolve_hf_repo_for_gguf`` for the official repo
+    behind a ``.gguf`` target (and so does ``mp.profile_model`` under
+    ``allow_network=True``). Left unstubbed that would reach for the network (a Hub
+    search) and/or read the REAL multi-GB quant under ``models/`` — while this whole
+    suite is offline by contract. Stubbing the resolver to ``None`` reproduces the
+    pre-2026-12-23 behaviour for every existing test (local GGUF -> synthetic Tier-1
+    card); the ONE test that exercises the discovery path re-patches it itself (see
+    ``test_tier2_worker_local_gguf_hub_readme_used_but_cached_under_file_name``).
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(mp, "resolve_hf_repo_for_gguf", lambda *args, **kwargs: None)
+        yield
+
 
 @pytest.fixture
 def runs_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -1003,12 +1031,15 @@ def test_tier2_panel_header_and_footer_attribute_each_model(profile_cache_file: 
     assert any("İkinci model kartının özeti." in v for v in md)
 
 
-def test_tier2_ab_columns_carry_per_column_tier2_expanders(profile_cache_file: Path):
-    """The ``ab`` layout: the unified panel sits BELOW the columns (2026-12-22
-    UX fix — the panel's progress poller blocks the script run, so the Tier-1
-    Model A/B cards must already be on screen when it renders) and each column
-    (walked via ``at.columns``) carries EXACTLY ONE Tier-2 expander for its own
-    model — A's card in col_a, B's card in col_b, no cross-column duplicates.
+def test_tier2_result_row_below_panel_carries_per_model_expanders(profile_cache_file: Path):
+    """The ``ab`` layout (2026-12-23 fix): top-to-bottom it is ALWAYS the
+    Tier-1 Model A/B cards + merged recs FIRST, the unified Tier-2 panel in the
+    MIDDLE (2026-12-22 UX fix — its progress poller blocks the script run, so
+    the cards must already be on screen when it renders), and the cached
+    Tier-2 expanders LAST in a dedicated 2-column RESULT ROW directly below the
+    panel — each result column (walked via ``at.columns``) carries EXACTLY ONE
+    Tier-2 expander for its own model: A's card left, B's card right, no
+    cross-column duplicates. The Tier-1 columns are stats-only now.
     """
     _seed_tier2_card(profile_cache_file, _UNI_MODEL_A, {"tr": _TIER2_LLM_TR},
                      specialty="coding", specialty_label="Coding", confidence=0.82)
@@ -1029,7 +1060,7 @@ def test_tier2_ab_columns_carry_per_column_tier2_expanders(profile_cache_file: P
         return out
 
     tier2_cols = [labs for labs in (_tier2_labels_under(col) for col in at.columns) if labs]
-    assert len(tier2_cols) == 2, "each ab column must carry its own Tier-2 card"
+    assert len(tier2_cols) == 2, "the result row must carry one Tier-2 card per model"
     assert all(len(labs) == 1 for labs in tier2_cols)  # exactly one per column
     assert _UNI_MODEL_A in tier2_cols[0][0] and _UNI_MODEL_B in tier2_cols[1][0]
     # And the panel itself stays OUTSIDE the columns (rendered once, BELOW
@@ -1241,14 +1272,19 @@ def _hermetic_cached_profile(
 def test_render_profiler_section_orders_tier1_cards_before_active_tier2_panel(
     profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """(a) Tier-1 visibility contract (2026-12-22 UX fix), pinned at the unit level.
+    """(a) Tier-1 visibility contract (2026-12-22 UX fix + 2026-12-23 layout
+    fix), pinned at the unit level.
 
     ``_render_profiler_section`` in ``ab`` mode renders the Tier-1 Model A /
-    Model B cards FIRST and the unified Tier-2 panel LAST — even while
-    ``eval2_tier2_state`` is ACTIVE (the panel degrades to the BLOCKING
-    progress poller). A panel ABOVE the columns used to wipe both Tier-1 cards
-    off screen for the whole analysis; the fixed order is card A -> card B ->
-    panel headline -> ⏹️ cancel -> progress bar.
+    Model B cards + the merged recommendation headline FIRST and the unified
+    Tier-2 panel after them — even while ``eval2_tier2_state`` is ACTIVE (the
+    panel degrades to the BLOCKING progress poller). A panel ABOVE the cards
+    used to wipe both Tier-1 cards off screen for the whole analysis; the
+    fixed order is card A -> card B -> merged recs -> panel headline ->
+    ⏹️ cancel -> progress bar. Since the 2026-12-23 layout fix the cached
+    Tier-2 expanders live BELOW the panel (dedicated result row), so while the
+    poller blocks/interrupts the script run they are deliberately NOT rendered
+    at all — stale results must not sit above the button that re-produces them.
 
     The recording fake ``st`` flattens every element call into ONE ordered
     list; the monkeypatched ``render_progress_bar`` records the live tick and
@@ -1256,7 +1292,9 @@ def test_render_profiler_section_orders_tier1_cards_before_active_tier2_panel(
     real sleeping, rerun or worker thread needed.
     """
     page = _load_page_module()
-    # Tier-2 cards for BOTH models -> each column also renders its expander.
+    # Tier-2 cards for BOTH models are cached -> they WOULD render in the
+    # result row below the panel, but the ACTIVE poller interrupts the script
+    # run before the result row is reached (no expander events at all).
     _seed_tier2_card(profile_cache_file, _UNI_MODEL_A, {"tr": _TIER2_LLM_TR},
                      specialty="coding", specialty_label="Coding", confidence=0.82)
     _seed_tier2_card(profile_cache_file, _UNI_MODEL_B,
@@ -1303,16 +1341,21 @@ def test_render_profiler_section_orders_tier1_cards_before_active_tier2_panel(
     i_head = _first_event("markdown", "Model Profile — Tier 1")
     i_a = _first_event("markdown", f"🅰️ Model A (Baseline): {_UNI_MODEL_A}")
     i_b = _first_event("markdown", f"🅱️ Model B (Candidate): {_UNI_MODEL_B}")
+    i_merged = _first_event("markdown", "Recommended HF datasets")
     i_exp_a = _first_event("expander", f"🧠 Tier-2 LLM model-card analysis — {_UNI_MODEL_A} (cached)")
     i_exp_b = _first_event("expander", f"🧠 Tier-2 LLM model-card analysis — {_UNI_MODEL_B} (cached)")
     i_panel = _first_event("markdown", "#### 🧠 Tier-2 LLM model-card analysis")
     i_cancel = _first_event("button", "İptal Et")
-    assert -1 not in (i_head, i_a, i_b, i_exp_a, i_exp_b, i_panel, i_cancel), \
+    assert -1 not in (i_head, i_a, i_b, i_merged, i_panel, i_cancel), \
         f"missing render marker in {events}"
-    # THE contract: both Tier-1 cards — headings, stat metrics AND their
-    # per-column Tier-2 expanders — render BEFORE the panel/poller elements.
-    assert i_head < i_a < i_b < i_panel < i_cancel
-    assert i_exp_a < i_panel and i_exp_b < i_panel
+    # THE contract: both Tier-1 cards — headings + stat metrics — and the
+    # merged recommendation headline render BEFORE the panel/poller elements.
+    assert i_head < i_a < i_b < i_merged < i_panel < i_cancel
+    # 2026-12-23 layout fix: the cached Tier-2 expanders live BELOW the panel
+    # (dedicated result row) — the ACTIVE poller interrupts the script run
+    # before they are reached, so NONE of them may render during polling.
+    assert i_exp_a == -1 and i_exp_b == -1, \
+        f"Tier-2 expanders must NOT render above/inside the active poller: {events}"
     metric_idx = [i for i, (k, _t) in enumerate(events) if k == "metric"]
     assert len(metric_idx) == 6  # 3 stats x 2 columns, all Tier-1 card content
     assert all(i < i_panel for i in metric_idx)
@@ -1483,6 +1526,91 @@ def test_tier2_worker_readme_fetch_failure_falls_back_to_synthetic_card(
     assert any("README fetch failed" in r.getMessage() for r in caplog.records)
 
 
+# --- Local-GGUF Hub README (2026-12-23): the GGUF target gets its OWN repo's model card -----------
+# Contract (c) above is UPGRADED, not replaced: a local ``.gguf`` target is no longer
+# doomed to the synthetic Tier-1 card. ``_tier2_hub_repo_for`` -> ``mp.resolve_hf_repo_for_gguf``
+# recovers the file's OFFICIAL repo (GGUF header ``general.repo_url`` first, quant-stripped
+# Hub search second), the worker fetches THAT repo's ``README.md`` and sends it to the judge —
+# while the analysis is STILL persisted under the canonical FILE-NAME key, because the
+# resolved repo id is provenance of the card text, never a cache key of its own.
+
+_HUB_REPO_OF_GGUF = "AlperKTS/KTS-Bilge-9B-Sohbet-GGUF"  # the official repo behind the GGUF file
+_HUB_README_MD = (
+    "# KTS-Bilge-9B-Sohbet-GGUF\n\n"
+    "Türkçe sohbet asistanı — MMLU-TR / Turkish MMLU / GSM8K.\n"
+)
+
+
+def test_tier2_worker_local_gguf_hub_readme_used_but_cached_under_file_name(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Local GGUF + Hub discovery: the REAL repo README reaches the judge, the cache
+    key stays the FILE NAME (2026-12-23).
+
+    When ``mp.resolve_hf_repo_for_gguf`` answers ``AlperKTS/KTS-Bilge-9B-Sohbet-GGUF``
+    for the target ``KTS-Bilge-9B-Sohbet-Q8_0.gguf``, ``_tier2_worker`` fetches THAT
+    repo's ``README.md`` and hands it to ``mp.analyze_and_cache`` verbatim (no
+    ``_No Hugging Face Hub README exists`` synthetic card, no file-name facts), yet
+    persists the result under ``KTS-Bilge-9B-Sohbet-Q8_0.gguf`` — so the Tier-2
+    expander keeps rendering in Model B's column. The resolved repo id must never
+    become a cache key (that would orphan the card from the model that produced it).
+    """
+    page = _load_page_module()
+    gguf_b = "KTS-Bilge-9B-Sohbet-Q8_0.gguf"
+    _hermetic_cached_profile(monkeypatch, profile_cache_file, {gguf_b: {
+        "model_id": gguf_b, "generated_at": "2026-12-23T00:00:00", "tier": 1,
+        "taxonomy_version": mp.load_taxonomy()["version"],
+        "specialty": "turkish", "specialty_label": "Türkçe Sohbet", "confidence": 0.72,
+        "specialty_scores": {"turkish": 5.5}, "language_scores": {}, "hf_languages": ["tr", "en"],
+        "detected_benchmarks": [], "evidence_sources": ["name", "gguf_header"],
+        "recommended_datasets": [], "llm_analysis": None,
+    }})
+
+    resolve_calls: list[str] = []
+
+    def fake_resolve(target, hf_token=None):
+        resolve_calls.append(str(target))
+        return _HUB_REPO_OF_GGUF
+
+    fetch_calls: list[tuple[str, object]] = []
+
+    def fake_fetch(model_id, hf_token=None, **kw):
+        fetch_calls.append((str(model_id), hf_token))
+        return _HUB_README_MD
+
+    analyze_calls: list[tuple[str, str]] = []
+
+    def fake_analyze(model_id, readme_text, **kw):
+        analyze_calls.append((str(model_id), str(readme_text)))
+        return {"model_id": model_id, "tier": 2, "llm_analysis": {"summary": "x"}}
+
+    monkeypatch.setattr(mp, "resolve_hf_repo_for_gguf", fake_resolve)
+    monkeypatch.setattr(mp, "fetch_readme_text", fake_fetch)
+    monkeypatch.setattr(mp, "analyze_and_cache", fake_analyze)
+
+    state: dict = {"active": True, "stop_event": threading.Event(),
+                   "status": "", "progress": 0.0, "done_n": 0}
+    ctx = {"targets": [{"model_id": gguf_b}], "lang": "tr", "client": object(),
+           "model_name": "smoke-judge", "hf_token": "tok-123"}
+    page._tier2_worker(state, ctx)
+
+    # (1) Discovery ran EXACTLY once, for the FILE (its on-disk path when one exists,
+    #     the bare file name otherwise — either way the same target file).
+    assert len(resolve_calls) == 1
+    assert Path(resolve_calls[0]).name == gguf_b
+    # (2) The judge saw the REAL Hub README of the RESOLVED repo — not the synthetic card.
+    assert fetch_calls == [(_HUB_REPO_OF_GGUF, "tok-123")]
+    assert analyze_calls == [(gguf_b, _HUB_README_MD)]
+    assert "_No Hugging Face Hub README exists" not in analyze_calls[0][1]
+    assert "- Quantization: `Q8_0`" not in analyze_calls[0][1]  # synthetic-card marker is gone
+    # (3) Clean completion, cached under the FILE NAME — the repo id is never a key.
+    assert state["done"] and state["done_n"] == 1 and state["status_final"] == "completed"
+    assert not state["notes"] and not state.get("error") and not state.get("cancelled")
+    final_cache = mp.load_profile_cache(profile_cache_file)
+    assert gguf_b in final_cache and final_cache[gguf_b].get("tier") == 2
+    assert _HUB_REPO_OF_GGUF not in final_cache
+
+
 # --- Local-GGUF Model B full-path cache-key regression (2026-12-22 task) -------------------
 # The bug: ``model_selector`` hands a Local GGUF pick to the profiler section as a
 # FULL-PATH spec value (``C:\...\models\KTS-Bilge-9B-Sohbet-Q8_0.gguf``), while the
@@ -1491,7 +1619,8 @@ def test_tier2_worker_readme_fetch_failure_falls_back_to_synthetic_card(
 # ``_tier2_worker`` -> ``mp.analyze_and_cache`` -> ``mp.cache_profile`` used the
 # raw path (or ``spec_b.label``) as the cache key, Model B's Tier-2 analysis
 # landed under a key nothing ever reads — the ``🧠 Tier-2 LLM model-card analysis
-# — KTS-Bilge-9B-Sohbet-Q8_0.gguf`` expander never rendered inside ``col_b`` and
+# — KTS-Bilge-9B-Sohbet-Q8_0.gguf`` expander never rendered (since the
+# 2026-12-23 layout fix it belongs to the dedicated result row BELOW the panel) and
 # any worker failure/skip vanished silently (``eval2_tier2_notes`` was written
 # but NEVER rendered). The fix canonicalizes every id through
 # ``_canonical_model_key`` (file name for local GGUF, untouched for HF ids) and
@@ -1506,10 +1635,11 @@ class _ColumnAwareSt:
     INNERMOST open column (``with col_b:`` blocks).
 
     The flat ``_RecordingSt`` above cannot tell WHICH column a Tier-2 expander
-    landed in — the issue's contract is precisely "the Model B card renders
-    inside ``col_b``", so this recorder tags every event with the column id
-    (``None`` = outside any column) and keeps the column objects so a test can
-    address ``col_a``/``col_b`` directly. Unknown element calls degrade to
+    landed in — the contract is precisely WHERE the Model B card renders (since
+    the 2026-12-23 layout fix: inside the dedicated Tier-2 RESULT ROW directly
+    below the panel, never inside the Tier-1 A/B columns), so this recorder
+    tags every event with the column id (``None`` = outside any column) and
+    keeps the column objects so a test can address the columns directly. Unknown element calls degrade to
     no-ops (convention #8); ``radio`` drives the Tier-2 judge picker to "cloud"
     WITHOUT an API key (the panel exits at the missing-config caption — no
     worker is ever launched by these renders).
@@ -1675,7 +1805,7 @@ def test_tier2_targets_and_worker_canonicalize_full_path_gguf_b(
     assert len(state2["notes"]) == 2 and all("empty model id" in n for n in state2["notes"])
 
 
-def test_full_path_local_gguf_spec_b_renders_tier2_card_in_col_b_on_rerun(
+def test_full_path_local_gguf_spec_b_renders_tier2_card_in_result_row_on_rerun(
     profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
     """Full-chain regression for the issue: full-path local-GGUF ``spec_b``.
@@ -1686,9 +1816,11 @@ def test_full_path_local_gguf_spec_b_renders_tier2_card_in_col_b_on_rerun(
     disk) — through ``_profile_spec`` -> ``_tier2_targets`` -> ``_tier2_worker``
     -> the REAL ``mp.analyze_and_cache`` (only the judge completion is faked) ->
     ``mp.cache_profile``, then RERUNS ``_render_profiler_section`` and asserts
-    Model B's ``🧠 Tier-2 LLM model-card analysis — KTS-Bilge-9B-Sohbet-Q8_0.gguf
-    (cached)`` expander renders INSIDE ``col_b`` (column-attributed recorder),
-    with Model A's card staying in ``col_a`` and no event carrying the full path.
+    the full document order Tier-1 cards -> merged recs -> Tier-2 panel ->
+    result row, with Model B's ``🧠 Tier-2 LLM model-card analysis —
+    KTS-Bilge-9B-Sohbet-Q8_0.gguf (cached)`` expander inside the RESULT ROW's
+    right cell (column-attributed recorder — never inside the Tier-1 columns)
+    and no event carrying the full path.
     """
     from core import runner as cr
 
@@ -1771,24 +1903,58 @@ def test_full_path_local_gguf_spec_b_renders_tier2_card_in_col_b_on_rerun(
     by_lang = entry_b.get("llm_analyses_by_lang")
     assert isinstance(by_lang, dict) and by_lang.get("tr", {}).get("summary") == "Yerli GGUF Model B kartının özeti."
 
-    # 4) RERUN the section: Model B's expander renders INSIDE col_b.
+    # 4) RERUN the section: the cached expanders render in the dedicated Tier-2
+    # RESULT ROW directly below the panel — never inside the Tier-1 A/B columns.
     rec = _ColumnAwareSt()
     monkeypatch.setattr(page, "st", rec)
     page._render_profiler_section(spec_a, spec_b, is_ab=True)
 
-    col_a, col_b = rec.column_calls[0]  # the FIRST st.columns(2) is the A/B pair
+    col_a, col_b = rec.column_calls[0]  # the FIRST st.columns(2) is the Tier-1 A/B pair
 
     def _expanders(cid: str) -> list[str]:
         return [t for c, k, t in rec.events if c == cid and k == "expander"]
 
+    # The Tier-1 columns are stats-only now (2026-12-23 layout fix).
+    assert not _expanders(col_a.cid) and not _expanders(col_b.cid), \
+        f"Tier-1 columns must NOT carry Tier-2 expanders anymore: {rec.events}"
+
+    # Locate the result row: the columns row whose cells carry the Tier-2 cards
+    # (robust against the nested st.columns rows _render_profile_stats creates).
+    res_row = next(
+        (row for row in rec.column_calls
+         if any("🧠 Tier-2" in t for col in row for t in _expanders(col.cid))),
+        None,
+    )
+    assert res_row is not None and res_row is not rec.column_calls[0], \
+        f"Tier-2 expanders must render in their own row below the panel: {rec.events}"
+    res_a, res_b = res_row
+    card_a = "🧠 Tier-2 LLM model-card analysis — Qwen/Qwen3.5-9B (cached)"
     card_b = f"🧠 Tier-2 LLM model-card analysis — {_GGUF_B} (cached)"
-    assert any(card_b in t for t in _expanders(col_b.cid)), \
-        f"Model B's Tier-2 expander missing from col_b: {rec.events}"
-    assert any("Qwen/Qwen3.5-9B (cached)" in t for t in _expanders(col_a.cid))
-    # The card CONTENT (summary/badges/footer) rendered under Model B's column.
-    col_b_texts = [t for c, _k, t in rec.events if c == col_b.cid]
-    assert any("Yerli GGUF Model B kartının özeti." in t for t in col_b_texts)
-    assert any(t.startswith("Target model: " + _GGUF_B) for t in col_b_texts)
+    assert any(card_a in t for t in _expanders(res_a.cid)), \
+        f"Model A's Tier-2 expander missing from the result row's left cell: {rec.events}"
+    assert any(card_b in t for t in _expanders(res_b.cid)), \
+        f"Model B's Tier-2 expander missing from the result row's right cell: {rec.events}"
+
+    # THE ordering contract: Tier-1 cards -> merged recs -> panel -> result row.
+    def _first_idx(kind: str, needle: str) -> int:
+        return next((i for i, (_c, k, t) in enumerate(rec.events)
+                     if k == kind and needle in t), -1)
+
+    i_a = _first_idx("markdown", "🅰️ Model A (Baseline)")
+    i_b = _first_idx("markdown", "🅱️ Model B (Candidate)")
+    i_merged = _first_idx("markdown", "Recommended HF datasets")
+    i_panel = _first_idx("markdown", "#### 🧠 Tier-2 LLM model-card analysis")
+    i_exp_a = _first_idx("expander", "Qwen/Qwen3.5-9B (cached)")
+    i_exp_b = _first_idx("expander", _GGUF_B)
+    assert -1 not in (i_a, i_b, i_merged, i_panel, i_exp_a, i_exp_b), \
+        f"missing render marker in {rec.events}"
+    assert i_a < i_b < i_merged < i_panel < i_exp_a and i_panel < i_exp_b, \
+        "document order must be Tier-1 cards -> merged recs -> panel -> results"
+
+    # The card CONTENT (summary/badges/footer) rendered in the result row's B cell.
+    res_b_texts = [t for c, _k, t in rec.events if c == res_b.cid]
+    assert any("Yerli GGUF Model B kartının özeti." in t for t in res_b_texts)
+    assert any(t.startswith("Target model: " + _GGUF_B) for t in res_b_texts)
     # Nothing anywhere carries the full path (the orphaned-key shape) — the
     # expander header, footers and captions all use the canonical file name.
     assert not any(full_path in t for _c, _k, t in rec.events)
@@ -2882,3 +3048,125 @@ st.session_state["obs"] = {"purged": st.session_state.get("wd_probe") is None}
         assert any(e.value in _emoji_variants(expected_en) for e in at_en.error)
         # No cross-talk: the TR run never renders the EN copy (and vice-versa).
         assert not any(e.value in _emoji_variants(expected_en) for e in at_tr.error)
+
+
+# --- ScriptRunContext attach (2026-12-23: "missing ScriptRunContext!" console noise) -------------
+# The daemon workers (app's API probe, Arena's bulk judge + local-models probe,
+# Eval Lab's Tier-2 job) run OFF the script thread, so Streamlit's framework
+# internals log "Thread '<name>': missing ScriptRunContext!" from them. The
+# shared helper ``_attach_script_run_ctx`` (defined ONCE in app.py, imported by
+# both pages) copies the live ScriptRunContext onto the worker right before
+# ``start()``. The STRICT rule is unchanged: workers still write ONLY plain
+# state dicts + on-disk caches — never ``st.session_state``, never a ``st.*``
+# render/widget call (the helper only silences framework noise).
+
+
+def test_attach_script_run_ctx_attaches_live_ctx_when_present(monkeypatch: pytest.MonkeyPatch):
+    """An ACTIVE ScriptRunContext is handed to ``add_script_run_ctx`` as-is.
+
+    The helper imports ``add_script_run_ctx``/``get_script_run_ctx`` from
+    ``streamlit.runtime.scriptrunner`` at CALL time, so patching the module
+    attributes here drives the ctx-present branch fully offline (no real
+    script run, no session, no network).
+    """
+    import streamlit.runtime.scriptrunner as srs
+
+    page = _load_page_module()
+    added: list[tuple] = []
+    sentinel = object()  # stand-in for the live ScriptRunContext
+    monkeypatch.setattr(srs, "get_script_run_ctx", lambda suppress_warning=False: sentinel)
+    monkeypatch.setattr(srs, "add_script_run_ctx", lambda th, ctx: added.append((th, ctx)))
+
+    th = threading.Thread(target=lambda: None)
+    page._attach_script_run_ctx(th)
+
+    assert added == [(th, sentinel)]       # the exact thread + ctx were attached
+    assert th.ident is None and not th.is_alive()  # the helper NEVER starts it
+
+
+def test_attach_script_run_ctx_bare_mode_is_a_safe_noop(monkeypatch: pytest.MonkeyPatch):
+    """``ctx is None`` (bare mode / plain pytest): silent no-op — never raises.
+
+    This is what keeps bare-mode unit tests green: no ScriptRunContext -> no
+    attach, no warning, no exception, and the thread is left unstarted for the
+    caller to start itself.
+    """
+    page = _load_page_module()
+
+    # 1) TRULY bare: no patches at all — the real streamlit helpers run and
+    #    ``get_script_run_ctx(suppress_warning=True)`` returns None -> no-op.
+    bare_th = threading.Thread(target=lambda: None)
+    page._attach_script_run_ctx(bare_th)  # must not raise under bare pytest
+    assert bare_th.ident is None
+
+    # 2) Explicit ctx=None contract, instrumented: nothing attached, nothing started.
+    import streamlit.runtime.scriptrunner as srs
+
+    added: list[tuple] = []
+    monkeypatch.setattr(srs, "get_script_run_ctx", lambda suppress_warning=False: None)
+    monkeypatch.setattr(srs, "add_script_run_ctx", lambda th, ctx: added.append((th, ctx)))
+
+    th = threading.Thread(target=lambda: None)
+    page._attach_script_run_ctx(th)
+
+    assert added == []           # nothing attached ...
+    assert th.ident is None      # ... and the thread was not started
+
+
+def test_start_tier2_job_attaches_script_run_ctx_before_start(monkeypatch: pytest.MonkeyPatch):
+    """``_start_tier2_job`` invokes ``_attach_script_run_ctx(t)`` BEFORE ``t.start()``.
+
+    The spy records the thread WHILE it is still unstarted (``ident is None``);
+    after the call the same thread object carries an ident — proof the attach
+    ran first and the daemon worker started right after. The worker target is
+    stubbed to a no-op so the test stays fully offline (no judge/analysis).
+    """
+    page = _load_page_module()
+
+    seen: list[tuple] = []
+
+    def _spy(th):
+        seen.append((th, th.ident, th.daemon))  # ident must still be None here
+
+    monkeypatch.setattr(page, "_attach_script_run_ctx", _spy)
+    monkeypatch.setattr(page, "_tier2_worker", lambda state, ctx: None)
+
+    fake_st = _FakeSt({})
+    fake_st.rerun = lambda: None  # st.rerun() closes _start_tier2_job
+    monkeypatch.setattr(page, "st", fake_st)
+
+    page._start_tier2_job(
+        [{"model_id": "uni/model-a"}],
+        {"model": "judge-x", "label": "Judge X", "client": object()},
+    )
+
+    assert len(seen) == 1, "one daemon thread -> exactly one attach call"
+    th, ident_at_call, daemon_flag = seen[0]
+    assert isinstance(th, threading.Thread)
+    assert daemon_flag is True    # daemon-worker contract unchanged
+    assert ident_at_call is None  # attached BEFORE start() ...
+    assert th.ident is not None   # ... and the thread did start
+
+
+def test_attach_script_run_ctx_is_shared_by_both_pages():
+    """Single source of truth: the helper lives ONCE in app.py and BOTH pages
+    import the very same function object (no per-page copies to drift)."""
+    helper = _app_module()._attach_script_run_ctx
+    assert _load_page_module()._attach_script_run_ctx is helper
+    assert _arena_helper_module()._attach_script_run_ctx is helper
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "expected_sites"),
+    [("app.py", 1), ("pages/1_Arena.py", 2), ("pages/2_Eval_Lab.py", 1)],
+)
+def test_every_daemon_thread_start_attaches_script_run_ctx(rel_path: str, expected_sites: int):
+    """Static guard: EVERY ``th.start()`` in the three UI entrypoints is
+    immediately preceded by ``_attach_script_run_ctx(th)`` — app's API probe
+    (1 site), Arena's bulk judge + local-models probe (2 sites) and Eval
+    Lab's Tier-2 job (1 site). A new bare ``th.start()`` fails this guard."""
+    src = (BASE_DIR / rel_path).read_text(encoding="utf-8")
+    starts = re.findall(r"\bth\.start\(\)", src)
+    attached = re.findall(r"_attach_script_run_ctx\(\s*th\s*\)\s*\n\s*th\.start\(\)", src)
+    assert len(starts) == expected_sites, rel_path
+    assert len(attached) == expected_sites, rel_path
