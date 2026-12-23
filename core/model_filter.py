@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -142,8 +143,31 @@ class FilterVerdict:
     matched: str = ""
 
 
-# --- Config loading (externalized data, mtime-memoized, graceful fallback) ---------
-_FILTER_CONFIG_CACHE: dict[str, Any] = {"stamp": "INIT", "data": {}}
+# --- Config loading (externalized data, path-aware mtime-memoized, graceful fallback) ---
+# Path-aware memo (cold-start hardening, 2026-12-23): the cache used to be a SINGLE
+# slot ({"stamp", "data"}), so loading an alternate ``config_path`` (tests, per-
+# deployment rule overrides) clobbered the default ``assets/chat_model_filter.json``
+# entry and every subsequent default load re-read (and re-warned) from disk. The
+# cache is now a dict keyed by ``(os.fspath(resolved_path), st_mtime_ns)`` — each
+# canonical path memoizes INDEPENDENTLY, and an mtime bump on one file invalidates
+# only THAT file's entry. Bounded FIFO (at most ``_FILTER_CONFIG_CACHE_MAX`` entries)
+# so a pathological caller cycling thousands of paths cannot grow it without bound.
+_FILTER_CONFIG_CACHE: dict[tuple[str, Any], dict] = {}
+_FILTER_CONFIG_CACHE_MAX = 8
+
+
+def _filter_cache_key(p: Path) -> tuple[str, Any]:
+    """Canonical ``(resolved path string, st_mtime_ns)`` memo key.
+
+    ``resolve()`` makes the key path-aware in the strong sense (``models/../assets/...``
+    and symlinks collapse onto one entry); a missing/unstat-able file memoizes under
+    ``mtime=None`` so the emergency-fallback path stays memoized too (convention #10).
+    """
+    resolved = os.fspath(Path(p).resolve())
+    try:
+        return (resolved, Path(p).stat().st_mtime_ns)
+    except OSError:
+        return (resolved, None)
 
 _REQUIRED_LIST_KEYS = (
     "keep_name_patterns",
@@ -187,31 +211,45 @@ def _sanitize(raw: dict) -> dict | None:
 def load_filter_config(path: str | Path = FILTER_FILE) -> dict:
     """Load + validate the external filter rules; mtime-memoized (convention #8).
 
+    The memo is PATH-AWARE (2026-12-23): keyed by ``(resolved path, st_mtime_ns)``,
+    so an alternate ``config_path`` never evicts/clobbers the default catalog's
+    entry and repeated loads of EITHER path stay O(1) object-identity hits.
+
     Missing/corrupt file -> warning + minimal emergency fallback (deep copy),
     so the filter keeps working with its core rules instead of crashing the UI.
     """
     p = Path(path)
+    key = _filter_cache_key(p)
+    cached = _FILTER_CONFIG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    # One live generation per path: an mtime bump must not leave the OLD entry
+    # in the memo forever (it would only ever be reclaimed by FIFO eviction —
+    # and could even evict a MORE useful entry before its own stale sibling).
+    for stale in [k for k in _FILTER_CONFIG_CACHE if k[0] == key[0]]:
+        del _FILTER_CONFIG_CACHE[stale]
     try:
-        stamp = p.stat().st_mtime
-    except OSError:
-        stamp = None
-    if _FILTER_CONFIG_CACHE["stamp"] != stamp:
-        try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            logger.warning("Chat filter asset not found (%s); using minimal fallback rules.", p)
-            _FILTER_CONFIG_CACHE.update({"stamp": stamp, "data": json.loads(json.dumps(_FALLBACK_FILTER))})
-            return _FILTER_CONFIG_CACHE["data"]
-        except (OSError, ValueError) as exc:
-            logger.warning("Corrupt chat filter asset (%s): %s; using minimal fallback rules.", p, exc)
-            _FILTER_CONFIG_CACHE.update({"stamp": stamp, "data": json.loads(json.dumps(_FALLBACK_FILTER))})
-            return _FILTER_CONFIG_CACHE["data"]
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        logger.warning("Chat filter asset not found (%s); using minimal fallback rules.", p)
+        data = json.loads(json.dumps(_FALLBACK_FILTER))
+    except (OSError, ValueError) as exc:
+        logger.warning("Corrupt chat filter asset (%s): %s; using minimal fallback rules.", p, exc)
+        data = json.loads(json.dumps(_FALLBACK_FILTER))
+    else:
         clean = _sanitize(raw) if isinstance(raw, dict) else None
         if clean is None:
             logger.warning("Chat filter asset %s is not a JSON object; using minimal fallback.", p)
             clean = json.loads(json.dumps(_FALLBACK_FILTER))
-        _FILTER_CONFIG_CACHE.update({"stamp": stamp, "data": clean})
-    return _FILTER_CONFIG_CACHE["data"]
+        data = clean
+    # Bounded FIFO eviction: in practice the process touches 1-2 paths (the default
+    # catalog + at most one override); the cap only guards against pathological churn
+    # (stale generations of the same path are already dropped above, so the entry
+    # count tracks DISTINCT paths, not reloads).
+    while len(_FILTER_CONFIG_CACHE) >= _FILTER_CONFIG_CACHE_MAX:
+        _FILTER_CONFIG_CACHE.pop(next(iter(_FILTER_CONFIG_CACHE)), None)
+    _FILTER_CONFIG_CACHE[key] = data
+    return data
 
 
 # --- Name matching (substring / token modes) ----------------------------------------

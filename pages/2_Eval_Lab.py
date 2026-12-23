@@ -59,7 +59,26 @@ from typing import Any, Callable
 # dataframes (cold-start task, 2026-12-23): _render_suite_preview,
 # _render_summary_table and _render_leaderboard_view.
 import streamlit as st
-from openai import OpenAI
+
+# Cold-start pass 3 (2026-12-23): the heavy runtime libraries (``openai``;
+# ``polars``/``pandas`` via the eval modules) and the heavy execution/judge
+# modules (``core.eval_runner`` -> rouge_score + eval_runs, ``core.eval_judge``,
+# ``core.eval_report``, ``core.eval_runs``, ``core.suites`` -> polars) are NOT
+# first-paint dependencies — the cold page import used to pay several seconds
+# for them. They sit behind module-level ``None`` placeholders + the lazy
+# resolver helpers defined right below the first-paint CSS injection; every
+# consuming function resolves first and then reads the materialized global. The
+# placeholders keep each name a monkeypatchable module attribute (the
+# ``setattr(raising=True)`` contract used across the test suite).
+OpenAI = None
+ej = None
+erep = None
+erun = None
+cs = None
+NOT_JUDGED_REASON = None
+GenerationConfig = None
+build_model_meta = None
+run_evaluation = None
 
 # RerunException (2026-12-22 audit, task 2): a BaseException-derived
 # control-flow signal — `except Exception` NEVER catches it. Both synchronous
@@ -108,18 +127,13 @@ try:
     )
 except st.errors.StreamlitAPIException:  # pragma: no cover — legacy Streamlit guard
     pass
-from core import eval_judge as ej
-from core import eval_report as erep
-from core import eval_runs as erun
+# eval_judge / eval_report / eval_runs / suites / eval_runner: LAZY (see the
+# ``None`` placeholders above + the resolver block after the first-paint
+# injection). model_profiler / data_engine / hardware / installer / model_filter
+# / runner stay eager: they are import-light (cold-start passes 1-2 keep them
+# torch/pandas/polars-free — guarded by tests/test_lazy_startup.py).
 from core import model_profiler as mp
-from core import suites as cs
 from core.data_engine import WINNER_BASE, WINNER_GGUF, WINNER_TIE
-from core.eval_runner import (
-    NOT_JUDGED_REASON,
-    GenerationConfig,
-    build_model_meta,
-    run_evaluation,
-)
 from core.hardware import recommended_context_size
 from core.installer import detect_platform, server_binary_name
 # Unified chat-capable filter (ROADMAP Priority-2 modality guard, 2026-12-21):
@@ -149,6 +163,76 @@ logger = logging.getLogger("llm_eval_lab.eval2")
 # exactly one <style> block per run); app.py performs the same injection for
 # its own main-script runs.
 st.markdown(_SIDEBAR_NAV_CSS, unsafe_allow_html=True)
+
+
+# --- Lazy resolvers (cold-start pass 3, 2026-12-23) ---------------------------------
+# Defined AFTER the first-paint CSS injection on purpose: tests/test_first_paint_css.py
+# pins that the injection precedes the page's first ``def``. Each resolver is
+# clobber-safe — a monkeypatched (non-None) module global is returned as-is and
+# never overwritten by the real import (same contract as ``core.judge._use_openai``
+# and ``core.runner._use_*``).
+def _use_openai():
+    """Materialize (once) and return the ``openai.OpenAI`` class."""
+    global OpenAI
+    if OpenAI is None:
+        from openai import OpenAI as _OpenAI
+        OpenAI = _OpenAI
+    return OpenAI
+
+
+def _use_ej():
+    """Materialize (once) and return ``core.eval_judge`` (the ``ej`` alias)."""
+    global ej
+    if ej is None:
+        from core import eval_judge as _m
+        ej = _m
+    return ej
+
+
+def _use_erep():
+    """Materialize (once) and return ``core.eval_report`` (the ``erep`` alias)."""
+    global erep
+    if erep is None:
+        from core import eval_report as _m
+        erep = _m
+    return erep
+
+
+def _use_erun():
+    """Materialize (once) and return ``core.eval_runs`` (the ``erun`` alias)."""
+    global erun
+    if erun is None:
+        from core import eval_runs as _m
+        erun = _m
+    return erun
+
+
+def _use_cs():
+    """Materialize (once) and return ``core.suites`` (the ``cs`` alias; pulls polars)."""
+    global cs
+    if cs is None:
+        from core import suites as _m
+        cs = _m
+    return cs
+
+
+def _use_eval_runner():
+    """Materialize (once) the ``core.eval_runner`` public API into this module's globals.
+
+    ``core.eval_runner`` transitively imports ``rouge_score`` and ``core.eval_runs``
+    (pandas + polars); only the benchmark-execution and question-review flows
+    need ``run_evaluation`` / ``GenerationConfig`` / ``build_model_meta`` /
+    ``NOT_JUDGED_REASON``.
+    """
+    global NOT_JUDGED_REASON, GenerationConfig, build_model_meta, run_evaluation
+    if run_evaluation is None:
+        from core import eval_runner as _m
+        NOT_JUDGED_REASON = _m.NOT_JUDGED_REASON
+        GenerationConfig = _m.GenerationConfig
+        build_model_meta = _m.build_model_meta
+        run_evaluation = _m.run_evaluation
+    return run_evaluation
+
 
 # Tier-1 profiler metrics-row override (2026-12-21 layout/typography fix):
 # the THEME's global judge-card rules (assets/style_state_blue_sky_amber.css)
@@ -383,6 +467,7 @@ def _fallback_judge_source_picker(pfx: str) -> dict:
 
 def _judge_config_from_picker(picker: dict) -> ej.JudgeConfig | None:
     """Map the Arena picker dict onto ``core.eval_judge.JudgeConfig``."""
+    _use_ej()  # lazy: core.eval_judge (openai + polars) loads on first judge-config build
     kind = str(picker.get("kind") or "")
     lang = str(st.session_state.get("judge_lang", "tr") or "tr")
     if kind == ej.JUDGE_SOURCE_CLOUD:
@@ -747,6 +832,7 @@ def _tier2_judge_target(slot: str) -> dict | None:
     the sidebar-configured server URLs plus a model name typed in the card.
     Every option goes through the same ``_create_completion`` path (convention #3).
     """
+    _use_openai()  # lazy: the SDK is only needed to build a Tier-2 judge client
     source = st.radio(
         "Tier-2 judge",
         ["cloud", "local"],
@@ -1971,6 +2057,7 @@ def _prepare_suite(source: str, cfg: dict) -> tuple[list[dict], dict, list[str]]
     degrades to ``items=[]`` + warnings); uploads parse offline via
     ``parse_uploaded_suite`` (+ ``balanced_sample`` for seeded subsampling).
     """
+    _use_cs()  # lazy: core.suites pulls polars; only suite building needs it
     warnings: list[str] = []
     if source == "builtin":
         items = cs.build_default_suite(
@@ -2024,6 +2111,7 @@ def _get_or_prepare_suite(source: str, cfg: dict) -> tuple[list[dict], dict, lis
 
 def _render_suite_config(profile_a: dict | None) -> tuple[str, dict, str]:
     """Dataset & sampling widgets → ``(source, cfg, sig)``. Never builds/loads anything."""
+    _use_cs()  # lazy: core.suites pulls polars
     source = st.radio(
         "Suite Source",
         ["builtin", "hf", "upload"],
@@ -2117,6 +2205,7 @@ def _render_suite_config(profile_a: dict | None) -> tuple[str, dict, str]:
 
 def _render_suite_preview(source: str, cfg: dict, sig: str) -> None:
     """Pre-run suite preview (P1#5) + the prepare button + loader warnings."""
+    _use_cs()  # lazy: core.suites pulls polars
     import polars as pl  # lazy (cold-start task, 2026-12-23)
 
     cached = st.session_state.get("eval2_suite")
@@ -2173,6 +2262,7 @@ def _render_suite_preview(source: str, cfg: dict, sig: str) -> None:
 # --- View 1: Run New Benchmark ----------------------------------------------------------
 def _validate_run_inputs(mode: str, spec_a: dict | None, spec_b: dict | None, server_bin: Path) -> str | None:
     """UI-side fail-fast mirror of ``core.eval_runner._validate_inputs`` (user-friendly text)."""
+    _use_erun()  # lazy: core.eval_runs pulls pandas + polars
     if not str((spec_a or {}).get("value") or "").strip():
         return "Please select Model A."
     if mode == erun.MODE_AB and not str((spec_b or {}).get("value") or "").strip():
@@ -2192,6 +2282,8 @@ def _validate_run_inputs(mode: str, spec_a: dict | None, spec_b: dict | None, se
 
 
 def _render_run_view() -> None:
+    _use_erun()  # lazy: core.eval_runs (pandas + polars)
+    _use_eval_runner()  # lazy: core.eval_runner (rouge_score + eval_runs)
     gguf_files = discover_gguf_models(BASE_DIR / "models")
     server_bin = _server_bin()
     hw = get_hardware_profile()
@@ -2353,6 +2445,7 @@ def _winner_label(report: erep.RunReport, winner: Any) -> str:
 
 def _perf_caption(row: dict, role: str) -> str:
     """One-line perf cells with the explicit ERROR badge (P1#9 — never 0.0 tok/s)."""
+    _use_erep()  # lazy: core.eval_report pulls polars
     parts = []
     for lbl, val in erep.perf_metric_pairs(row, role):
         parts.append(f"**{lbl}:** ❌ `{val}`" if val == erep.ERROR_BADGE else f"**{lbl}:** {val}")
@@ -2360,6 +2453,7 @@ def _perf_caption(row: dict, role: str) -> str:
 
 
 def _render_summary_table(report: erep.RunReport) -> None:
+    _use_erep()  # lazy: core.eval_report pulls polars
     import polars as pl  # lazy (cold-start task, 2026-12-23)
 
     st.markdown("#### 📋 Summary Metrics")
@@ -2393,6 +2487,7 @@ def _render_summary_table(report: erep.RunReport) -> None:
 
 
 def _render_question_row(report: erep.RunReport, row: dict) -> None:
+    _use_eval_runner()  # lazy: NOT_JUDGED_REASON lives in core.eval_runner
     tid = str(row.get("id") or "?")
     score_a, score_b = row.get("score_model_a"), row.get("score_model_b")
     if score_a is None and score_b is None:
@@ -2454,6 +2549,7 @@ def _pagination_label(page_info: dict) -> str:
 
 def _render_question_review(report: erep.RunReport) -> None:
     """Question-level inspection: conditional filters (P1#8) + search/pagination (P1#6)."""
+    _use_erep()  # lazy: core.eval_report pulls polars
     st.markdown("#### 🔎 Question-Level Inspection")
     if not report.rows:
         st.info("No question rows available for this run.")
@@ -2515,6 +2611,7 @@ def _render_question_review(report: erep.RunReport) -> None:
 
 def _render_judge_panel(report: erep.RunReport) -> None:
     """Judge / Re-Judge panel — Arena's source picker reused (cloud + local GGUF/HF/endpoint)."""
+    _use_ej()  # lazy: core.eval_judge (openai + polars)
     st.markdown("#### ⚖️ Judge / Re-Judge")
     ji = report.judge_info if isinstance(report.judge_info, dict) else {}
     if report.is_judged:
@@ -2591,6 +2688,7 @@ def _judge_progress_cb(slot):
 
 def _execute_judge_job() -> None:
     """Run the queued judge job synchronously (stop button visible; P0#3 + convention #5)."""
+    _use_ej()  # lazy: core.eval_judge (openai + polars)
     job = st.session_state.get("eval2_judge_job") or {}
     cfg = job.get("cfg")
     st.markdown(f"#### ⚖️ Judging `{job.get('run_id', '?')}` — `{getattr(cfg, 'source', '?')}` / `{getattr(cfg, 'model', '') or 'default'}`")
@@ -2639,6 +2737,7 @@ def _execute_judge_job() -> None:
 
 def _render_run_report(report: erep.RunReport) -> None:
     """Degraded-safe report rendering (P0#1): every problem becomes a visible note."""
+    _use_erep()  # lazy: core.eval_report pulls polars
     for note in report.degraded:
         st.warning(f"⚠️ {note}")
     st.subheader(f"📈 Evaluation Report: `{report.run_id}`")
@@ -2707,6 +2806,8 @@ def _delete_error_text(target: str, error: BaseException, *, lang: str = "tr") -
 
 
 def _render_results_view() -> None:
+    _use_erun()  # lazy: core.eval_runs (pandas + polars)
+    _use_erep()  # lazy: core.eval_report pulls polars
     # An active judge job executes FIRST so its Stop button is on screen during the call.
     if st.session_state["eval2_judging"] and st.session_state.get("eval2_judge_job"):
         _execute_judge_job()
@@ -2789,6 +2890,7 @@ def _render_results_view() -> None:
 
 # --- View 3: Personal Leaderboard & History (Pillar 4) -------------------------------------
 def _render_leaderboard_view() -> None:
+    _use_erun()  # lazy: core.eval_runs (pandas + polars)
     import polars as pl  # lazy (cold-start task, 2026-12-23)
 
     st.markdown("### 🏆 Cross-Run Personal Leaderboard & History")

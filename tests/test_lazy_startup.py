@@ -341,3 +341,108 @@ def test_ensure_torch_dll_path_locates_torch_without_importing_it():
     )
     assert proc.returncode == 0, f"DLL-path probe failed:\n{proc.stderr}"
     assert "TORCH: False" in proc.stdout, f"_ensure_torch_dll_path imported torch:\n{proc.stdout}\n{proc.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-23 cold-start pass 3 (pages): the page-level lazy-import contract.
+#
+# ``pages/1_Arena.py`` and ``pages/2_Eval_Lab.py`` used to pull ``openai`` (and,
+# via ``core.eval_judge`` / ``core.eval_report`` / ``core.eval_runs`` /
+# ``core.eval_runner`` / ``core.suites``, ``polars`` + ``pandas`` +
+# ``rouge_score``) into ``sys.modules`` on a bare page import — seconds of
+# cold-start cost the first paint never touches. Pass 3 moved them behind
+# module-level ``None`` placeholders + clobber-safe resolvers (``_use_openai()``,
+# ``_use_ej()``, ``_use_erep()``, ``_use_erun()``, ``_use_cs()``,
+# ``_use_eval_runner()``); the placeholders keep every name a monkeypatchable
+# module attribute (the ``setattr(raising=True)`` contract). Each probe runs in
+# a FRESH subprocess for the same reason as the module-top ``import app`` probe.
+# ---------------------------------------------------------------------------
+
+_PAGE_IMPORT_SNIPPET = (
+    "import importlib.util, sys\n"
+    "spec = importlib.util.spec_from_file_location('page_under_probe', sys.argv[1])\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "sys.modules['page_under_probe'] = mod\n"
+    "spec.loader.exec_module(mod)\n"
+)
+
+
+def _run_page_probe(rel: str, tail: str) -> subprocess.CompletedProcess:
+    """Import ``rel`` (a page file) in a fresh interpreter and run ``tail`` after it."""
+    code = "import sys\n" + _PAGE_IMPORT_SNIPPET + tail
+    env = {
+        **os.environ,
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+    }
+    return subprocess.run(
+        [sys.executable, "-c", code, str(BASE_DIR / rel)],
+        capture_output=True,
+        text=True,
+        cwd=str(BASE_DIR),  # `python -c` puts the cwd on sys.path -> app/core resolve
+        timeout=_TIMEOUT_S,
+        env=env,
+    )
+
+
+@pytest.mark.parametrize("rel", ["pages/1_Arena.py", "pages/2_Eval_Lab.py"])
+def test_page_cold_import_does_not_eagerly_import_heavy_ml_libraries(rel: str):
+    """THE pass-3 page guard: a cold import of either page stays
+    torch/transformers/openai-free.
+
+    If this fails, someone re-added a top-level heavy import to a page (or to a
+    core module in a page's chain) — cold page startup regresses by seconds.
+    Use the page-level resolvers (``_use_openai()`` etc.) or a function-local
+    import instead. (``rouge_score`` still rides in via ``core.judge`` ->
+    ``core.metrics``; that core-module deferral is a separate follow-up and is
+    deliberately NOT part of this guard.)
+    """
+    leaked = sorted(m for m in ("torch", "transformers", "openai"))
+    proc = _run_page_probe(
+        rel,
+        "leaked = sorted(m for m in " + repr(leaked) + " if m in sys.modules)\n"
+        "print('RESULT:' + ('LEAKED ' + ','.join(leaked) if leaked else 'CLEAN'))\n",
+    )
+    assert proc.returncode == 0, f"`import {rel}` failed:\n{proc.stderr}"
+    assert "RESULT:CLEAN" in proc.stdout, (
+        f"{rel} eagerly imported a heavy library into sys.modules "
+        f"(cold-start regression): {proc.stdout!r}\n{proc.stderr}"
+    )
+
+
+@pytest.mark.parametrize(("rel", "attrs"), [
+    ("pages/1_Arena.py", ["OpenAI"]),
+    ("pages/2_Eval_Lab.py", [
+        "OpenAI", "ej", "erep", "erun", "cs",
+        "NOT_JUDGED_REASON", "GenerationConfig", "build_model_meta", "run_evaluation",
+    ]),
+])
+def test_pages_keep_lazy_placeholders_and_clobber_safe_resolvers(rel: str, attrs: list[str]):
+    """Compatibility contract for the pass-3 lazy refactor.
+
+    * Every deferred name EXISTS as a module attribute and starts as ``None``
+      (``monkeypatch.setattr(page, "OpenAI", fake)`` with ``raising=True`` and
+      the resolvers' clobber-safety both depend on the attribute existing);
+    * ``_use_openai()`` returns a patched (non-None) global AS-IS instead of
+      clobbering it with the real import — the same contract
+      ``tests/test_lazy_startup.py::test_judge_keeps_patchable_openai_attribute``
+      pins for ``core.judge``;
+    * resolving nothing at import time keeps ``openai`` out of ``sys.modules``.
+    """
+    proc = _run_page_probe(
+        rel,
+        f"missing = [a for a in {attrs!r} if not hasattr(mod, a) or getattr(mod, a) is not None]\n"
+        "print('MISSING:', missing)\n"
+        "print('OPENAI_LOADED_AT_IMPORT:', 'openai' in sys.modules)\n"
+        "sentinel = object()\n"
+        "mod.OpenAI = sentinel\n"
+        "assert mod._use_openai() is sentinel, '_use_openai() clobbered a patched global'\n"
+        "print('OPENAI_LOADED_AFTER_PATCHED_RESOLVE:', 'openai' in sys.modules)\n",
+    )
+    assert proc.returncode == 0, f"placeholder probe for {rel} failed:\n{proc.stderr}"
+    out = proc.stdout
+    assert "MISSING: []" in out, f"{rel} lost/uninitialized lazy placeholders:\n{out}\n{proc.stderr}"
+    assert "OPENAI_LOADED_AT_IMPORT: False" in out, f"{rel} imported openai eagerly:\n{out}"
+    assert "OPENAI_LOADED_AFTER_PATCHED_RESOLVE: False" in out, (
+        f"{rel}._use_openai() imported openai despite a patched global:\n{out}"
+    )

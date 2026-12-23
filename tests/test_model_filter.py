@@ -775,3 +775,49 @@ def test_app_model_selector_hf_keeps_chat_typed_repo(tmp_path):
     assert at.session_state["selector_spec"] == {
         "type": "hf", "value": "mock-org/mock-chat-model", "label": "mock-org/mock-chat-model",
     }
+
+
+# --- Path-aware memoization (cold-start hardening, 2026-12-23) --------------------
+
+def test_load_filter_config_caches_custom_and_default_paths_independently(tmp_path):
+    """``_FILTER_CONFIG_CACHE`` is keyed by ``(resolved path, st_mtime_ns)``.
+
+    The old single-slot cache ({"stamp", "data"}) meant loading an alternate
+    ``config_path`` CLOBBERED the default ``assets/chat_model_filter.json``
+    entry — every subsequent default load re-read (and re-warned) from disk,
+    and alternating the two paths thrashed forever. This offline test pins the
+    fix: both entries coexist, each reload is an O(1) object-identity hit, and
+    an mtime bump on ONE file invalidates only that file's entry.
+    """
+    custom = tmp_path / "custom_filter.json"
+    doc = json.loads(mf.FILTER_FILE.read_text(encoding="utf-8"))
+    doc["version"] = 99
+    custom.write_text(json.dumps(doc), encoding="utf-8")
+
+    # Hermetic start: the memo is module-global and earlier tests in this module
+    # legitimately churn it (tmp_path rule files, missing/corrupt assets) — clear
+    # it so THIS test's identity assertions cannot be perturbed by eviction.
+    mf._FILTER_CONFIG_CACHE.clear()
+
+    default_cfg = mf.load_filter_config()      # default catalog first...
+    custom_cfg = mf.load_filter_config(custom)  # ...then the override
+    assert custom_cfg["version"] == 99
+    assert default_cfg["version"] != 99         # the default catalog survived untouched
+
+    # Both entries coexist, keyed by (os.fspath(resolved path), st_mtime_ns).
+    keys = set(mf._FILTER_CONFIG_CACHE)
+    assert all(isinstance(k, tuple) and len(k) == 2 for k in keys), f"bad cache keys: {keys!r}"
+    assert (os.fspath(mf.FILTER_FILE.resolve()), mf.FILTER_FILE.stat().st_mtime_ns) in keys
+    assert (os.fspath(custom.resolve()), custom.stat().st_mtime_ns) in keys
+
+    # Reloading EITHER path is a memo hit returning the SAME object — no clobbering.
+    assert mf.load_filter_config() is default_cfg
+    assert mf.load_filter_config(custom) is custom_cfg
+
+    # An mtime bump on the custom file invalidates ONLY its entry (st_mtime_ns key).
+    stt = custom.stat()
+    os.utime(custom, ns=(stt.st_atime_ns, stt.st_mtime_ns + 20_000_000))  # +20 ms
+    reloaded = mf.load_filter_config(custom)
+    assert reloaded is not custom_cfg           # stale entry dropped, re-read from disk
+    assert reloaded["version"] == 99
+    assert mf.load_filter_config() is default_cfg  # the default entry was never touched

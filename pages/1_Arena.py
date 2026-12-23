@@ -21,7 +21,15 @@ from pathlib import Path
 import zlib
 import streamlit as st
 import core.analysis as AN
-from openai import OpenAI
+
+# Cold-start pass 3 (2026-12-23): the ``openai`` SDK is NOT a first-paint
+# dependency — only the manual/bulk cloud-judge path constructs a client, and
+# even then ``core.judge`` resolves its own lazy binding. Module-level ``None``
+# placeholder + ``_use_openai()`` resolver (defined below the first-paint CSS
+# injection, next to the other page-level resolvers) keep this name a
+# monkeypatchable module attribute (``setattr`` contract) while a bare
+# ``import`` of the page never pulls the SDK into ``sys.modules``.
+OpenAI = None
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 if str(BASE_DIR) not in sys.path:
@@ -128,6 +136,23 @@ from core.runner import (
 st.markdown(_SIDEBAR_NAV_CSS, unsafe_allow_html=True)
 
 
+# --- Lazy resolvers (cold-start pass 3, 2026-12-23) ---------------------------------
+# Defined AFTER the first-paint CSS injection on purpose: tests/test_first_paint_css.py
+# pins that the injection precedes the page's first ``def``. Each resolver is
+# clobber-safe — a monkeypatched (non-None) module global is returned as-is and
+# never overwritten by a real import (same contract as ``core.judge._use_openai``).
+def _use_openai():
+    """Materialize (once) and return the ``openai.OpenAI`` class.
+
+    Lazy by design: ``import openai`` costs ~0.5-1 s and the Arena page only
+    needs it inside ``_judge_entry``'s cloud-OpenAI branch. Keeps the cold page
+    import free of the SDK (guarded by tests/test_lazy_startup.py).
+    """
+    global OpenAI
+    if OpenAI is None:
+        from openai import OpenAI as _OpenAI
+        OpenAI = _OpenAI
+    return OpenAI
 
 
 ARENA_DIR = BASE_DIR / "runs" / "arena"
@@ -851,6 +876,7 @@ def _judge_entry(
             judge_model if judge_model is not None
             else str(st.session_state["judge_model"])
         )
+        _use_openai()  # lazy: the SDK is only needed on this cloud-judge branch
         client = OpenAI(
             api_key=_api_key.strip(), timeout=120.0, max_retries=1
         )
