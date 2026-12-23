@@ -47,7 +47,7 @@ from app import (
 try:
     from streamlit.runtime.scriptrunner_utils.exceptions import RerunException
 except ImportError:  # pragma: no cover — legacy Streamlit module layout
-    from streamlit.runtime.scriptrunner.exceptions import RerunException
+    from streamlit.runtime.scriptrunner.exceptions import RerunException  # type: ignore[import-not-found]
 from core.hardware import recommended_context_size
 from core.installer import detect_platform, server_binary_name
 # Unified chat-capable filter (ROADMAP Priority-2 modality guard, 2026-12-21):

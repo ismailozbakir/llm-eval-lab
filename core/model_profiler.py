@@ -31,7 +31,9 @@ Hugging Face datasets via a 2-tier hybrid design (TASK_SPEC §1 Pillar 2):
 Robustness rules (project conventions #7/#8): the taxonomy is externalized data —
 never hardcode these tables in .py files; a missing/corrupt taxonomy or profile
 cache degrades gracefully (warning log + minimal emergency fallback), and network
-calls are strictly opt-in (``allow_network=True``) and never raise. Heavy
+calls are strictly opt-in (``allow_network=True``), retry occasional transient TCP
+resets (WinError 10054 / "Connection aborted.") a bounded number of times, and
+never raise. Heavy
 dependencies (``core.runner`` → torch/transformers, ``huggingface_hub``,
 ``openai``, ``requests``) are lazy-imported inside functions so this module stays
 fast to import and offline-safe by default.
@@ -39,12 +41,15 @@ fast to import and offline-safe by default.
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import logging
 import os
 import re
 import tempfile
 import threading
+import time
+import urllib.error
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -98,6 +103,18 @@ HF_API_MODELS_URL = "https://huggingface.co/api/models"
 # Deliberately short: repo discovery is a best-effort enrichment INSIDE Tier-1 /
 # Tier-2, so a slow or dead Hub must never stall the caller (convention #8).
 HF_API_TIMEOUT_SEC = 8.0
+# Transient network resets (2026-12-23): Windows occasionally drops an established
+# huggingface.co connection mid-flight — WinError 10054 (WSAECONNRESET, "Varolan bir
+# bağlantı ... zorla kapatıldı" / "Connection aborted.") — and these are OCCASIONAL,
+# not fatal. Both Hub fetch primitives (_hf_api_json / fetch_readme_text) therefore
+# retry a bounded number of times with a short linear backoff before degrading to
+# None (convention #8). Deterministic failures (HTTP status, bad JSON) are NOT
+# retried — a 404 stays a 404 no matter how many times you ask.
+HF_HTTP_MAX_ATTEMPTS = 3          # 1 initial try + 2 retries
+HF_HTTP_RETRY_BACKOFF_SEC = 0.35  # sleep = backoff * attempt (0.35s, then 0.70s)
+# Errnos treated as an occasional socket reset: 10054 = WSAECONNRESET (Windows);
+# ECONNRESET is the same fault on POSIX (104 on Linux/macOS).
+_TRANSIENT_ERRNOS = frozenset({10054, errno.ECONNRESET})
 HF_SEARCH_LIMIT = 5
 # Below this stem length a Hub search only produces noise (every repo "matches").
 HF_SEARCH_MIN_STEM_LEN = 4
@@ -376,7 +393,14 @@ def fetch_hf_metadata(repo_id: str, *, hf_token: str | None = None) -> dict | No
 
 
 def fetch_readme_text(repo_id: str, *, hf_token: str | None = None) -> str | None:
-    """Resolve README.md text: local HF cache snapshot first (offline), then network."""
+    """Resolve README.md text: local HF cache snapshot first (offline), then network.
+
+    Transient-reset retries (2026-12-23): the network leg retries occasional TCP
+    resets (WinError 10054 / "Connection aborted.") up to ``HF_HTTP_MAX_ATTEMPTS``
+    total attempts with the same short linear backoff as ``_hf_api_json`` — see
+    ``_is_transient_network_error`` for what counts as transient. Like before, it
+    never raises: ``None`` when every attempt fails (or the repo has no README).
+    """
     s = str(repo_id or "").strip()
     snap = _hf_snapshot_dir(s)
     if snap is not None:
@@ -392,18 +416,34 @@ def fetch_readme_text(repo_id: str, *, hf_token: str | None = None) -> str | Non
         import requests
         from huggingface_hub import hf_hub_url
 
+        url = hf_hub_url(s, "README.md", repo_type="model")
         headers: dict[str, str] = {}
         tok = (hf_token or os.getenv("HF_TOKEN") or "").strip()
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
-        resp = requests.get(hf_hub_url(s, "README.md", repo_type="model"), headers=headers, timeout=15)
-        if resp.status_code == 200 and resp.text.strip():
-            return resp.text
-        logger.warning("README fetch for %s returned HTTP %s", s, resp.status_code)
-        return None
-    except Exception as exc:
+    except Exception as exc:  # import/URL setup has nothing to retry
         logger.warning("README fetch failed for %s: %s", s, exc)
         return None
+
+    for attempt in range(1, HF_HTTP_MAX_ATTEMPTS + 1):
+        try:
+            resp = requests.get(url, headers=headers, timeout=15)
+            if resp.status_code == 200 and resp.text.strip():
+                return resp.text
+            logger.warning("README fetch for %s returned HTTP %s", s, resp.status_code)
+            return None
+        except Exception as exc:
+            if attempt < HF_HTTP_MAX_ATTEMPTS and _is_transient_network_error(exc):
+                logger.warning(
+                    "README fetch for %s: transient %s, retry %d/%d in %.2fs",
+                    s, type(exc).__name__, attempt, HF_HTTP_MAX_ATTEMPTS - 1,
+                    HF_HTTP_RETRY_BACKOFF_SEC * attempt,
+                )
+                time.sleep(HF_HTTP_RETRY_BACKOFF_SEC * attempt)
+                continue
+            logger.warning("README fetch failed for %s: %s", s, exc)
+            return None
+    return None  # pragma: no cover — the loop returns on every path inside the try
 
 
 # --- Hugging Face repo discovery for local GGUF files -----------------------------------------
@@ -621,6 +661,36 @@ def _repo_id_from_gguf_header(gguf_path: Any) -> str:
     return ""
 
 
+def _is_transient_network_error(exc: BaseException, _depth: int = 0) -> bool:
+    """True when ``exc`` is an OCCASIONAL network fault worth one more try.
+
+    Transient per the Hub-fetch contract: the built-in ``ConnectionError`` family
+    (``ConnectionResetError`` / ``ConnectionAbortedError`` / ...), ``TimeoutError``
+    (``socket.timeout`` is an alias of it since py3.10), ``urllib.error.URLError``,
+    or an ``OSError`` carrying errno 10054 (WSAECONNRESET) / ``ECONNRESET``.
+
+    The unwrapping matters on Windows + requests: the live fault
+    ``ConnectionError: ('Connection aborted.', ConnectionResetError(10054, ...))``
+    is ``requests.exceptions.ConnectionError`` — an ``OSError`` but NOT a built-in
+    ``ConnectionError`` subclass — which merely CARRIES the raw socket fault in its
+    ``args`` / ``__cause__`` / ``__context__`` (or, urllib3-style, in its ``.error``
+    attribute). Walking that chain depth-capped classifies the wrapper by what it
+    wraps; anything unrecognized is NOT transient (no pointless retries).
+    """
+    if _depth > 4:
+        return False
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in _TRANSIENT_ERRNOS:
+        return True
+    for nested in (exc.__cause__, exc.__context__, getattr(exc, "error", None), *exc.args):
+        if isinstance(nested, BaseException) and _is_transient_network_error(nested, _depth + 1):
+            return True
+    return False
+
+
 def _hf_api_json(
     url: str,
     *,
@@ -634,6 +704,12 @@ def _hf_api_json(
     in tests): carries the project's dynamic ``llm-eval-lab/<version>`` User-Agent
     and an optional bearer token, and turns offline / timeout / HTTP / JSON errors
     into a logged ``None`` — callers degrade instead of raising (convention #8).
+
+    Transient-reset retries (2026-12-23): an occasional TCP reset (WinError 10054 /
+    "Connection aborted.") is retried up to ``HF_HTTP_MAX_ATTEMPTS - 1`` extra times
+    with a short linear backoff (``HF_HTTP_RETRY_BACKOFF_SEC * attempt``) — see
+    ``_is_transient_network_error`` for what counts as transient. Deterministic
+    failures (HTTP status, bad JSON) are never retried.
     """
     try:
         import requests
@@ -644,14 +720,29 @@ def _hf_api_json(
         tok = str(hf_token or os.getenv("HF_TOKEN") or "").strip()
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
-        resp = requests.get(url, params=params, headers=headers, timeout=timeout)
-        if getattr(resp, "status_code", None) != 200:
-            logger.warning("HF API %s returned HTTP %s", url, getattr(resp, "status_code", "?"))
-            return None
-        return resp.json()
-    except Exception as exc:
+    except Exception as exc:  # import/header setup has nothing to retry
         logger.warning("HF API call failed (%s): %s: %s", url, type(exc).__name__, exc)
         return None
+
+    for attempt in range(1, HF_HTTP_MAX_ATTEMPTS + 1):
+        try:
+            resp = requests.get(url, params=params, headers=headers, timeout=timeout)
+            if getattr(resp, "status_code", None) != 200:
+                logger.warning("HF API %s returned HTTP %s", url, getattr(resp, "status_code", "?"))
+                return None
+            return resp.json()
+        except Exception as exc:
+            if attempt < HF_HTTP_MAX_ATTEMPTS and _is_transient_network_error(exc):
+                logger.warning(
+                    "HF API %s: transient %s, retry %d/%d in %.2fs",
+                    url, type(exc).__name__, attempt, HF_HTTP_MAX_ATTEMPTS - 1,
+                    HF_HTTP_RETRY_BACKOFF_SEC * attempt,
+                )
+                time.sleep(HF_HTTP_RETRY_BACKOFF_SEC * attempt)
+                continue
+            logger.warning("HF API call failed (%s): %s: %s", url, type(exc).__name__, exc)
+            return None
+    return None  # pragma: no cover — the loop returns on every path inside the try
 
 
 def _hf_int(value: Any) -> int:

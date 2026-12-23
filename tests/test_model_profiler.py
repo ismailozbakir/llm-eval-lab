@@ -8,10 +8,12 @@ real ``assets/model_taxonomy.json`` is exercised as a read-only integration chec
 """
 from __future__ import annotations
 
+import errno
 import json
 import struct
 import sys
 import types
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1538,3 +1540,186 @@ def test_profile_model_local_gguf_hub_discovery_is_opt_in(cache_path, monkeypatc
     assert p["hf_languages"] == []
     assert p["evidence_sources"] == ["name"]  # name-only, like every other offline GGUF
     assert list(mp.load_profile_cache(cache_path)) == [_GGUF_NAME]
+
+
+# --- Transient network resets: bounded retries in the two Hub fetch primitives (2026-12-23) ----------
+# Windows drops occasional TCP resets against huggingface.co mid-flight (WinError 10054,
+# "Varolan bir bağlantı uzaktaki bir ana bilgisayar tarafından zorla kapatıldı" = "Connection
+# aborted."). The raw fault surfaces WRAPPED by requests — requests.exceptions.ConnectionError is
+# an OSError but NOT a built-in ConnectionError — so ``_is_transient_network_error`` must unwrap
+# the args/__cause__/__context__/.error chain. Both primitives (_hf_api_json / fetch_readme_text)
+# retry a bounded number of times (HF_HTTP_MAX_ATTEMPTS total, backoff HF_HTTP_RETRY_BACKOFF_SEC *
+# attempt) and still degrade to None — convention #8. OFFLINE and hermetic: requests.get is
+# monkeypatched, time.sleep is recorded (never really waits), and no socket is opened.
+
+
+def _win_conn_reset_10054() -> ConnectionResetError:
+    """The exact live fault: ConnectionResetError(10054) with the Turkish Windows message."""
+    return ConnectionResetError(
+        10054,
+        "Varolan bir bağlantı uzaktaki bir ana bilgisayar tarafından zorla kapatıldı",
+        None,
+        10054,
+        None,
+    )
+
+
+def _wrapped_like_requests(reset: Exception) -> Exception:
+    """Re-create the captured terminal line structurally: requests re-raises the raw socket
+    fault as its own ConnectionError wrapping urllib3's ProtocolError, so str() is exactly
+    ``('Connection aborted.', ConnectionResetError(10054, ...))`` and the fault sits in args."""
+    import requests
+    from urllib3.exceptions import ProtocolError
+
+    return requests.exceptions.ConnectionError(ProtocolError("Connection aborted.", reset))
+
+
+def _http_response(status_code: int = 200, payload=None, text: str = "") -> SimpleNamespace:
+    return SimpleNamespace(status_code=status_code, json=lambda: payload, text=text)
+
+
+def _record_sleeps(monkeypatch) -> list[float]:
+    """Record backoff sleeps instead of really waiting (fast + deterministic suite)."""
+    delays: list[float] = []
+    monkeypatch.setattr(mp.time, "sleep", delays.append)
+    return delays
+
+
+def test_is_transient_network_error_classification():
+    """The classifier: resets / timeouts / URLErrors / errno-10054 — INCLUDING wrapped faults."""
+    reset = _win_conn_reset_10054()
+    assert mp._is_transient_network_error(reset)                       # built-in ConnectionResetError
+    assert mp._is_transient_network_error(TimeoutError("read timed out"))  # py3.10: socket.timeout
+    assert mp._is_transient_network_error(urllib.error.URLError(reset))
+    assert mp._is_transient_network_error(OSError(10054, "WSAECONNRESET"))  # raw, untyped errno
+    assert mp._is_transient_network_error(_wrapped_like_requests(reset))    # the live wrapper form
+    # deterministic faults are NOT transient: no point burning retries on them
+    assert not mp._is_transient_network_error(OSError(errno.ENOSPC, "disk full"))
+    assert not mp._is_transient_network_error(ValueError("Expecting value: line 1 column 1"))
+    assert not mp._is_transient_network_error(Exception("boom"))
+
+
+def test_hf_api_json_retries_transient_reset_then_succeeds(monkeypatch):
+    """Recovery: attempt #1 raises ConnectionResetError(10054) -> attempt #2 parses the JSON."""
+    import requests
+
+    delays = _record_sleeps(monkeypatch)
+    calls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            raise _win_conn_reset_10054()
+        return _http_response(payload={"id": "org/repo", "tags": ["code-generation"]})
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    out = mp._hf_api_json(f"{mp.HF_API_MODELS_URL}/org/repo", params={"expand[]": "siblings"})
+    assert out == {"id": "org/repo", "tags": ["code-generation"]}
+    assert calls == [f"{mp.HF_API_MODELS_URL}/org/repo"] * 2  # exactly ONE retry, same URL
+    assert delays == [pytest.approx(mp.HF_HTTP_RETRY_BACKOFF_SEC)]  # 0.35s * attempt(1)
+
+
+def test_hf_api_json_retries_the_wrapped_live_connection_error(monkeypatch):
+    """The captured terminal fault — requests' ConnectionError('Connection aborted.',
+    ConnectionResetError(10054, ...)) — is transient THROUGH what it wraps."""
+    import requests
+
+    delays = _record_sleeps(monkeypatch)
+    calls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            raise _wrapped_like_requests(_win_conn_reset_10054())
+        return _http_response(payload=[{"id": "org/repo"}])
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    assert mp._hf_api_json(mp.HF_API_MODELS_URL, params={"search": "x"}) == [{"id": "org/repo"}]
+    assert len(calls) == 2
+    assert delays == [pytest.approx(mp.HF_HTTP_RETRY_BACKOFF_SEC)]
+
+
+def test_hf_api_json_gives_up_after_max_attempts_and_never_raises(monkeypatch):
+    """Bounded retries: exactly HF_HTTP_MAX_ATTEMPTS tries, 0.35s then 0.70s backoff, then None."""
+    import requests
+
+    delays = _record_sleeps(monkeypatch)
+    calls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        raise ConnectionResetError(10054, "connection aborted by the host", None, 10054, None)
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    assert mp._hf_api_json(mp.HF_API_MODELS_URL) is None  # degrades, never raises (convention #8)
+    assert len(calls) == mp.HF_HTTP_MAX_ATTEMPTS == 3
+    assert delays == [pytest.approx(mp.HF_HTTP_RETRY_BACKOFF_SEC),
+                      pytest.approx(2 * mp.HF_HTTP_RETRY_BACKOFF_SEC)]
+
+
+def test_hf_api_json_does_not_retry_non_transient_errors(monkeypatch):
+    """Deterministic faults burn exactly ONE attempt: an HTTP 500 and a bad JSON body alike."""
+    import requests
+
+    delays = _record_sleeps(monkeypatch)
+    calls: list[str] = []
+
+    def fake_500(url, **kwargs):
+        calls.append(url)
+        return _http_response(status_code=500)
+
+    monkeypatch.setattr(requests, "get", fake_500)
+    assert mp._hf_api_json(mp.HF_API_MODELS_URL) is None
+    assert len(calls) == 1 and delays == []  # a 5xx from the Hub is deterministic: no retry
+
+    class _BadJson:
+        status_code = 200
+        text = "{oops"
+
+        @staticmethod
+        def json():
+            raise ValueError("Expecting value: line 1 column 2 (char 1)")
+
+    monkeypatch.setattr(requests, "get", lambda url, **kw: (calls.append(url), _BadJson())[1])
+    assert mp._hf_api_json(mp.HF_API_MODELS_URL) is None
+    assert len(calls) == 2 and delays == []  # bad JSON is deterministic too: one attempt each
+
+
+def test_fetch_readme_text_retries_transient_reset_then_succeeds(monkeypatch):
+    """README leg: attempt #1 raises ConnectionResetError(10054) -> attempt #2 returns the card."""
+    import requests
+
+    delays = _record_sleeps(monkeypatch)
+    calls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            raise _win_conn_reset_10054()
+        return _http_response(text="# KTS-Bilge-9B-Sohbet-GGUF\n\nTürkçe sohbet asistanı.\n")
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(mp, "_hf_snapshot_dir", lambda repo_id: None)  # skip the offline cache leg
+    out = mp.fetch_readme_text("AlperKTS/KTS-Bilge-9B-Sohbet-GGUF")
+    assert out == "# KTS-Bilge-9B-Sohbet-GGUF\n\nTürkçe sohbet asistanı.\n"
+    assert calls == ["https://huggingface.co/AlperKTS/KTS-Bilge-9B-Sohbet-GGUF/resolve/main/README.md"] * 2
+    assert delays == [pytest.approx(mp.HF_HTTP_RETRY_BACKOFF_SEC)]
+
+
+def test_fetch_readme_text_exhausts_retries_and_returns_none(monkeypatch):
+    """When ALL attempts hit the wrapped live fault, the sentinel stays None (never raises)."""
+    import requests
+
+    delays = _record_sleeps(monkeypatch)
+    calls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        raise _wrapped_like_requests(_win_conn_reset_10054())
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(mp, "_hf_snapshot_dir", lambda repo_id: None)
+    assert mp.fetch_readme_text("org/repo") is None
+    assert len(calls) == mp.HF_HTTP_MAX_ATTEMPTS == 3
+    assert delays == [pytest.approx(mp.HF_HTTP_RETRY_BACKOFF_SEC),
+                      pytest.approx(2 * mp.HF_HTTP_RETRY_BACKOFF_SEC)]

@@ -68,7 +68,7 @@ from openai import OpenAI
 try:
     from streamlit.runtime.scriptrunner_utils.exceptions import RerunException
 except ImportError:  # pragma: no cover — legacy Streamlit module layout
-    from streamlit.runtime.scriptrunner.exceptions import RerunException
+    from streamlit.runtime.scriptrunner.exceptions import RerunException  # type: ignore[import-not-found]
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 if str(BASE_DIR) not in sys.path:
