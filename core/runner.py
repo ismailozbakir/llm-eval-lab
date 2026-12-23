@@ -10,11 +10,14 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import urllib.error
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
+from urllib.parse import urlsplit
 
 
 import torch
@@ -3154,6 +3157,131 @@ def _kw_without_dropped(kw: dict[str, Any], dropped: set[str]) -> dict[str, Any]
     return out
 
 
+# --- Per-endpoint parameter capability cache (2026-12-23 reasoning-endpoint noise task) ------------
+# Reasoning-era OpenAI-compatible endpoints (gpt-6-luna & co.) answer the canonical
+# chat-completions payload with a cascade of HTTP 400s and only accept it once
+#   * ``max_tokens``           -> renamed to ``max_completion_tokens``;
+#   * ``temperature``          -> dropped (the server default of 1 applies);
+#   * ``chat_template_kwargs`` -> stripped from ``extra_body``.
+# Which parameters an endpoint rejects is a STABLE property of the endpoint+model
+# pair, yet the ladder re-learned it on every single call: three extra HTTP 400
+# round-trips PER PROMPT (plus three noisy console lines). The cache below
+# remembers those rejections for the lifetime of the process, so from the second
+# call on, the accepted payload goes out on the FIRST attempt.
+#
+# The cache is deliberately conservative:
+#   * key   = (normalized base URL, model name) — a rule learned from one
+#     server/model is never applied to a different one;
+#   * value = an immutable :class:`EndpointCapabilities`, merged (never
+#     overwritten) under a module-level lock so concurrent batch threads are safe;
+#   * clients exposing no usable ``base_url`` (bare stubs / unit tests) get NO key
+#     and therefore NO caching — their ladder behaves exactly as before.
+
+
+@dataclass(frozen=True)
+class EndpointCapabilities:
+    """Immutable snapshot of the request parameters one (base URL, model) rejects."""
+
+    rejects_chat_template_kwargs: bool = False
+    uses_max_completion_tokens: bool = False
+    rejects_temperature: bool = False
+    rejects_kwargs: frozenset[str] = frozenset()
+
+
+_CAP_CACHE: dict[tuple[str, str], EndpointCapabilities] = {}
+_CAP_CACHE_LOCK = threading.RLock()
+
+
+def _normalize_base_url(client: Any) -> str:
+    """Stable cache-key form of ``client.base_url`` (``""`` when it cannot be known).
+
+    ``http://LocalHost:8080/v1/`` and ``http://localhost:8080/v1`` address the
+    same endpoint, so scheme and host are lower-cased and any trailing slash is
+    dropped; the path stays verbatim (``/v1`` vs. a reverse-proxy prefix is
+    meaningful). A client with no base URL yields ``""``: an unidentified
+    endpoint must never inherit another endpoint's learned rules, so callers
+    switch the cache off for them.
+    """
+    raw = getattr(client, "base_url", None)
+    if raw is None:
+        return ""
+    try:
+        text = str(raw).strip()
+    except Exception:  # pragma: no cover - exotic base_url objects only
+        return ""
+    text = text.rstrip("/")
+    if not text:
+        return ""
+    parts = urlsplit(text)
+    if not parts.scheme or not parts.netloc:
+        return text.lower()
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path}".rstrip("/")
+
+
+def _capability_key(client: Any, model_name: str) -> tuple[str, str] | None:
+    """Cache key for ``client`` + ``model_name``, or ``None`` when unkeyable (no base URL)."""
+    base = _normalize_base_url(client)
+    if not base:
+        return None
+    return (base, str(model_name).strip())
+
+
+def _get_capabilities(key: tuple[str, str] | None) -> EndpointCapabilities:
+    """Snapshot of the parameters already learned for ``key`` (empty when unknown)."""
+    if key is None:
+        return EndpointCapabilities()
+    with _CAP_CACHE_LOCK:
+        return _CAP_CACHE.get(key, EndpointCapabilities())
+
+
+def _remember_rejection(
+    key: tuple[str, str] | None,
+    *,
+    chat_template_kwargs: bool = False,
+    max_completion_tokens: bool = False,
+    temperature: bool = False,
+    kwargs: Iterable[str] = (),
+) -> None:
+    """Merge one learned HTTP 400 adaptation into the cache (thread-safe, monotonic).
+
+    Flags are only ever ADDED — a later call can never un-learn a rejection, so
+    the payload the ladder settles on stays stable for the whole session.
+    """
+    if key is None:
+        return
+    extra = frozenset(kwargs)
+    if not (chat_template_kwargs or max_completion_tokens or temperature or extra):
+        return
+    with _CAP_CACHE_LOCK:
+        cur = _CAP_CACHE.get(key, EndpointCapabilities())
+        _CAP_CACHE[key] = EndpointCapabilities(
+            rejects_chat_template_kwargs=cur.rejects_chat_template_kwargs or chat_template_kwargs,
+            uses_max_completion_tokens=cur.uses_max_completion_tokens or max_completion_tokens,
+            rejects_temperature=cur.rejects_temperature or temperature,
+            rejects_kwargs=cur.rejects_kwargs | extra,
+        )
+
+
+def _new_param_state(caps: EndpointCapabilities) -> dict[str, Any]:
+    """Per-call ladder state, pre-seeded from the capabilities learned so far."""
+    state: dict[str, Any] = {
+        "token_param": "max_completion_tokens" if caps.uses_max_completion_tokens else "max_tokens",
+        "drop_temperature": bool(caps.rejects_temperature),
+        "dropped_kwargs": set(caps.rejects_kwargs),
+    }
+    if caps.rejects_chat_template_kwargs:
+        state["dropped_kwargs"].add("chat_template_kwargs")
+    return state
+
+
+def clear_capability_cache() -> int:
+    """Forget every learned endpoint capability (tests / session reset); returns the count dropped."""
+    with _CAP_CACHE_LOCK:
+        dropped = len(_CAP_CACHE)
+        _CAP_CACHE.clear()
+    return dropped
+
+
 def _create_completion(
     client: OpenAI,
     model_name: str,
@@ -3179,7 +3307,31 @@ def _create_completion(
     # them. One retry ladder therefore covers models that reject BOTH.
     # ``dropped_kwargs`` (2026-12-21 Anthropic task) persists the strict-gateway
     # strips the same way across variants.
-    param_state = {"token_param": "max_tokens", "drop_temperature": False, "dropped_kwargs": set()}
+    #
+    # 2026-12-23: the state is PRE-SEEDED from the per-endpoint capability cache,
+    # so an endpoint+model pair that already answered 400 in an earlier call
+    # sends its accepted payload on the FIRST attempt instead of re-running the
+    # three-step ladder (three wasted round-trips) for every single prompt.
+    cap_key = _capability_key(client, model_name)
+    caps = _get_capabilities(cap_key)
+    if cap_key is not None and (
+        caps.rejects_chat_template_kwargs or caps.uses_max_completion_tokens
+        or caps.rejects_temperature or caps.rejects_kwargs
+    ):
+        logger.debug(
+            "Reusing learned parameter profile for '%s' @ %s (token_param=%s, "
+            "drop_temperature=%s, dropped_kwargs=%s); the first attempt already carries "
+            "the accepted payload.",
+            model_name,
+            cap_key[0],
+            "max_completion_tokens" if caps.uses_max_completion_tokens else "max_tokens",
+            bool(caps.rejects_temperature),
+            sorted(
+                caps.rejects_kwargs
+                | ({"chat_template_kwargs"} if caps.rejects_chat_template_kwargs else set())
+            ),
+        )
+    param_state = _new_param_state(caps)
 
     def _laddered_create(base_kw: dict[str, Any]) -> Any:
         """One completion call plus the one-shot parameter-fix ladders.
@@ -3200,6 +3352,11 @@ def _create_completion(
 
         Anything else (unnamed 4xx, 5xx, auth, ...) is re-raised untouched for
         the OUTER ladder (request-variant / thinking-kwargs fallback) to handle.
+
+        Every adaptation is logged at DEBUG — these are expected, self-healing
+        steps of a normal run, not warnings a user should see on the console —
+        and is recorded in the per-endpoint capability cache, so a later call to
+        the same endpoint+model starts straight from the accepted payload.
         """
         kw = dict(base_kw)
         if param_state["drop_temperature"]:
@@ -3222,18 +3379,20 @@ def _create_completion(
                         param_state["token_param"] = "max_completion_tokens"
                         kw.pop("max_tokens", None)
                         kw["max_completion_tokens"] = max_tokens
-                        logger.warning(
+                        logger.debug(
                             "Server rejects 'max_tokens' (HTTP %s); retrying with 'max_completion_tokens'.",
                             getattr(e, "status_code", None),
                         )
+                        _remember_rejection(cap_key, max_completion_tokens=True)
                     if fix_temp:
                         param_state["drop_temperature"] = True
                         kw.pop("temperature", None)
-                        logger.warning(
+                        logger.debug(
                             "Server rejects explicit 'temperature' (HTTP %s); retrying without it "
                             "so the server default (1) is used.",
                             getattr(e, "status_code", None),
                         )
+                        _remember_rejection(cap_key, temperature=True)
                     continue
                 # Generic strict-gateway strip (2026-12-21 Anthropic task): only
                 # 4xx errors that NAME a strippable kwarg PRESENT in this payload
@@ -3254,10 +3413,15 @@ def _create_completion(
                     raise
                 param_state["dropped_kwargs"] |= present
                 kw = _kw_without_dropped(kw, param_state["dropped_kwargs"])
-                logger.warning(
+                logger.debug(
                     "Server rejects %s (HTTP %s); retrying without it.",
                     ", ".join(f"'{p}'" for p in sorted(present)),
                     getattr(e, "status_code", None),
+                )
+                _remember_rejection(
+                    cap_key,
+                    chat_template_kwargs="chat_template_kwargs" in present,
+                    kwargs=present - {"chat_template_kwargs"},
                 )
 
     if on_chunk is not None:
@@ -3445,10 +3609,15 @@ def _create_completion(
                 break
             status = getattr(e, "status_code", None)
             if status is not None and 400 <= status < 500 and with_think:
-                logger.warning(
+                logger.debug(
                     "Server seems not to support chat_template_kwargs (HTTP %s); retrying without it.",
                     status,
                 )
+                # Teach the cache ONLY when the 400 actually names the kwarg: this
+                # branch also fires for unrelated 4xx errors, and a false rule
+                # would silently strip thinking kwargs from every later prompt.
+                if "chat_template_kwargs" in _rejected_strippable_params(e):
+                    _remember_rejection(cap_key, chat_template_kwargs=True)
                 with_think = False
                 continue
             raise

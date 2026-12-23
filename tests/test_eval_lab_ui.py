@@ -841,12 +841,16 @@ _UNI_MODEL_B = "uni/model-b"
 def _seed_tier2_card(
     cache_file: Path, model_id: str, llm_by_lang: dict[str, dict],
     *, specialty: str = "coding", specialty_label: str = "Coding", confidence: float = 0.9,
+    recommended_datasets: list[dict] | None = None,
 ) -> None:
     """Merge ONE model's Tier-2 profile (Tier-1 stats + cached card) into the cache.
 
     Mirrors ``_seed_tier2_profile``'s shape but MERGES into whatever is already
     cached (so both ``ab`` models keep their own attribution + card) and lets
     the caller override the Tier-1 stat fields (two DIFFERENT profiles).
+    ``recommended_datasets`` lets the caller give the model dataset
+    recommendations — the feed of the Tier-2 merged dataset-recommendations
+    section (2026-12-23); the default keeps the historical empty list.
     """
     latest = next(iter(llm_by_lang))
     profile = {
@@ -854,7 +858,8 @@ def _seed_tier2_card(
         "taxonomy_version": mp.load_taxonomy()["version"],
         "specialty": specialty, "specialty_label": specialty_label, "confidence": confidence,
         "specialty_scores": {specialty: 6.0}, "language_scores": {}, "hf_languages": [],
-        "detected_benchmarks": [], "recommended_datasets": [], "evidence_sources": [],
+        "detected_benchmarks": [], "recommended_datasets": recommended_datasets or [],
+        "evidence_sources": [],
         "llm_analysis": llm_by_lang[latest],
         "llm_analysis_lang": latest,
         "llm_analyses_by_lang": llm_by_lang,
@@ -1074,6 +1079,243 @@ def test_tier2_result_row_below_panel_carries_per_model_expanders(profile_cache_
     i_panel = next((i for i, v in enumerate(md) if v.startswith("#### 🧠 Tier-2")), -1)
     assert min(i_a, i_b, i_panel) >= 0, "card + panel headlines must all render"
     assert i_a < i_panel and i_b < i_panel, "Tier-1 cards must render BEFORE the panel"
+
+
+# --- Tier-2 merged dataset recommendations (2026-12-23) ---------------------------------------
+# Tier-1 has carried the clean combined "📦 Recommended HF datasets — Model Profile
+# Tier 1 (merged)" section since the attribution task. The 2026-12-23 addition
+# gives Tier-2 the SAME grammar below the cached Tier-2 RESULT expanders:
+# "… Model Profile Tier 2 (merged)" in ``ab`` mode, the plain
+# "… Model Profile Tier 2" headline in ``single`` — but merged ONLY from the
+# profiles whose Tier-2 LLM analysis actually ran (:func:`_tier2_recs_of` on the
+# page), so it appears exactly when cached Tier-2 dataset recommendations exist
+# for either or both slots. Hermetic like the rest of this suite: SEEDED
+# Tier-2 profiles, no HF, no judge, no network.
+
+_T2DS_MODEL_A = "t2ds/model-a"
+_T2DS_MODEL_B = "t2ds/model-b"
+
+# Two Tier-2 profiles with a deliberate overlap: ``t2ds/shared/dolly`` is
+# recommended by BOTH models, ``t2ds/coder`` only by A and ``t2ds/chat`` only
+# by B — the same 1-shared / 2-single-owner shape the Tier-1 tests use.
+_T2DS_RECS_A = [
+    {"dataset_id": "t2ds/shared/dolly", "label": "Dolly", "reason": "A wants dolly."},
+    {"dataset_id": "t2ds/coder", "label": "Coder", "reason": "A wants coder."},
+]
+_T2DS_RECS_B = [
+    {"dataset_id": "t2ds/shared/dolly", "label": "Dolly", "reason": "B wants dolly."},
+    {"dataset_id": "t2ds/chat", "label": "Chat", "reason": "B wants chat."},
+]
+
+
+def test_tier2_merged_datasets_section_renders_in_ab_mode(profile_cache_file: Path):
+    """``ab`` + cached Tier-2 results for BOTH models -> the merged Tier-2 section
+    renders with the exact Tier-1 visual grammar: the
+    "Recommended HF datasets — Model Profile Tier 2 (merged)" headline, the
+    "Merged from both profiles above" summary caption and the 🟩 Both models /
+    🔹 Model A only / 🔹 Model B only rows — alongside both per-model Tier-2
+    expanders in the result row.
+    """
+    _seed_tier2_card(profile_cache_file, _T2DS_MODEL_A, {"tr": _TIER2_LLM_TR},
+                     specialty="coding", specialty_label="Coding", confidence=0.82,
+                     recommended_datasets=_T2DS_RECS_A)
+    _seed_tier2_card(profile_cache_file, _T2DS_MODEL_B,
+                     {"tr": {**_TIER2_LLM_TR, "summary": "İkinci model kartının özeti."}},
+                     specialty="turkish", specialty_label="Turkish", confidence=0.61,
+                     recommended_datasets=_T2DS_RECS_B)
+    at = _open_run_view(_T2DS_MODEL_A, mode=erun.MODE_AB, model_b=_T2DS_MODEL_B)
+    assert not at.exception
+    md = [m.value for m in at.markdown]
+    # THE headline: the Tier-2 merged section (the Tier-1 one stays above it).
+    assert any("Recommended HF datasets — Model Profile Tier 2 (merged)" in v for v in md)
+    assert any("Recommended HF datasets — Model Profile Tier 1 (merged)" in v for v in md)
+    caps = [c.value for c in at.caption]
+    # Summary caption — exact Tier-1 grammar (1 shared of 3 distinct, 2 single-owner).
+    assert any("Merged from both profiles above" in c
+               and "recommended by **both**: 1" in c
+               and "**either** model only: 2" in c for c in caps)
+    # Badge rows: the shared pick -> 🟩 Both models; the A-only / B-only picks
+    # stay attributed WITH their rationale.
+    assert any("Both models" in c and "`t2ds/shared/dolly`" in c for c in caps)
+    assert any("Model A only" in c and "`t2ds/coder`" in c and "A wants coder." in c
+               for c in caps)
+    assert any("Model B only" in c and "`t2ds/chat`" in c and "B wants chat." in c
+               for c in caps)
+    # The single-owner rows never claim both.
+    assert not any("Both models" in c and "`t2ds/coder`" in c for c in caps)
+    # Both per-model Tier-2 expanders still render alongside the new section.
+    labels = [e.label for e in at.expander]
+    assert any(f"🧠 Tier-2 LLM model-card analysis — {_T2DS_MODEL_A} (cached)" in l
+               for l in labels)
+    assert any(f"🧠 Tier-2 LLM model-card analysis — {_T2DS_MODEL_B} (cached)" in l
+               for l in labels)
+
+
+def test_tier2_datasets_section_renders_in_single_mode(profile_cache_file: Path):
+    """``single`` + a cached Tier-2 result -> the plain "Recommended HF datasets —
+    Model Profile Tier 2" headline renders cleanly: NO "(merged)" suffix, no
+    bogus "Both models" claim (one profile, no overlap), the dataset IDs with
+    their rationale listed as bullets — while the Tier-1 single-mode list keeps
+    its own historical look.
+    """
+    _seed_tier2_card(profile_cache_file, _T2DS_MODEL_A, {"tr": _TIER2_LLM_TR},
+                     specialty="coding", specialty_label="Coding", confidence=0.82,
+                     recommended_datasets=_T2DS_RECS_A)
+    at = _open_run_view(_T2DS_MODEL_A)  # default: single mode
+    assert not at.exception
+    md = [m.value for m in at.markdown]
+    assert any("Recommended HF datasets — Model Profile Tier 2" in v for v in md)
+    # Single mode never claims a merged / both-models view.
+    assert not any("Model Profile Tier 2 (merged)" in v for v in md)
+    assert not any("Model Profile Tier 1 (merged)" in v for v in md)
+    caps = [c.value for c in at.caption]
+    # The dataset bullets carry id + rationale ...
+    assert any("`t2ds/shared/dolly`" in c and "A wants dolly." in c for c in caps)
+    assert any("`t2ds/coder`" in c and "A wants coder." in c for c in caps)
+    # ... and the Tier-1 single-mode list is untouched above them.
+    assert any("Recommended HF datasets (used by the suite selector below)" in c
+               for c in caps)
+    # The cached Tier-2 card expander renders next to the new section.
+    labels = [e.label for e in at.expander]
+    assert any(f"🧠 Tier-2 LLM model-card analysis — {_T2DS_MODEL_A} (cached)" in l
+               for l in labels)
+
+
+def test_tier2_merged_datasets_section_position_and_slot_reliability(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Position + reliability contract at the unit level (column-aware recorder).
+
+    (1) ``ab`` mode, BOTH slots cached: the Tier-2 merged heading + its merged
+    content render DIRECTLY BELOW the col_res_a/col_res_b result expanders
+    (which themselves sit below the panel) — Tier-1 cards -> Tier-1 merged ->
+    panel -> result expanders -> Tier-2 merged.
+    (2) ONLY Model B cached (Model A stays Tier-1-only): the section STILL
+    renders — tagged "🔹 Model B only" — while A's Tier-1-only datasets never
+    leak into it (a profile without a cached Tier-2 analysis contributes
+    nothing).
+    (3) Model A and Model B point to the SAME model: every dataset is owned by
+    both slots -> 🟩 Both models rows, zero single-owner rows.
+    """
+    page = _load_page_module()
+    spec_a = {"type": "hf", "value": _T2DS_MODEL_A, "label": _T2DS_MODEL_A}
+    spec_b = {"type": "hf", "value": _T2DS_MODEL_B, "label": _T2DS_MODEL_B}
+
+    def _render(rec: _ColumnAwareSt, sa: dict, sb: dict, *, is_ab: bool):
+        monkeypatch.setattr(page, "st", rec)
+        page._render_profiler_section(sa, sb, is_ab=is_ab)
+        return rec
+
+    def _first_idx(events: list, kind: str, needle: str) -> int:
+        return next((i for i, (_c, k, t) in enumerate(events)
+                     if k == kind and needle in t), -1)
+
+    # --- (1) BOTH slots cached -------------------------------------------------
+    _seed_tier2_card(profile_cache_file, _T2DS_MODEL_A, {"tr": _TIER2_LLM_TR},
+                     recommended_datasets=_T2DS_RECS_A)
+    _seed_tier2_card(profile_cache_file, _T2DS_MODEL_B,
+                     {"tr": {**_TIER2_LLM_TR, "summary": "İkinci model kartının özeti."}},
+                     recommended_datasets=_T2DS_RECS_B)
+    rec = _render(_ColumnAwareSt(), spec_a, spec_b, is_ab=True)
+    i_t1 = _first_idx(rec.events, "markdown", "Recommended HF datasets — Model Profile Tier 1 (merged)")
+    i_panel = _first_idx(rec.events, "markdown", "#### 🧠 Tier-2 LLM model-card analysis")
+    i_exp_a = _first_idx(rec.events, "expander", f"🧠 Tier-2 LLM model-card analysis — {_T2DS_MODEL_A} (cached)")
+    i_exp_b = _first_idx(rec.events, "expander", f"🧠 Tier-2 LLM model-card analysis — {_T2DS_MODEL_B} (cached)")
+    i_t2 = _first_idx(rec.events, "markdown", "Recommended HF datasets — Model Profile Tier 2 (merged)")
+    assert -1 not in (i_t1, i_panel, i_exp_a, i_exp_b, i_t2), \
+        f"missing render marker in {rec.events}"
+    assert i_t1 < i_panel < i_exp_a and i_panel < i_exp_b, \
+        "Tier-1 merged -> panel -> result expanders order broke"
+    # THE position contract: the Tier-2 merged section sits BELOW BOTH expanders.
+    assert i_exp_a < i_t2 and i_exp_b < i_t2, \
+        f"the Tier-2 merged section must render directly below the result expanders: {rec.events}"
+    # Its merged content (summary + badges) follows the heading — the Tier-1
+    # block above may not be what is being measured here.
+    after = [t for (_c, k, t) in rec.events[i_t2:] if k == "caption"]
+    assert any("Merged from both profiles above" in t for t in after)
+    assert any("Both models" in t and "`t2ds/shared/dolly`" in t for t in after)
+    assert any("Model A only" in t and "`t2ds/coder`" in t for t in after)
+    assert any("Model B only" in t and "`t2ds/chat`" in t for t in after)
+
+    # --- (2) ONLY Model B cached; Model A stays Tier-1-only ---------------------
+    mp.save_profile_cache({}, profile_cache_file)
+    _seed_tier1_profiles(profile_cache_file, {
+        _T2DS_MODEL_A: {
+            "specialty": "coding", "specialty_label": "Coding", "confidence": 0.82,
+            "specialty_scores": {"coding": 6.0}, "detected_benchmarks": [],
+            "evidence_sources": ["model_id"], "recommended_datasets": _T2DS_RECS_A,
+        },
+    })
+    _seed_tier2_card(profile_cache_file, _T2DS_MODEL_B,
+                     {"tr": {**_TIER2_LLM_TR, "summary": "İkinci model kartının özeti."}},
+                     recommended_datasets=_T2DS_RECS_B)
+    rec2 = _render(_ColumnAwareSt(), spec_a, spec_b, is_ab=True)
+    i_exp_a2 = _first_idx(rec2.events, "expander", f"🧠 Tier-2 LLM model-card analysis — {_T2DS_MODEL_A} (cached)")
+    i_t22 = _first_idx(rec2.events, "markdown", "Recommended HF datasets — Model Profile Tier 2 (merged)")
+    assert i_exp_a2 == -1, "Model A has no Tier-2 analysis -> no card for it"
+    assert i_t22 > -1, "the section must render even when ONLY ONE slot was analyzed"
+    after2 = [t for (_c, k, t) in rec2.events[i_t22:] if k == "caption"]
+    assert any("recommended by **both**: 0" in t for t in after2)  # no overlap without A
+    assert any("Model B only" in t and "`t2ds/shared/dolly`" in t for t in after2)
+    assert any("Model B only" in t and "`t2ds/chat`" in t for t in after2)
+    # A's Tier-1-only datasets NEVER leak into the Tier-2 section ...
+    assert not any("Model A only" in t for t in after2)
+    assert not any("`t2ds/coder`" in t for t in after2)
+    # ... but the Tier-1 merged section above still shows them (unchanged).
+    before_t2 = [t for (_c, k, t) in rec2.events[:i_t22] if k == "caption"]
+    assert any("Model A only" in t and "`t2ds/coder`" in t for t in before_t2)
+
+    # --- (3) A and B point to the SAME model ------------------------------------
+    mp.save_profile_cache({}, profile_cache_file)
+    _seed_tier2_card(profile_cache_file, _T2DS_MODEL_A, {"tr": _TIER2_LLM_TR},
+                     recommended_datasets=_T2DS_RECS_A)
+    rec3 = _render(_ColumnAwareSt(), spec_a, {**spec_b, "value": _T2DS_MODEL_A}, is_ab=True)
+    i_t23 = _first_idx(rec3.events, "markdown", "Recommended HF datasets — Model Profile Tier 2 (merged)")
+    assert i_t23 > -1, "same-model A/B must still render the merged section"
+    after3 = [t for (_c, k, t) in rec3.events[i_t23:] if k == "caption"]
+    assert any("recommended by **both**: 2" in t and "**either** model only: 0" in t
+               for t in after3)
+    assert any("Both models" in t and "`t2ds/shared/dolly`" in t for t in after3)
+    assert any("Both models" in t and "`t2ds/coder`" in t for t in after3)
+    # Same model in both slots -> EVERY dataset is shared; no single-owner rows.
+    assert not any("Model A only" in t or "Model B only" in t for t in after3), \
+        f"same-model merge must have zero single-owner rows: {after3}"
+
+
+def test_tier2_datasets_section_single_mode_dedups_and_gates(profile_cache_file: Path,
+                                                             monkeypatch: pytest.MonkeyPatch):
+    """Unit-level gate + dedup contract for the section helper itself.
+
+    * a profile WITHOUT a cached Tier-2 analysis never resurrects the section
+      (its Tier-1 recs alone keep it away, in BOTH modes);
+    * single mode DEDUPLICATES repeated ``dataset_id``s (first rationale wins)
+      and renders plain bullets — never a "Both models" badge for one profile.
+    """
+    page = _load_page_module()
+    tier1_only = {"model_id": _T2DS_MODEL_A, "tier": 1, "llm_analysis": None,
+                  "recommended_datasets": _T2DS_RECS_A}
+    rec_t1 = _ColumnAwareSt()
+    monkeypatch.setattr(page, "st", rec_t1)
+    page._render_tier2_recs_section(tier1_only, None, is_ab=False)
+    page._render_tier2_recs_section(tier1_only, tier1_only, is_ab=True)
+    assert not any(k == "markdown" and "Recommended HF datasets — Model Profile Tier 2" in t
+                   for _c, k, t in rec_t1.events), \
+        "a Tier-1-only profile must never trigger the Tier-2 section"
+
+    dup = {"model_id": _T2DS_MODEL_A, "tier": 2,
+           "llm_analysis": {"summary": "x"},
+           "recommended_datasets": _T2DS_RECS_A + [dict(_T2DS_RECS_A[0])]}  # dolly twice
+    rec_dup = _ColumnAwareSt()
+    monkeypatch.setattr(page, "st", rec_dup)
+    page._render_tier2_recs_section(dup, None, is_ab=False)
+    md = [t for _c, k, t in rec_dup.events if k == "markdown"]
+    assert any("Recommended HF datasets — Model Profile Tier 2" in t for t in md)
+    caps = [t for _c, k, t in rec_dup.events if k == "caption"]
+    assert sum(1 for t in caps if "`t2ds/shared/dolly`" in t) == 1  # deduped
+    assert sum(1 for t in caps if "`t2ds/coder`" in t) == 1
+    assert any("`t2ds/coder`" in t and "A wants coder." in t for t in caps)
+    assert not any("Both models" in t for t in caps), \
+        "single mode must never claim a both-models overlap"
 
 
 def test_tier2_unified_cancel_mid_run_keeps_model_a_skips_model_b(

@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import logging
 import os
 import re
 import socket
 import sys
+import threading
 import time
 import types
 import urllib.error
@@ -1892,3 +1894,284 @@ def test_start_verified_server_basexception_cleanup_and_per_run_logs(tmp_path, m
     assert len(spawned) == 2
     assert spawned[1].terminated
     assert len(list(tmp_path.glob("llama-server-m-*.log"))) == 2
+
+
+# ==============================================================================================
+# HTTP 400 parameter fallback: QUIET (DEBUG-only) logging + per-endpoint capability cache.
+# Reasoning-era OpenAI-compatible endpoints (gpt-6-luna & co.) reject the canonical payload
+# with a cascade of HTTP 400s. Those adaptations are (a) expected noise -> DEBUG only, never a
+# console print, and (b) stable per endpoint+model -> learned once, reused on the next call.
+# Every test below is fully offline: the endpoint is a fake client, zero real HTTP.
+# ==============================================================================================
+
+MAX_TOKENS_400 = (
+    "Unsupported parameter: 'max_tokens' is not supported with this model. "
+    "Use 'max_completion_tokens' instead."
+)
+TEMPERATURE_400 = (
+    "Unsupported value: 'temperature' does not support 0.0 with this model. "
+    "Only the default (1) value is supported."
+)
+CHAT_TEMPLATE_KWARGS_400 = "Unsupported parameter: 'chat_template_kwargs' is not supported by this endpoint."
+
+# The three fallback messages the ladder emits (one per rejected parameter).
+_FALLBACK_HINT_RE = re.compile(
+    r"retrying with 'max_completion_tokens'|retrying without it", re.IGNORECASE
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_capability_cache():
+    """Keep the process-wide capability cache from leaking across tests (in either direction)."""
+    from core import runner
+
+    runner.clear_capability_cache()
+    yield
+    runner.clear_capability_cache()
+
+
+def _chunk(text: str) -> types.SimpleNamespace:
+    """One streaming delta chunk, shaped exactly like the OpenAI SDK's."""
+    return types.SimpleNamespace(
+        choices=[types.SimpleNamespace(
+            delta=types.SimpleNamespace(content=text, reasoning_content=None),
+            finish_reason=None,
+        )],
+        usage=None,
+    )
+
+
+def _strict_reasoning_client(base_url: str = "http://127.0.0.1:9999/v1"):
+    """Fake OpenAI client that behaves like a reasoning-era endpoint (gpt-6-luna).
+
+    It rejects ONE offender per attempt — exactly like the live endpoint — and answers
+    200 with a non-empty completion once the payload is clean:
+
+      1. ``max_tokens`` present               -> HTTP 400 (rename to max_completion_tokens)
+      2. explicit ``temperature`` present     -> HTTP 400 (drop it, server default 1)
+      3. ``chat_template_kwargs`` extra body  -> HTTP 400 (strip it)
+
+    ``client.calls`` records every payload the ladder actually put on the wire, which is
+    what the tests assert on. The append is lock-guarded so concurrency tests are safe.
+    """
+    lock = threading.Lock()
+    calls: list[dict] = []
+
+    def create(**kw):
+        with lock:
+            calls.append(dict(kw))
+        if "max_tokens" in kw:
+            raise _StubAPIError(400, MAX_TOKENS_400)
+        if "temperature" in kw:
+            raise _StubAPIError(400, TEMPERATURE_400)
+        extra = kw.get("extra_body")
+        if isinstance(extra, dict) and "chat_template_kwargs" in extra:
+            raise _StubAPIError(400, CHAT_TEMPLATE_KWARGS_400)
+        if kw.get("stream"):
+            def _gen():
+                yield _chunk("luna says hi")
+            return _gen()
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(
+                message=types.SimpleNamespace(content="luna says hi", reasoning_content=None),
+                finish_reason="stop",
+            )],
+            usage=types.SimpleNamespace(completion_tokens=4),
+        )
+
+    client = types.SimpleNamespace(
+        base_url=base_url,
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)),
+    )
+    client.calls = calls
+    return client
+
+
+def _assert_accepted_payload(kw: dict) -> None:
+    """The payload a learning endpoint accepts on the FIRST try."""
+    assert "max_completion_tokens" in kw and "max_tokens" not in kw
+    assert "temperature" not in kw
+    extra = kw.get("extra_body")
+    assert not (isinstance(extra, dict) and "chat_template_kwargs" in extra)
+
+
+def test_parameter_fallback_logs_at_debug_and_prints_nothing(caplog) -> None:
+    """(a) The HTTP 400 fallback steps are logger.debug records — no print() to stdout."""
+    from core import runner
+
+    client = _strict_reasoning_client()
+    stdout = io.StringIO()
+    with caplog.at_level(logging.DEBUG, logger="core.runner"):
+        with contextlib.redirect_stdout(stdout):
+            resp = runner._create_completion(
+                client, "gpt-6-luna", [{"role": "user", "content": "hi"}], 256, 0.0, True,
+            )
+
+    assert resp.choices[0].message.content == "luna says hi"
+    assert len(client.calls) == 4  # 3 rejected payloads + 1 accepted one
+
+    msgs = [r.getMessage() for r in caplog.records]
+    # Every one of the three adaptations is reported ...
+    assert any("'max_tokens'" in m and "max_completion_tokens" in m for m in msgs)
+    assert any("'temperature'" in m and "retrying without it" in m for m in msgs)
+    assert any("'chat_template_kwargs'" in m and "retrying without it" in m for m in msgs)
+
+    # ... at DEBUG level ONLY: a default-configured Streamlit terminal stays clean.
+    fallback = [r for r in caplog.records if _FALLBACK_HINT_RE.search(r.getMessage())]
+    assert len(fallback) == 3
+    assert all(r.levelno == logging.DEBUG for r in fallback)
+    assert all(r.name == "core.runner" for r in fallback)
+    runner_records = [r for r in caplog.records if r.name == "core.runner"]
+    assert not [r for r in runner_records if r.levelno >= logging.WARNING]
+
+    # Nothing at all was written to stdout (no raw print in the ladder).
+    assert stdout.getvalue() == ""
+
+
+def test_capability_cache_second_call_succeeds_on_attempt_one() -> None:
+    """(b) The 2nd call to the same (base_url, model) reuses the learned flags: 1 round-trip."""
+    from core import runner
+
+    client = _strict_reasoning_client()
+    msgs = [{"role": "user", "content": "hi"}]
+
+    # 1st call: the ladder learns all three rejections the hard way (3 extra 400s).
+    resp1 = runner._create_completion(client, "gpt-6-luna", msgs, 256, 0.0, True)
+    assert resp1.choices[0].message.content == "luna says hi"
+    assert len(client.calls) == 4
+
+    caps = runner._get_capabilities(runner._capability_key(client, "gpt-6-luna"))
+    assert caps.uses_max_completion_tokens is True
+    assert caps.rejects_temperature is True
+    assert caps.rejects_chat_template_kwargs is True
+
+    # 2nd call, same endpoint+model: the accepted payload goes out on attempt 1.
+    resp2 = runner._create_completion(client, "gpt-6-luna", msgs, 256, 0.0, True)
+    assert resp2.choices[0].message.content == "luna says hi"
+    assert len(client.calls) == 5  # exactly ONE new round-trip, no 400s
+    _assert_accepted_payload(client.calls[-1])
+    assert client.calls[-1]["max_completion_tokens"] == 256
+
+    # ... and so does every later call (the profile is monotonic, never re-learned).
+    runner._create_completion(client, "gpt-6-luna", msgs, 256, 0.0, True)
+    assert len(client.calls) == 6
+    _assert_accepted_payload(client.calls[-1])
+
+
+def test_capability_cache_applies_to_the_streaming_path() -> None:
+    """The streaming ladder (the default for OpenAI-compatible runs) reuses the profile too."""
+    from core import runner
+
+    client = _strict_reasoning_client()
+    msgs = [{"role": "user", "content": "hi"}]
+    chunks: list[int] = []
+
+    runner._create_completion(
+        client, "gpt-6-luna", msgs, 128, 0.0, True, on_chunk=lambda n: chunks.append(n),
+    )
+    assert len(client.calls) == 4 and all("stream" in c for c in client.calls)
+
+    resp = runner._create_completion(
+        client, "gpt-6-luna", msgs, 128, 0.0, True, on_chunk=lambda n: chunks.append(n),
+    )
+    assert len(client.calls) == 5
+    _assert_accepted_payload(client.calls[-1])
+    assert client.calls[-1]["stream"] is True
+    assert resp.choices[0].message.content == "luna says hi"
+
+
+def test_capability_cache_is_keyed_per_endpoint_and_model() -> None:
+    """Learned rules never leak to another model or another server; twins DO share them."""
+    from core import runner
+
+    msgs = [{"role": "user", "content": "hi"}]
+
+    strict = _strict_reasoning_client("http://LocalHost:8080/v1/")
+    runner._create_completion(strict, "gpt-6-luna", msgs, 256, 0.0, True)
+    assert len(strict.calls) == 4
+
+    # Normalization: scheme/host case and a trailing slash describe the same endpoint.
+    assert runner._capability_key(strict, "gpt-6-luna") == (
+        "http://localhost:8080/v1", "gpt-6-luna",
+    )
+
+    twin = _strict_reasoning_client("http://LOCALHOST:8080/v1")
+    assert runner._capability_key(twin, "gpt-6-luna") == runner._capability_key(strict, "gpt-6-luna")
+    runner._create_completion(twin, "gpt-6-luna", msgs, 256, 0.0, True)
+    assert len(twin.calls) == 1
+    _assert_accepted_payload(twin.calls[0])
+
+    # A DIFFERENT model on the SAME server starts from the canonical payload.
+    other_model = _strict_reasoning_client("http://localhost:8080/v1")
+    runner._create_completion(other_model, "gpt-7-sol", msgs, 256, 0.0, True)
+    assert len(other_model.calls) == 4
+    assert "max_tokens" in other_model.calls[0] and "temperature" in other_model.calls[0]
+
+    # The SAME model on a DIFFERENT server is likewise not pre-seeded.
+    other_host = _strict_reasoning_client("http://127.0.0.1:9998/v1")
+    runner._create_completion(other_host, "gpt-6-luna", msgs, 256, 0.0, True)
+    assert len(other_host.calls) == 4
+    assert "max_tokens" in other_host.calls[0]
+
+
+def test_capability_cache_is_thread_safe_under_concurrent_first_calls() -> None:
+    """Concurrent batch workers learning the same endpoint never corrupt or duplicate state."""
+    from core import runner
+
+    client = _strict_reasoning_client()
+    msgs = [{"role": "user", "content": "hi"}]
+    results: list[str] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            resp = runner._create_completion(client, "gpt-6-luna", msgs, 128, 0.0, True)
+            results.append(resp.choices[0].message.content)
+        except BaseException as exc:  # noqa: BLE001 - asserted on below, never swallowed
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert not errors, f"concurrent ladder runs raised: {errors!r}"
+    assert results == ["luna says hi"] * 8
+
+    caps = runner._get_capabilities(runner._capability_key(client, "gpt-6-luna"))
+    assert caps.uses_max_completion_tokens and caps.rejects_temperature
+    assert caps.rejects_chat_template_kwargs
+
+    # With the profile learned, a post-concurrency call is a single round-trip.
+    before = len(client.calls)
+    runner._create_completion(client, "gpt-6-luna", msgs, 128, 0.0, True)
+    assert len(client.calls) == before + 1
+
+
+def test_capability_cache_helpers_stay_inert_without_a_base_url() -> None:
+    """Keyless stub clients (bare SimpleNamespace fakes) learn nothing and cache nothing."""
+    from core import runner
+
+    seen: list[dict] = []
+
+    def create(**kw):
+        seen.append(kw)
+        if "max_tokens" in kw:
+            raise _StubAPIError(400, MAX_TOKENS_400)
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(
+                message=types.SimpleNamespace(content="ok", reasoning_content=None),
+                finish_reason="stop",
+            )],
+            usage=types.SimpleNamespace(completion_tokens=1),
+        )
+
+    client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+    assert runner._capability_key(client, "no-base-url-model") is None
+    assert runner._get_capabilities(None) == runner.EndpointCapabilities()
+
+    for _ in range(2):  # no cache -> both calls re-run the ladder (legacy behavior intact)
+        runner._create_completion(client, "no-base-url-model", [{"role": "user", "content": "hi"}], 64, 0.0, False)
+    assert len(seen) == 4
+    assert runner.clear_capability_cache() == 0

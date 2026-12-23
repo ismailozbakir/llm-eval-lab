@@ -1113,6 +1113,12 @@ def _call_judge_with_fallback(client: OpenAI, requested_model: str, messages: li
                 # Fix #27: some models reject response_format (400) -> retry plain.
                 low_fmt = str(exc_fmt).lower()
                 if "400" in low_fmt or "response_format" in low_fmt or "json_object" in low_fmt:
+                    # Expected, self-healing parameter fallback: DEBUG only, so a
+                    # normal run stays quiet while the step stays inspectable.
+                    logger.debug(
+                        "Judge endpoint rejected 'response_format' for '%s'; retrying without it.",
+                        cand_model,
+                    )
                     resp = client.chat.completions.create(model=cand_model, messages=messages)
                 else:
                     raise
@@ -1150,6 +1156,10 @@ def call_judge_model(client: OpenAI, judge_model: str, messages: list[dict]) -> 
     except Exception as exc_fmt:
         low = str(exc_fmt).lower()
         if any(t in low for t in ("400", "422", "response_format", "json_object", "unsupported", "not supported")):
+            logger.debug(
+                "Judge endpoint rejected 'response_format' for '%s'; retrying without it.",
+                judge_model,
+            )
             resp = client.chat.completions.create(model=judge_model, messages=messages)
         else:
             raise
@@ -1427,6 +1437,10 @@ def evaluate_single_pair_local(
         # Cogu lokal sunucu response_format'i reddeder (400/422/'unsupported') -> duz deneme
         low = str(exc).lower()
         if any(t in low for t in ("400", "422", "response_format", "json", "unsupported", "not supported")):
+            logger.debug(
+                "Local judge endpoint rejected 'response_format' for '%s'; retrying without it.",
+                local_model,
+            )
             resp = client.chat.completions.create(model=local_model, messages=messages)
         else:
             raise

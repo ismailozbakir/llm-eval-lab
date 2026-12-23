@@ -53,7 +53,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import polars as pl
 import streamlit as st
@@ -836,6 +836,14 @@ def _tier2_judge_target(slot: str) -> dict | None:
 #   "Recommended HF datasets" list that highlights what BOTH models recommend
 #   vs. what only one of them does.
 #
+# Tier-2 merged recommendations (2026-12-23): the SAME merged "Recommended HF
+# datasets" grammar reappears BELOW the cached Tier-2 result expanders
+# (``_render_tier2_recs_section``) — "… Model Profile Tier 2 (merged)" in ab
+# mode, the plain "… Model Profile Tier 2" headline in single mode — but
+# merged ONLY from the profiles whose Tier-2 LLM model-card analysis actually
+# ran (:func:`_tier2_recs_of`), so the section appears exactly when cached
+# Tier-2 dataset recommendations exist for either or both slots.
+#
 # Tier-2 is UNIFIED (2026-12-22 task): the per-card "✨ Analyze Model Card
 # with LLM" buttons are replaced by ONE panel (``_render_tier2_panel``) that
 # renders ONCE per section — BELOW the two ``ab`` columns (2026-12-22 UX fix:
@@ -848,6 +856,11 @@ def _tier2_judge_target(slot: str) -> dict | None:
 # ``stHorizontalBlock``.
 _PROFILER_HEADLINE = "#### 🧭 Model Profile — Tier 1 (Polars taxonomy, offline)"
 _PROFILER_MERGED_HEADLINE = "#### 📦 Recommended HF datasets — Model Profile Tier 1 (merged)"
+# Tier-2 counterpart (2026-12-23): the SAME merged-recommendation grammar below
+# the cached Tier-2 result expanders — ab mode carries the "(merged)" suffix,
+# single mode the plain headline (one profile, no overlap to merge).
+_PROFILER_TIER2_HEADLINE = "#### 📦 Recommended HF datasets — Model Profile Tier 2"
+_PROFILER_TIER2_MERGED_HEADLINE = "#### 📦 Recommended HF datasets — Model Profile Tier 2 (merged)"
 
 
 def _spec_label(spec: dict | None, fallback: str = "—") -> str:
@@ -913,6 +926,22 @@ def _recs_of(profile: dict | None) -> list[dict]:
     return out
 
 
+def _tier2_recs_of(profile: dict | None) -> list[dict]:
+    """``recommended_datasets`` of a profile that carries a CACHED Tier-2 analysis.
+
+    The Tier-2 merged recommendation section (2026-12-23) counts a model's
+    datasets ONLY when its Tier-2 LLM model-card analysis actually ran — the
+    same per-``(model_id, lang)`` resolution the cached card expander uses
+    (:func:`_llm_analysis_for_lang`, active UI language first). A Tier-1-only
+    profile contributes NOTHING here even though it still feeds the Tier-1
+    merged list above; junk items are dropped exactly like :func:`_recs_of`.
+    """
+    prof = profile if isinstance(profile, dict) else {}
+    if not _llm_analysis_for_lang(prof, _active_ui_lang()):
+        return []
+    return _recs_of(prof)
+
+
 def _render_single_recs(profile: dict | None) -> None:
     """``single``-mode recommendation list (unchanged look: caption header + bullets)."""
     recs = _recs_of(profile)
@@ -923,7 +952,11 @@ def _render_single_recs(profile: dict | None) -> None:
         st.caption(f"• `{rec.get('dataset_id')}` — {rec.get('reason') or rec.get('label') or ''}")
 
 
-def _render_merged_recs(columns: list[tuple[str, dict | None]]) -> None:
+def _render_merged_recs(
+    columns: list[tuple[str, dict | None]],
+    *,
+    recs_fn: Callable[[dict | None], list[dict]] = _recs_of,
+) -> None:
     """Merged recommendation list for the dual-column ``ab`` view.
 
     ``columns`` is ``[(short_name, profile), ...]``. Entries are merged by
@@ -935,12 +968,17 @@ def _render_merged_recs(columns: list[tuple[str, dict | None]]) -> None:
 
     The reason text of the first recommending model wins; a dataset repeated
     inside one model's own list collapses into a single entry.
+
+    ``recs_fn`` selects WHICH datasets of a profile count: the Tier-1 list
+    passes every recommendation (:func:`_recs_of`, the default), while the
+    Tier-2 merged section passes :func:`_tier2_recs_of` so ONLY profiles whose
+    Tier-2 LLM analysis ran contribute — identical grammar, narrower source.
     """
     by_id: dict[str, dict] = {}
     order: list[str] = []
     owners: dict[str, set[int]] = {}
     for idx, (_name, profile) in enumerate(columns):
-        for rec in _recs_of(profile):
+        for rec in recs_fn(profile):
             ds_id = str(rec["dataset_id"]).strip()
             if ds_id not in by_id:
                 by_id[ds_id] = rec
@@ -966,6 +1004,57 @@ def _render_merged_recs(columns: list[tuple[str, dict | None]]) -> None:
     for ds_id in only_one:
         names = " + ".join(columns[i][0] for i in sorted(owners[ds_id]))
         st.caption(f"🔹 **{names} only** — {_tail(ds_id)}")
+
+
+def _render_tier2_recs_section(
+    profile_a: dict | None, profile_b: dict | None, *, is_ab: bool
+) -> None:
+    """Tier-2 merged dataset recommendations below the cached Tier-2 expanders.
+
+    The Tier-2 counterpart of the merged Tier-1 list (2026-12-23): it renders
+    ``#### 📦 Recommended HF datasets — Model Profile Tier 2 (merged)`` in
+    ``ab`` mode — EXACTLY the Tier-1 visual grammar (summary caption +
+    🟩 **Both models** / 🔹 **Model A only** / 🔹 **Model B only** rows) — and
+    the plain ``#### 📦 Recommended HF datasets — Model Profile Tier 2``
+    headline + deduplicated bullets in ``single`` mode (one profile, no overlap
+    to merge). Both sit DIRECTLY BELOW the cached Tier-2 result expanders they
+    belong to (``col_res_a``/``col_res_b`` in ``ab``, the single expander in
+    ``single``).
+
+    GATE: the section renders ONLY when at least one active profile actually
+    carries a cached Tier-2 LLM analysis with dataset recommendations
+    (:func:`_tier2_recs_of`); a Tier-1-only profile never resurrects it. The
+    merge counts the two slots INDEPENDENTLY, so it stays reliable whether
+    Model A and Model B point to the same model or to different ones — and
+    whether only one slot or both have been analyzed.
+    """
+    if is_ab:
+        columns: list[tuple[str, dict | None]] = [
+            ("Model A", profile_a), ("Model B", profile_b),
+        ]
+        headline = _PROFILER_TIER2_MERGED_HEADLINE
+    else:
+        solo = profile_a if isinstance(profile_a, dict) and profile_a else profile_b
+        if not isinstance(solo, dict) or not solo:
+            return
+        columns = [("Model", solo)]
+        headline = _PROFILER_TIER2_HEADLINE
+    if not any(_tier2_recs_of(prof) for _name, prof in columns):
+        return  # no cached Tier-2 dataset recommendations -> section stays away
+    st.markdown(headline)
+    if is_ab:
+        _render_merged_recs(columns, recs_fn=_tier2_recs_of)
+        return
+    # single mode: one profile — the same dedup + rationale grammar as the
+    # merged list, rendered as plain bullets (the Tier-1 single-mode look)
+    # under the Tier-2 headline.
+    seen: set[str] = set()
+    for rec in _tier2_recs_of(columns[0][1]):
+        ds_id = str(rec["dataset_id"]).strip()
+        if ds_id.lower() in seen:
+            continue
+        seen.add(ds_id.lower())
+        st.caption(f"• `{ds_id}` — {rec.get('reason') or rec.get('label') or ''}")
 
 
 # --- Unified Tier-2 panel (2026-12-22 task): ONE picker + ONE trigger + ONE worker -----------
@@ -1662,15 +1751,19 @@ def _render_profiler_section(
     """Render the Tier-1 Model Profile section → ``(profile_a, profile_b)``.
 
     ``single`` mode renders ONE attributed card (a ``Model: <label>`` sub-caption
-    under the heading): stats, recommendations, the UNIFIED Tier-2 panel and the
-    model's cached Tier-2 expander (directly below the panel). ``ab`` mode
-    profiles BOTH specs and renders them side by side in two columns plus one
-    merged recommendation list, with the ONE Tier-2 panel below them and BOTH
-    models' cached Tier-2 expanders in a dedicated 2-column RESULT ROW directly
-    below the panel (per-model header/footer attribution). When only one of the
-    two ``ab`` specs resolves to a model id (fresh clone / empty selector /
-    profiling failure) the section degrades to a single attributed card instead
-    of drawing an empty half-column.
+    under the heading): stats, recommendations, the UNIFIED Tier-2 panel, the
+    model's cached Tier-2 expander (directly below the panel) and — whenever the
+    model carries cached Tier-2 dataset recommendations — the Tier-2 merged
+    recommendation section below that expander. ``ab`` mode profiles BOTH specs
+    and renders them side by side in two columns plus one merged recommendation
+    list, with the ONE Tier-2 panel below them and BOTH models' cached Tier-2
+    expanders in a dedicated 2-column RESULT ROW directly below the panel
+    (per-model header/footer attribution), followed by the SAME merged
+    "Recommended HF datasets — Model Profile Tier 2 (merged)" section below the
+    result row (only the profiles whose Tier-2 analysis ran contribute). When
+    only one of the two ``ab`` specs resolves to a model id (fresh clone / empty
+    selector / profiling failure) the section degrades to a single attributed
+    card instead of drawing an empty half-column.
 
     Render order (2026-12-22 UX fix + 2026-12-23 layout fix), top to bottom in
     ``ab`` mode: Tier-1 Model A / Model B cards + merged HF-dataset
@@ -1714,6 +1807,10 @@ def _render_profiler_section(
         _render_single_recs(profile)
         _render_tier2_panel(_tier2_targets(model_id, "", is_ab=False))
         _render_llm_analysis(profile, label)
+        # Tier-2 merged dataset recommendations (2026-12-23): directly below
+        # the cached Tier-2 expander — renders only when this model carries
+        # cached Tier-2 dataset recommendations.
+        _render_tier2_recs_section(profile, None, is_ab=False)
         return profile_a, profile_b
 
     # Tier-1 cards FIRST (2026-12-22 UX fix): the unified Tier-2 panel — and the
@@ -1746,6 +1843,15 @@ def _render_profiler_section(
         _render_llm_analysis(profile_a, label_a)
     with col_res_b:
         _render_llm_analysis(profile_b, label_b)
+
+    # Tier-2 merged dataset recommendations (2026-12-23): the Tier-2
+    # counterpart of the merged Tier-1 list above — SAME visual grammar
+    # (summary caption + 🟩 Both models / 🔹 Model A/B only badges) — merged
+    # ONLY from the profiles whose Tier-2 LLM analysis ran, rendered directly
+    # below the two cached Tier-2 expanders it belongs to. Reliable for either
+    # or both slots (and whether A and B point to the same or different
+    # models): each slot is evaluated independently through ``_tier2_recs_of``.
+    _render_tier2_recs_section(profile_a, profile_b, is_ab=True)
     return profile_a, profile_b
 
 
