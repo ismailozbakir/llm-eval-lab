@@ -12,8 +12,30 @@ import urllib.request
 from pathlib import Path
 from datetime import date, datetime
 
-from openai import OpenAI
 from typing import Any, Callable
+
+# --- Lazy openai import (cold-start pass 2, 2026-12-23) -------------------------
+# ``openai`` costs ~1.4-1.8 s to import and this module sits on app.py's startup
+# path (app -> core.judge). The module attribute STAYS DEFINED (``None`` until
+# first use) so ``monkeypatch.setattr(judge, "OpenAI", factory)``-style test
+# patching (tests/test_anthropic_integration.py) keeps working; ``_use_openai()``
+# imports on demand, never clobbers a patched global, and caches the class on
+# the module global (one import per process at most).
+OpenAI = None  # lazy — _use_openai(); kept as a module attr for test patching
+
+
+def _use_openai():
+    """Return the module-global ``OpenAI``, importing the real class on first use.
+
+    Honours monkeypatched globals (tests patch ``judge.OpenAI``): a non-None
+    value is returned as-is and never overwritten.
+    """
+    global OpenAI
+    if OpenAI is None:
+        from openai import OpenAI as _OpenAI
+
+        OpenAI = _OpenAI
+    return OpenAI
 
 from core.data_engine import WINNER_BASE, WINNER_GGUF, WINNER_TIE
 from core.metrics import check_programmatic_rule
@@ -1360,6 +1382,7 @@ def evaluate_single_pair_anthropic(
     if not model:
         raise ValueError("Anthropic judge requires a Claude model id.")
 
+    _use_openai()  # lazy openai (cold-start pass 2); test-patchable module global
     client = OpenAI(base_url=ANTHROPIC_BASE_URL, api_key=key, timeout=timeout, max_retries=1)
     messages, b_is_first = _build_pair_messages(
         prompt, reference, ans_model_a, ans_model_b, seed, reason_lang
@@ -1421,6 +1444,7 @@ def evaluate_single_pair_local(
     messages, b_is_first = _build_pair_messages(
         prompt, reference, ans_model_a, ans_model_b, seed, reason_lang
     )
+    _use_openai()  # lazy openai (cold-start pass 2); test-patchable module global
     client = OpenAI(
         base_url=clean_url,
         api_key=(api_key or "").strip() or "local",
@@ -1491,6 +1515,7 @@ def evaluate_batch_with_judge(
 
     # fix: timeout=120 + max_retries=1 — asili kalan API cagrisu UI'i varsayilan 600sn
     # boyunca (x2 retry) kilitlemesin
+    _use_openai()  # lazy openai (cold-start pass 2); test-patchable module global
     client = OpenAI(api_key=key, timeout=120.0, max_retries=1)
     results: list[dict] = []
     total = len(suite)

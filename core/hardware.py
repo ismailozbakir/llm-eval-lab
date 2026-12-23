@@ -13,7 +13,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-import torch
+# torch is imported LAZILY inside _detect_gpu() (cold-start task, 2026-12-23):
+# it is this module's only torch consumer and costs ~2.5 s to import — keeping
+# it off the module top saves that latency for every `import core.hardware`
+# (app.py, core.telemetry, both pages). Tests patch the real torch module via
+# patch("torch.cuda...."); the function-local import picks those up from
+# sys.modules exactly like the old top-level import did.
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
@@ -474,6 +479,8 @@ def _detect_cpu_usage_pct() -> float:
 def _detect_gpu() -> tuple[str, float, float]:
     """Return (gpu_name, total_vram_gb, free_vram_gb)."""
     try:
+        import torch  # lazy (cold-start task, 2026-12-23) — see module-top note
+
         if torch.cuda.is_available():
             idx = torch.cuda.current_device()
             name = torch.cuda.get_device_name(idx)

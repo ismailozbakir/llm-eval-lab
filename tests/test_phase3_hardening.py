@@ -259,13 +259,22 @@ def test_eval_lab_anthropic_judge_config_has_no_custom_key_fallback():
     assert "ANTHROPIC_BASE_URL" in segment
 
 
-# --- 3. core.telemetry: port-0 direct bind, OSError -> "", no CORS ----------------------
+# --- 3. core.telemetry: port-0 direct bind, OSError -> "", CORS + PNA grant ----------------------
 
-def test_telemetry_binds_directly_on_port_zero_and_serves_without_cors(monkeypatch, tmp_path):
+def test_telemetry_binds_directly_on_port_zero_and_serves_with_cors_pna(monkeypatch, tmp_path):
     """The server binds DIRECTLY on ("127.0.0.1", 0) — no probe-then-rebind
     TOCTOU — the OS-assigned port is read back from ``server_address``, the
-    URL is a singleton, and the /metrics response carries NO CORS header
-    (strictly local same-origin banner)."""
+    URL is a singleton, and the /metrics response carries the FULL CORS +
+    Private Network Access grant.
+
+    2026-12-23 contract flip: this test used to assert "NO CORS header —
+    strictly local same-origin banner", which was the ROOT CAUSE of the
+    browser-side freeze — st.iframe renders the banner in a sandboxed srcdoc
+    frame whose origin is "null"/the Streamlit page origin, so the fetch to
+    127.0.0.1:<port> is CROSS-ORIGIN and Chromium/Edge discard responses
+    without Access-Control-Allow-Origin (+ Access-Control-Allow-Private-Network
+    for the loopback PNA preflight). The dedicated header/poller suite lives in
+    tests/test_cross_platform_telemetry.py (test_telemetry_server_*)."""
     captured: dict = {}
     RealServer = tel.ThreadingHTTPServer
 
@@ -294,16 +303,32 @@ def test_telemetry_binds_directly_on_port_zero_and_serves_without_cors(monkeypat
             assert resp.status == 200
             headers = {k.lower(): v for k, v in resp.headers.items()}
             assert headers.get("content-type") == "application/json"
-            assert "access-control-allow-origin" not in headers
+            # The cross-origin sandboxed iframe NEEDS both grants (2026-12-23).
+            assert headers.get("access-control-allow-origin") == "*"
+            assert headers.get("access-control-allow-private-network") == "true"
             assert json.loads(resp.read()) == {"stub": True}
 
-        # Unknown paths -> 404, still without any CORS grant.
+        # The CORS + Private Network Access PREFLIGHT (what Chromium sends from
+        # the sandboxed banner frame before the real GET) -> 204 + full grant.
+        preflight = urllib.request.Request(url, method="OPTIONS")
+        with urllib.request.urlopen(preflight, timeout=15) as resp:
+            assert resp.status == 204
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            assert headers.get("access-control-allow-origin") == "*"
+            assert "GET" in headers.get("access-control-allow-methods", "")
+            assert "OPTIONS" in headers.get("access-control-allow-methods", "")
+            assert headers.get("access-control-allow-headers") == "*"
+            assert headers.get("access-control-allow-private-network") == "true"
+
+        # Unknown paths -> 404, still WITH the CORS grant so the iframe's fetch
+        # can READ the error instead of dying opaquely in the CORS layer.
         try:
             urllib.request.urlopen(url.replace("/metrics", "/nope"), timeout=15)
             pytest.fail("expected HTTP 404 for an unknown path")
         except urllib.error.HTTPError as exc:
             assert exc.code == 404
-            assert "access-control-allow-origin" not in {k.lower() for k in exc.headers}
+            low = {k.lower() for k in exc.headers}
+            assert "access-control-allow-origin" in low
     finally:
         srv = captured.get("srv")
         if srv is not None:

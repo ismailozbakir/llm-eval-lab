@@ -55,7 +55,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import polars as pl
+# polars is imported LAZILY inside _match_scores() (cold-start task, 2026-12-23):
+# it is this module's only polars consumer (~0.5 s import) and this module sits
+# on the Eval-Lab page's startup path.
 
 logger = logging.getLogger(__name__)
 
@@ -1195,6 +1197,8 @@ def _match_scores(
     evaluates every (keyword × evidence) pair. Returns ``{group: weighted hits}``
     for every group (0.0 when nothing matched).
     """
+    import polars as pl  # lazy (cold-start task, 2026-12-23) — see module-top note
+
     scores = {g: 0.0 for g in groups}
     rows = [
         {

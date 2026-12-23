@@ -73,7 +73,11 @@ from core.runner import (
     get_model_badge_specs,
 )
 
-from core.telemetry import ensure_telemetry_server
+from core.telemetry import (
+    ensure_telemetry_server,
+    load_live_monitor_pref,
+    save_live_monitor_pref,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
@@ -306,7 +310,9 @@ def init_session_state() -> None:
         "max_tokens": hw.default_max_tokens,
         "enable_thinking": False,
         "prev_enable_thinking": False,
-        "show_hw_monitor": True,
+        # show_hw_monitor ("Live Monitor") is intentionally NOT a static default:
+        # it is seeded from .cache/ui_prefs.json right below the defaults loop,
+        # so the user's choice persists across app restarts (2026-12-23 UX).
         # 💬 Chat-only model filter is DEFAULT-ON (ROADMAP Priority-2 modality
         # guard): every model_selector / judge picker renders a toggle seeded
         # from this key via render_chat_filter_toggle().
@@ -329,6 +335,13 @@ def init_session_state() -> None:
     for key, val in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = val
+    # Live Monitor visibility persists across app restarts (2026-12-23 UX):
+    # seeded ONCE per session from .cache/ui_prefs.json via
+    # core.telemetry.load_live_monitor_pref (defaults True when the store is
+    # missing/corrupt). Every toggle change in render_sidebar() writes the new
+    # state back via save_live_monitor_pref().
+    if "show_hw_monitor" not in st.session_state:
+        st.session_state["show_hw_monitor"] = load_live_monitor_pref()
     if "runtime_stop_event" not in st.session_state:
         st.session_state["runtime_stop_event"] = threading.Event()
     # Oturum başına 1 kez: tools/ altından başlatılmış yetim llama-server
@@ -339,6 +352,49 @@ def init_session_state() -> None:
     if not st.session_state.get("orphan_server_sweep_done"):
         st.session_state["orphan_server_sweep_done"] = True
         purge_orphan_server_procs(BASE_DIR / "tools")
+
+
+# Key for the in-flight/completed BACKGROUND llama.cpp update-check state dict
+# (cold-start task, 2026-12-23). The daemon worker writes ONLY into this plain
+# dict; render_sidebar() picks the outcome up on the script thread (same strict
+# rule as the API-probe worker: never st.session_state from the worker, never a
+# single st.* call there).
+_RUNTIME_UPDATE_CHECK_KEY = "_runtime_update_check"
+
+
+def _start_runtime_update_check(tools_dir: Path, resolved_plat: str) -> None:
+    """Run the per-session silent llama.cpp update check in a daemon thread.
+
+    Cold-start task (2026-12-23): ``check_llama_cpp_status`` hits the GitHub
+    Releases API through ``urlopen(..., timeout=30)`` — inline it blocked the
+    FIRST PAINT of ``render_sidebar()`` for up to half a minute whenever the
+    API was slow or unreachable. The check now runs in the background and its
+    outcome is applied by the pickup block in ``render_sidebar()`` on the next
+    script rerun (the 🔔 banner may therefore appear a moment after first
+    paint — acceptable for a passive notification; the explicit "Install /
+    Check" button still probes synchronously with its own spinner).
+
+    STRICT RULE (identical to the API-probe worker in ``model_selector``): the
+    daemon writes ONLY into its plain state dict — never ``st.session_state``,
+    never a single ``st.*`` render/widget call. ``_attach_script_run_ctx``
+    copies the script thread's live context onto the worker so Streamlit's
+    framework internals stay quiet ("missing ScriptRunContext" noise).
+    """
+    state: dict = {"done": False, "result": None, "error": None, "platform": resolved_plat}
+
+    def _worker() -> None:
+        try:
+            state["result"] = check_llama_cpp_status(tools_dir, resolved_plat)
+        except Exception as exc:  # offline / CI / API hiccup — silent, as before
+            state["error"] = str(exc)
+        finally:
+            state["done"] = True
+
+    th = threading.Thread(target=_worker, daemon=True, name="rt-update-check")
+    state["thread"] = th
+    st.session_state[_RUNTIME_UPDATE_CHECK_KEY] = state
+    _attach_script_run_ctx(th)
+    th.start()
 
 
 def render_sidebar(header_fn: Callable[[], None] | None = None) -> None:
@@ -357,6 +413,14 @@ def render_sidebar(header_fn: Callable[[], None] | None = None) -> None:
                 key="top_hw_monitor_toggle",
                 help="Show or hide the real-time **GPU**, **RAM**, **CPU**, **Storage**, and **Network** telemetry bar.",
             )
+        # Persist on change (2026-12-23 UX): the new state is written to
+        # .cache/ui_prefs.json IMMEDIATELY (atomic mkstemp + os.replace — see
+        # core.telemetry.save_live_monitor_pref), so the user's choice survives
+        # app restarts; init_session_state() restores it on the next launch via
+        # load_live_monitor_pref().
+        show_hw = bool(show_hw)
+        if show_hw != bool(st.session_state["show_hw_monitor"]):
+            save_live_monitor_pref(show_hw)
         st.session_state["show_hw_monitor"] = show_hw
 
         if show_hw:
@@ -419,15 +483,21 @@ def render_sidebar(header_fn: Callable[[], None] | None = None) -> None:
         else:
             st.warning(f"llama.cpp not installed for `{resolved_plat}`")
 
-        # Açılışta (oturum başına 1 kez, kuruluysa) sessiz otomatik sürüm kontrolü
-        if (
-            info
-            and not is_rt_running
-            and st.session_state.get("runtime_update_checked_plat") != resolved_plat
-        ):
-            st.session_state["runtime_update_checked_plat"] = resolved_plat
-            try:
-                is_up_to_date, latest_tag, release = check_llama_cpp_status(tools_dir, resolved_plat)
+        # Background update-check pickup (cold-start task, 2026-12-23): the
+        # daemon thread NEVER touches session_state — the SCRIPT thread applies
+        # its outcome here, on the first rerun after completion. Stale-platform
+        # guard mirrors the API-probe finalize: a result for a platform the user
+        # has since switched away from is discarded.
+        rt_check = st.session_state.get(_RUNTIME_UPDATE_CHECK_KEY)
+        if isinstance(rt_check, dict) and rt_check.get("done"):
+            st.session_state.pop(_RUNTIME_UPDATE_CHECK_KEY, None)
+            res = rt_check.get("result")
+            if (
+                info
+                and res is not None
+                and rt_check.get("platform") == resolved_plat
+            ):
+                is_up_to_date, latest_tag, release = res
                 if not is_up_to_date:
                     st.session_state["runtime_pending_update"] = {
                         "platform": resolved_plat,
@@ -438,8 +508,18 @@ def render_sidebar(header_fn: Callable[[], None] | None = None) -> None:
                     st.session_state["runtime_snoozed"] = False
                 else:
                     st.session_state["runtime_pending_update"] = None
-            except Exception:
-                pass
+
+        # Açılışta (oturum başına 1 kez, kuruluysa) sessiz otomatik sürüm kontrolü
+        # — BACKGROUND daemon thread since the cold-start task (2026-12-23): the
+        # GitHub Releases probe (urlopen timeout=30) no longer blocks the first
+        # paint; the pickup block above applies its outcome on a later rerun.
+        if (
+            info
+            and not is_rt_running
+            and st.session_state.get("runtime_update_checked_plat") != resolved_plat
+        ):
+            st.session_state["runtime_update_checked_plat"] = resolved_plat
+            _start_runtime_update_check(tools_dir, resolved_plat)
 
         pending_rt = st.session_state.get("runtime_pending_update")
         has_pending_rt = bool(
@@ -1006,6 +1086,18 @@ def render_sidebar(header_fn: Callable[[], None] | None = None) -> None:
 
         # v0.2.0 (2026-12-22): subtle build-version caption at the sidebar foot.
         st.caption(f"v{get_app_version()}")
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _cached_discover_gguf(models_dir: Path) -> list[Path]:
+    """Cached ``discover_gguf_models`` (cold-start task, 2026-12-23).
+
+    The ``models/`` glob itself is cheap, but ``main()`` re-ran it on EVERY
+    widget interaction; a 15 s TTL keeps reruns off the disk scan while freshly
+    downloaded ``.gguf`` files still show up promptly. ``show_spinner=False`` —
+    silent like the other selector caches in this block.
+    """
+    return discover_gguf_models(models_dir)
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -1632,6 +1724,10 @@ def _render_hardware_banner() -> None:
     <style>
     html, body {{ margin: 0; padding: 0; background: transparent; font-family: "Inter", "Segoe UI", sans-serif; overflow: hidden; }}
     {css_text}
+    /* Subtle fetch-failure glyph on the Wi-Fi card (2026-12-23): empty span is
+       invisible; the poller fills it with an amber ⚠ + tooltip when /metrics
+       cannot be reached (CORS block, dead server, bind failure). */
+    .hw-net-status {{ font-size: 0.72rem; font-weight: 700; color: #fbbf24; margin-left: auto; flex-shrink: 0; line-height: 1; cursor: help; }}
     </style>
     </head>
     <body>
@@ -1688,44 +1784,193 @@ def _render_hardware_banner() -> None:
                 </div>
                 <div class="hw-caption" title="{html.escape(storage_tip, quote=True)}"><span class="hw-cat">Storage :</span> {hw.disk_model}</div>
             </div>
-            <div class="hw-card">
+            <div class="hw-card" id="net-card">
                 <div class="hw-header-row">
                     <div class="hw-icon-badge">{net_svg}</div>
                     <div class="hw-value" title="{hw.net_label}">{hw.net_label}</div>
+                    <span class="hw-net-status" id="net-status" title=""></span>
                 </div>
-                <div class="hw-net-col">
-                    <span class="hw-net-line hw-net-out"><span class="hw-net-arrow">↑</span><span id="net-out">0 B/s</span></span>
-                    <span class="hw-net-line hw-net-in"><span class="hw-net-arrow">↓</span><span id="net-in">0 B/s</span></span>
+                <div class="hw-net-mid">
+                    <div class="hw-net-col">
+                        <span class="hw-net-line hw-net-out"><span class="hw-net-arrow">↑</span><span id="net-out">0 B/s</span></span>
+                        <span class="hw-net-line hw-net-in"><span class="hw-net-arrow">↓</span><span id="net-in">0 B/s</span></span>
+                    </div>
+                    <div class="hw-spark-box" title="Network throughput — last 30 samples (~60 s), auto-scaled to the rolling peak">
+                        <span class="hw-net-peak" id="net-peak">30s peak: 0 B/s</span>
+                        <div class="hw-net-spark-wrap">
+                            <svg id="net-sparkline" viewBox="0 0 150 40" preserveAspectRatio="none" role="img" aria-label="60-second network throughput sparkline">
+                                <defs>
+                                    <linearGradient id="net-rx-grad" x1="0" y1="0" x2="0" y2="1">
+                                        <stop offset="0%" stop-color="#34d399" stop-opacity="0.35"/>
+                                        <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.03"/>
+                                    </linearGradient>
+                                </defs>
+                                <line class="hw-spark-baseline" x1="0" y1="38" x2="150" y2="38" vector-effect="non-scaling-stroke"/>
+                                <polygon id="net-rx-area" points="0,38 150,38" fill="url(#net-rx-grad)"/>
+                                <polyline id="net-tx-line" points="0,38 150,38" fill="none" vector-effect="non-scaling-stroke"/>
+                                <polyline id="net-rx-line" points="0,38 150,38" fill="none" vector-effect="non-scaling-stroke"/>
+                            </svg>
+                        </div>
+                    </div>
                 </div>
                 <div class="hw-caption" title="{hw.net_tooltip}"><span class="hw-cat">Connected :</span> {hw.net_sub.replace("Connected:", "").strip()}</div>
             </div>
         </div>
         <script>
         const TELEMETRY_URL = "{telemetry_url}";
+        // 2026-12-23 fix (browser-side freeze): st.iframe renders this banner in a
+        // SANDBOXED srcdoc iframe, so the /metrics fetch is CROSS-ORIGIN (the
+        // frame's origin is "null" or the Streamlit page origin — never
+        // 127.0.0.1:<port>) and Chromium/Edge additionally run a Private Network
+        // Access preflight against the loopback target. The server now answers
+        // both with the full CORS + Access-Control-Allow-Private-Network grant
+        // (core/telemetry.py::_CORS_PNA_HEADERS). If a fetch STILL fails (dead
+        // server, proxy, CSP), the error is SURFACED on the Wi-Fi card — tooltip
+        // plus a subtle amber glyph — instead of being swallowed into a silent,
+        // frozen "0 B/s". Poll cadence: 2 s, with an in-flight guard so a stalled
+        // fetch never stacks polls on top of each other.
+        function setNetStatus(msg) {{
+            const card = document.getElementById("net-card");
+            const dot = document.getElementById("net-status");
+            if (card) {{
+                if (msg) {{ card.setAttribute("title", msg); }} else {{ card.removeAttribute("title"); }}
+            }}
+            if (dot) {{
+                dot.textContent = msg ? "\u26a0" : "";
+                dot.setAttribute("title", msg || "");
+            }}
+        }}
+        function setText(id, value) {{
+            if (value === undefined || value === null) return;
+            const el = document.getElementById(id);
+            if (el) el.textContent = value;
+        }}
+        function setBar(id, pct) {{
+            if (pct === undefined || pct === null) return;
+            const el = document.getElementById(id);
+            if (el) el.style.width = pct + "%";
+        }}
+        // --- 60-second network sparkline (2026-12-23 UX) ---------------------------
+        // Fixed-capacity 30-slot RING BUFFERS (~60 s at the existing 2 s poll
+        // cadence below) — ZERO extra HTTP requests and ZERO extra Python CPU:
+        // every sample piggybacks the /metrics poll that already feeds #net-in /
+        // #net-out. Both buffers start zero-filled, so the first paint AND every
+        // no-data state (Live Monitor just re-enabled, empty telemetry URL, feed
+        // down) render the same clean flat idle baseline. Download (↓) is drawn
+        // as an emerald polyline over a subtle gradient area; upload (↑) as an
+        // amber polyline. Both auto-scale to the SHARED rolling peak, so the two
+        // directions stay visually comparable; #net-peak carries the tiny
+        // "60s peak: ..." readout as a compact header row ABOVE the SVG (it
+        // never overlaps the graph — 2026-12-23 follow-up to the screenshot
+        // that caught the old floating chip sitting on the upper peaks).
+        const SPARK_N = 15;
+        const rxHist = new Array(SPARK_N).fill(0);
+        const txHist = new Array(SPARK_N).fill(0);
+        const SPARK_W = 150;   // viewBox width  — keep in sync with the <svg> markup
+        const SPARK_H = 40;    // viewBox height — keep in sync with the <svg> markup
+        const SPARK_PAD_T = 3; // headroom so a peak never touches the top edge
+        const SPARK_PAD_B = 2; // baseline offset — the flat idle line sits here
+        function ringPush(hist, v) {{
+            hist.push(v);
+            if (hist.length > SPARK_N) hist.shift();
+        }}
+        // "6.9 KB/s" -> bytes/second. Units mirror core.telemetry._fmt_net_rate
+        // (B/s, KB/s, MB/s — binary 1024 steps); unparseable text -> 0. Written
+        // with endsWith/slice only — no regex escapes to fight the f-string.
+        function parseNetRate(text) {{
+            if (typeof text !== "string") return 0;
+            let t = text.trim();
+            let unit = "";
+            for (const suffix of ["MB/s", "KB/s", "B/s"]) {{
+                if (t.endsWith(suffix)) {{ unit = suffix.slice(0, -2); t = t.slice(0, t.length - suffix.length); break; }}
+            }}
+            if (unit !== "MB" && unit !== "KB" && unit !== "B") return 0;
+            t = t.trim();
+            // The numeric part must be pure digits/dots — rejects mismatches
+            // like "6.9 GB/s" (ends with "B/s" but is NOT a B/s value) that
+            // parseFloat alone would silently read as 6.9 bytes.
+            if (!/^[0-9.]+$/.test(t)) return 0;
+            const v = parseFloat(t);
+            if (!isFinite(v) || v < 0) return 0;
+            if (unit === "MB") return v * 1024 * 1024;
+            if (unit === "KB") return v * 1024;
+            return v;
+        }}
+        // Mirror of _fmt_net_rate for the peak readout (same thresholds/units).
+        function fmtNetRate(bps) {{
+            if (bps >= 1024 * 1024) return (bps / (1024 * 1024)).toFixed(1) + " MB/s";
+            if (bps >= 1024) return (bps / 1024).toFixed(1) + " KB/s";
+            return Math.round(Math.max(0, bps)) + " B/s";
+        }}
+        function renderSpark() {{
+            let peak = 0;
+            for (let i = 0; i < SPARK_N; i++) {{
+                if (rxHist[i] > peak) peak = rxHist[i];
+                if (txHist[i] > peak) peak = txHist[i];
+            }}
+            const scaleBase = SPARK_H - SPARK_PAD_T - SPARK_PAD_B;
+            // peak === 0 -> scale stays 0 -> every point lands on the baseline:
+            // the flat idle trace goes through the exact same code path.
+            const scale = peak > 0 ? scaleBase / peak : 0;
+            const step = SPARK_W / (SPARK_N - 1);
+            const rxPts = [];
+            const txPts = [];
+            for (let i = 0; i < SPARK_N; i++) {{
+                const x = (i * step).toFixed(1);
+                rxPts.push(x + "," + (SPARK_H - SPARK_PAD_B - rxHist[i] * scale).toFixed(1));
+                txPts.push(x + "," + (SPARK_H - SPARK_PAD_B - txHist[i] * scale).toFixed(1));
+            }}
+            const rxStr = rxPts.join(" ");
+            const txLine = document.getElementById("net-tx-line");
+            const rxLine = document.getElementById("net-rx-line");
+            const rxArea = document.getElementById("net-rx-area");
+            const peakEl = document.getElementById("net-peak");
+            if (txLine) txLine.setAttribute("points", txPts.join(" "));
+            if (rxLine) rxLine.setAttribute("points", rxStr);
+            // Close the download area along the bottom edge -> gradient fill.
+            if (rxArea) rxArea.setAttribute("points", rxStr + " " + SPARK_W + "," + SPARK_H + " 0," + SPARK_H);
+            if (peakEl) peakEl.textContent = "30s peak: " + fmtNetRate(peak);
+        }}
+        renderSpark();  // paint the flat idle baseline before the first poll lands
+        let pollInFlight = false;
         async function refreshHw() {{
             // Phase-3 hardening (2026-12-22): ensure_telemetry_server degrades to
             // "" when the port-0 bind fails (OSError) — fetching "" would hit the
-            // page URL itself, so skip the refresh loop entirely in that case.
-            if (!TELEMETRY_URL) return;
+            // page URL itself, so skip the round-trip and SAY SO on the card.
+            if (!TELEMETRY_URL) {{ setNetStatus("Telemetry server unavailable (port bind failed)"); return; }}
+            if (pollInFlight) return;
+            pollInFlight = true;
             try {{
                 const r = await fetch(TELEMETRY_URL, {{ cache: "no-store" }});
-                if (!r.ok) return;
+                if (!r.ok) throw new Error("HTTP " + r.status);
                 const d = await r.json();
-                document.getElementById("gpu-bar").style.width = d.gpu_pct + "%";
-                document.getElementById("gpu-pct").textContent = d.vram_pct_str ?? Math.round(d.gpu_pct) + "%";
-                document.getElementById("ram-bar").style.width = d.ram_pct + "%";
-                document.getElementById("ram-pct").textContent = d.ram_pct_str;
-                document.getElementById("cpu-bar").style.width = d.cpu_pct + "%";
-                document.getElementById("cpu-pct").textContent = d.cpu_pct_str;
-                document.getElementById("disk-val").textContent = d.disk_val;
-                document.getElementById("disk-bar").style.width = d.disk_pct + "%";
-                document.getElementById("disk-pct").textContent = d.disk_pct_str;
-                document.getElementById("net-in").textContent = d.net_in;
-                document.getElementById("net-out").textContent = d.net_out;
-            }} catch (e) {{}}
+                setBar("gpu-bar", d.gpu_pct);
+                setText("gpu-pct", d.vram_pct_str ?? Math.round(d.gpu_pct) + "%");
+                setBar("ram-bar", d.ram_pct);
+                setText("ram-pct", d.ram_pct_str);
+                setBar("cpu-bar", d.cpu_pct);
+                setText("cpu-pct", d.cpu_pct_str);
+                setText("disk-val", d.disk_val);
+                setBar("disk-bar", d.disk_pct);
+                setText("disk-pct", d.disk_pct_str);
+                setText("net-in", d.net_in);
+                setText("net-out", d.net_out);
+                // Feed the 60 s sparkline ring buffers from the SAME poll (no
+                // extra request): d.net_in is download (↓ rx), d.net_out upload.
+                ringPush(rxHist, parseNetRate(d.net_in));
+                ringPush(txHist, parseNetRate(d.net_out));
+                renderSpark();
+                setNetStatus("");  // link is live again — clear any stale warning
+            }} catch (e) {{
+                // Surface, never swallow: a CORS-blocked or dead endpoint used to
+                // freeze the Wi-Fi card at "0 B/s" with no clue anywhere on screen.
+                setNetStatus("Live telemetry unreachable: " + (e && e.message ? e.message : String(e)));
+            }} finally {{
+                pollInFlight = false;
+            }}
         }}
         setTimeout(refreshHw, 300);
-        setInterval(refreshHw, 2500);
+        setInterval(refreshHw, 2000);
         </script>
     </body>
     </html>
@@ -1734,8 +1979,12 @@ def _render_hardware_banner() -> None:
     # clipping them (assets/style_state_blue_sky_amber.css), so a long hardware
     # name ("RTX 5090", "64 GB DDR5", "Ultra 9 275HX", "Wi-Fi 7") takes a second
     # line and grows the card — the iframe needs the extra 18px or that second
-    # line is cut off at the bottom edge.
-    st.iframe(banner_html, height=160)
+    # line is cut off at the bottom edge. The 2026-12-23 net-card sparkline row
+    # (.hw-net-mid) is budgeted INSIDE this same 160px — #net-card tightens its
+    # flex gap to 8px, and the spark column is a ~12px peak header + a 32px
+    # canvas (~46px total), so even a 2-line caption never gets pushed past
+    # the bottom edge (body overflow:hidden would clip it).
+    st.iframe(banner_html, height=165)
 
 
 def main() -> None:
@@ -1747,7 +1996,9 @@ def main() -> None:
 
     render_sidebar(header_fn=_render_home_header)
 
-    gguf_models = discover_gguf_models(BASE_DIR / "models")
+    # Cached scan (cold-start task, 2026-12-23): widget reruns no longer rescan
+    # models/ on every interaction; the 15 s TTL keeps fresh downloads prompt.
+    gguf_models = _cached_discover_gguf(BASE_DIR / "models")
     detected = detect_platform()
     resolved_plat = detected if st.session_state["platform_choice"] == "auto" else st.session_state["platform_choice"]
     info = get_installed_info(BASE_DIR / "tools", resolved_plat)

@@ -55,7 +55,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-import polars as pl
+# polars is imported LAZILY inside the three render helpers that build
+# dataframes (cold-start task, 2026-12-23): _render_suite_preview,
+# _render_summary_table and _render_leaderboard_view.
 import streamlit as st
 from openai import OpenAI
 
@@ -2115,6 +2117,8 @@ def _render_suite_config(profile_a: dict | None) -> tuple[str, dict, str]:
 
 def _render_suite_preview(source: str, cfg: dict, sig: str) -> None:
     """Pre-run suite preview (P1#5) + the prepare button + loader warnings."""
+    import polars as pl  # lazy (cold-start task, 2026-12-23)
+
     cached = st.session_state.get("eval2_suite")
     fresh = isinstance(cached, dict) and cached.get("sig") == sig and cached.get("items")
     if fresh:
@@ -2356,6 +2360,8 @@ def _perf_caption(row: dict, role: str) -> str:
 
 
 def _render_summary_table(report: erep.RunReport) -> None:
+    import polars as pl  # lazy (cold-start task, 2026-12-23)
+
     st.markdown("#### 📋 Summary Metrics")
     sm = report.summary_metrics if isinstance(report.summary_metrics, dict) else {}
     block_a = sm.get("model_a") if isinstance(sm.get("model_a"), dict) else {}
@@ -2783,6 +2789,8 @@ def _render_results_view() -> None:
 
 # --- View 3: Personal Leaderboard & History (Pillar 4) -------------------------------------
 def _render_leaderboard_view() -> None:
+    import polars as pl  # lazy (cold-start task, 2026-12-23)
+
     st.markdown("### 🏆 Cross-Run Personal Leaderboard & History")
     st.caption(
         "Data flywheel (Pillar 4): every `runs/eval/*/meta.json` is flattened with **Polars** "

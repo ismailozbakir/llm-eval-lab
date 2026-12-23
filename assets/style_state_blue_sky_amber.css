@@ -223,6 +223,112 @@ div[data-testid="stAlert"] code {
 }
 
 /* ==========================================================================
+   60-Second Network Sparkline — right half of the Wi-Fi 7 card (2026-12-23 UX)
+
+   Zero-dependency inline <svg> (no chart library, no canvas): the banner JS
+   pushes every /metrics poll into a fixed 30-slot ring buffer (~60 s at the
+   2 s cadence) and re-renders two polylines plus a gradient area fill. The
+   static markup ships a FLAT baseline (points="0,38 150,38"), which doubles
+   as the clean idle look before the first sample / with the feed down. The
+   whole row is budgeted inside the fixed 160px banner iframe: #net-card
+   tightens its flex gap 10px -> 8px, and the spark column is a ~12px peak
+   header row + a 32px canvas (~46px total), so even a 2-line caption can
+   never be pushed past the bottom edge (body overflow:hidden would clip it).
+   2026-12-23 follow-up: the #net-peak readout used to float ABSOLUTELY over
+   the SVG and sat on top of the graph's upper peaks — it now owns its own
+   right-aligned header row above the canvas and can never overlap any part
+   of the trace.
+   ========================================================================== */
+#net-card {
+    gap: 8px;
+}
+
+.hw-net-mid {
+    display: flex;
+    align-items: stretch;
+    gap: 10px;
+    width: 100%;
+    min-height: 42px;
+}
+
+.hw-net-mid .hw-net-col {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+/* Right half of the card: peak header label ABOVE the sparkline canvas —
+   right-aligned column, no overlap between the readout and the graph. */
+.hw-spark-box {
+    flex: 0 0 46%;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 2px;
+}
+
+.hw-net-spark-wrap {
+    /* border-box: 32px outer = 30px canvas + 2px border under EITHER box
+       sizing model, so the SVG (height:100%) can never overflow the frame
+       and get clipped by overflow:hidden. */
+    box-sizing: border-box;
+    width: 100%;
+    height: 32px;
+    border: 1px solid #232936;
+    border-radius: 6px;
+    background: linear-gradient(180deg, rgba(35, 41, 54, 0.35), rgba(24, 28, 36, 0.12));
+    overflow: hidden;
+}
+
+#net-sparkline {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
+.hw-spark-baseline {
+    stroke: #334155;
+    stroke-width: 1;
+}
+
+/* Download (↓): emerald stroke over the subtle emerald→cyan gradient fill. */
+#net-rx-line {
+    stroke: #34d399;
+    stroke-width: 1.6;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+}
+
+#net-rx-area {
+    stroke: none;
+}
+
+/* Upload (↑): amber stroke, matching the .hw-net-out accent. */
+#net-tx-line {
+    stroke: #fbbf24;
+    stroke-width: 1.4;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+    opacity: 0.9;
+}
+
+/* Tiny, subtle rolling-peak readout: a compact right-aligned header row
+   ABOVE the SVG (its own flex row in .hw-spark-box). No background chip /
+   border anymore — it never overlaps the graph, so no translucent backing
+   is needed to stay legible; narrow cards ellipsize it gracefully. */
+.hw-net-peak {
+    max-width: 100%;
+    font-size: 0.63rem;
+    font-weight: 600;
+    line-height: 1.25;
+    color: #7d8aa0;
+    text-align: right;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* ==========================================================================
    Sticky Top Hardware Telemetry Bar (0px Jump, Zero-Leak Pure CSS)
    ========================================================================== */
 div[data-testid="stMainBlockContainer"],

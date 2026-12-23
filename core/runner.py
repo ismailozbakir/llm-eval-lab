@@ -20,11 +20,123 @@ from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 
-import torch
-from huggingface_hub import HfApi, hf_hub_url
-from openai import OpenAI
-import transformers
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, StoppingCriteria, StoppingCriteriaList
+# --- Lazy heavy-ML imports (cold-start tasks, 2026-12-23) ------------------------
+# ``torch`` + ``transformers`` (plus the ``Auto*``/``Stopping*`` classes resolved
+# from them) used to be imported at module top and accounted for ~12 s of the
+# ~14 s cold ``import app`` — pure startup latency for libraries the first paint
+# never touches. Pass 2 (same day) moved ``openai`` (~1.8 s) and the
+# ``huggingface_hub`` classes (``HfApi`` / ``hf_hub_url``) onto the same
+# pattern. They are now resolved lazily:
+#
+#   * the module attributes below STAY DEFINED (``None`` until first use) so the
+#     test fixture's ``monkeypatch.setattr(runner, "torch", stub)``-style
+#     patching (tests/test_runner.py::stub_ml_dependencies) and the
+#     ``setattr(runner, "HfApi"/"OpenAI", fake)`` helpers keep working — and the
+#     sys.modules stubs that fixture installs are picked up on first resolve;
+#   * every call site goes through ``_use_torch()`` / ``_use_transformers()`` /
+#     ``_use_hf_classes()`` / ``_use_hf_hub()`` / ``_use_openai()`` /
+#     ``_cancel_stopping_criteria_cls()``, which import on demand, NEVER clobber
+#     an already-patched global, and cache the result on the module global (one
+#     import per process at most);
+#   * ``snapshot_download`` / ``HF_HUB_CACHE`` stay function-local imports —
+#     tests patch them on the ``huggingface_hub`` module itself, which a local
+#     ``from huggingface_hub import ...`` picks up at call time.
+torch = None  # lazy — _use_torch(); kept as a module attr for test patching
+transformers = None  # lazy — _use_transformers()
+AutoConfig = None  # lazy — _use_hf_classes()
+AutoTokenizer = None  # lazy — _use_hf_classes()
+AutoModelForCausalLM = None  # lazy — _use_hf_classes()
+StoppingCriteria = None  # lazy — _use_hf_classes()
+StoppingCriteriaList = None  # lazy — _use_hf_classes()
+OpenAI = None  # lazy — _use_openai(); kept as a module attr for test patching
+HfApi = None  # lazy — _use_hf_hub(); kept as a module attr for test patching
+hf_hub_url = None  # lazy — _use_hf_hub(); kept as a module attr for test patching
+
+
+def _use_torch():
+    """Return the module-global ``torch``, importing the real module on first use.
+
+    Honours monkeypatched globals (tests stub ``runner.torch``): a non-None
+    value is returned as-is and never overwritten.
+    """
+    global torch
+    if torch is None:
+        import torch as _torch
+
+        torch = _torch
+    return torch
+
+
+def _use_transformers():
+    """Return the module-global ``transformers`` module, lazily imported."""
+    global transformers
+    if transformers is None:
+        import transformers as _tf
+
+        transformers = _tf
+    return transformers
+
+
+def _use_hf_classes():
+    """Materialize the lazily-imported ``transformers`` class globals.
+
+    Fills ONLY the attributes that are still ``None`` — a value installed via
+    ``monkeypatch.setattr(runner, ...)`` in tests is never clobbered. Idempotent
+    and cheap after the first call (five ``is None`` checks).
+    """
+    global AutoConfig, AutoTokenizer, AutoModelForCausalLM, StoppingCriteria, StoppingCriteriaList
+    if (
+        AutoConfig is None
+        or AutoTokenizer is None
+        or AutoModelForCausalLM is None
+        or StoppingCriteria is None
+        or StoppingCriteriaList is None
+    ):
+        tf = _use_transformers()
+        if AutoConfig is None:
+            AutoConfig = tf.AutoConfig
+        if AutoTokenizer is None:
+            AutoTokenizer = tf.AutoTokenizer
+        if AutoModelForCausalLM is None:
+            AutoModelForCausalLM = tf.AutoModelForCausalLM
+        if StoppingCriteria is None:
+            StoppingCriteria = tf.StoppingCriteria
+        if StoppingCriteriaList is None:
+            StoppingCriteriaList = tf.StoppingCriteriaList
+
+
+def _use_openai():
+    """Return the module-global ``OpenAI``, importing the real class on first use.
+
+    Honours monkeypatched globals (tests patch ``runner.OpenAI`` — the
+    ``_patch_module_openai`` helpers in tests/test_anthropic_integration.py and
+    the stub_ml_dependencies fixture): a non-None value is returned as-is and
+    never overwritten.
+    """
+    global OpenAI
+    if OpenAI is None:
+        from openai import OpenAI as _OpenAI
+
+        OpenAI = _OpenAI
+    return OpenAI
+
+
+def _use_hf_hub():
+    """Materialize the lazily-imported ``huggingface_hub`` class globals.
+
+    Fills ONLY the attributes that are still ``None`` — ``monkeypatch.setattr(
+    runner, "HfApi", fake)``-style patching (tests/test_runner.py) is never
+    clobbered. Call sites read the bare module globals at CALL time, so a
+    patched fake wins; idempotent and cheap after the first call.
+    """
+    global HfApi, hf_hub_url
+    if HfApi is None or hf_hub_url is None:
+        import huggingface_hub as _hub
+
+        if HfApi is None:
+            HfApi = _hub.HfApi
+        if hf_hub_url is None:
+            hf_hub_url = _hub.hf_hub_url
 
 
 logger = logging.getLogger(__name__)
@@ -106,6 +218,7 @@ def _format_hf_exception(model_id_or_path: str, exc: Exception) -> RuntimeError:
 
 def _validate_causal_lm_config(model_id_or_path: str, local_only: bool = False) -> None:
     """Fail fast before downloading weights if the repo is an embedding or non-generative model."""
+    _use_hf_classes()  # lazy transformers (cold-start task): materialize AutoConfig
     cfg = None
     try:
         cfg = AutoConfig.from_pretrained(model_id_or_path, local_files_only=True)
@@ -253,6 +366,11 @@ def _ensure_hf_model_cached(
     should_stop: Callable[[], bool] | None = None,
 ) -> Path:
     """Download HF repo files with real-time progress + instant stop/cancel cleanup."""
+    # huggingface_hub stays lazy (cold-start task): HfApi/hf_hub_url resolve via
+    # the module-global placeholder pattern (so ``setattr(runner, "HfApi", fake)``
+    # test patching works), while snapshot_download/HF_HUB_CACHE stay function-
+    # local — tests patch them on the huggingface_hub module itself.
+    _use_hf_hub()
     from huggingface_hub import snapshot_download
     from huggingface_hub.constants import HF_HUB_CACHE
 
@@ -398,7 +516,7 @@ def list_hf_gguf_files(repo_id: str, hf_token: str | None = None) -> list[tuple[
     clean_id = (repo_id or "").strip()
     if not clean_id or "/" not in clean_id or Path(clean_id).exists():
         return []
-    from huggingface_hub import HfApi
+    _use_hf_hub()  # lazy huggingface_hub; test-patchable module global
 
     tok = (hf_token or os.getenv("HF_TOKEN") or "").strip() or None
     api = HfApi(token=tok)
@@ -422,7 +540,7 @@ def ensure_hf_gguf_downloaded(
     should_stop: Callable[[], bool] | None = None,
 ) -> Path:
     """Download a single .gguf file from Hugging Face Hub directly into local models_dir."""
-    from huggingface_hub import hf_hub_url
+    _use_hf_hub()  # lazy huggingface_hub; test-patchable module global
 
     tok = (hf_token or os.getenv("HF_TOKEN") or "").strip() or None
 
@@ -852,6 +970,8 @@ def get_hf_model_dtype_label(repo_id_or_path: str, hf_token: str | None = None) 
 
     if "/" in raw and not p.exists():
         try:
+            _use_hf_hub()  # lazy (cold-start task); test-patchable module global
+
             tok = (hf_token or os.getenv("HF_TOKEN") or "").strip() or None
             api = HfApi(token=tok)
             info = api.model_info(repo_id=raw)
@@ -1050,6 +1170,7 @@ def search_local_models(query: str, project_models_dir: str | Path = "models") -
 
 def free_vram() -> None:
     gc.collect()
+    torch = _use_torch()  # lazy torch (cold-start task); resolves/caches the global
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
@@ -1922,6 +2043,7 @@ def fetch_openai_models(
             key = resolve_local_api_key(clean_url)
         else:
             key = os.getenv("OPENAI_API_KEY", "").strip() or "local"
+    _use_openai()  # lazy openai (cold-start pass 2); test-patchable module global
     try:
         if stop_check is not None and stop_check():
             raise RunStopped("Model listing cancelled by user.")
@@ -2586,6 +2708,7 @@ def run_openai_compatible_batch(
             key = resolve_local_api_key(clean_url)
         else:
             key = os.getenv("OPENAI_API_KEY", "").strip() or "local"
+    _use_openai()  # lazy openai (cold-start pass 2); test-patchable module global
     client = OpenAI(base_url=clean_url, api_key=key, timeout=request_timeout, max_retries=1)
 
     results: list[dict] = []
@@ -2690,33 +2813,50 @@ def _validate_items(items: list[dict]) -> None:
         raise ValueError("Invalid items: " + "; ".join(problems))
 
 
-class _CancelStoppingCriteria(StoppingCriteria):
-    """Stops HF token generation on cancel and emits live token progress."""
+# Lazy class (cold-start task, 2026-12-23): its base class lives in
+# ``transformers``, which is no longer imported at module top — so the class is
+# materialized on first use by ``_cancel_stopping_criteria_cls()`` and cached on
+# this module global (``core.runner._CancelStoppingCriteria`` stays a valid
+# attribute afterwards, and test stubs' ``StoppingCriteria = object`` base is
+# picked up through sys.modules like every other lazy resolve).
+_CancelStoppingCriteria = None
 
-    def __init__(
-        self,
-        should_stop: Callable[[], bool] | None = None,
-        on_token: Callable[[int], None] | None = None,
-    ) -> None:
-        self._should_stop = should_stop
-        self._on_token = on_token
-        self._prompt_len: int | None = None
-        self._last_ui = 0.0
 
-    def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
-        if self._should_stop is not None and self._should_stop():
-            return True
-        if self._on_token is not None:
-            if self._prompt_len is None:
-                self._prompt_len = int(input_ids.shape[1])
+def _cancel_stopping_criteria_cls():
+    """Return the ``_CancelStoppingCriteria`` class, building it on first call."""
+    global _CancelStoppingCriteria
+    if _CancelStoppingCriteria is None:
+        from transformers import StoppingCriteria
 
-            now = time.monotonic()
-            if now - self._last_ui >= 0.10:
-                self._last_ui = now
-                gen_so_far = max(1, int(input_ids.shape[1]) - self._prompt_len)
-                self._on_token(gen_so_far)
+        class _CancelStoppingCriteria(StoppingCriteria):
+            """Stops HF token generation on cancel and emits live token progress."""
 
-        return False
+            def __init__(
+                self,
+                should_stop: Callable[[], bool] | None = None,
+                on_token: Callable[[int], None] | None = None,
+            ) -> None:
+                self._should_stop = should_stop
+                self._on_token = on_token
+                self._prompt_len: int | None = None
+                self._last_ui = 0.0
+
+            def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+                if self._should_stop is not None and self._should_stop():
+                    return True
+                if self._on_token is not None:
+                    if self._prompt_len is None:
+                        self._prompt_len = int(input_ids.shape[1])
+
+                    now = time.monotonic()
+                    if now - self._last_ui >= 0.10:
+                        self._last_ui = now
+                        gen_so_far = max(1, int(input_ids.shape[1]) - self._prompt_len)
+                        self._on_token(gen_so_far)
+
+                return False
+
+    return _CancelStoppingCriteria
 
 
 def _strip_think_tags(text: str) -> str:
@@ -2975,6 +3115,7 @@ def _start_verified_server(
                     model_label=model_file.name,
                     should_stop=should_stop,
                 )
+                _use_openai()  # lazy openai (cold-start pass 2); test-patchable global
                 client = OpenAI(base_url=f"{base_url}/v1", api_key="local", timeout=10, max_retries=0)
                 served = [m.id for m in client.models.list().data]
                 if not any(model_file.name in mid or model_file.stem in mid for mid in served):
@@ -3748,6 +3889,7 @@ def run_gguf_batch(
 
     results: list[dict] = []
     try:
+        _use_openai()  # lazy openai (cold-start pass 2); test-patchable module global
         client = OpenAI(
             base_url=f"{base_url}/v1", api_key="local",
             timeout=request_timeout, max_retries=1,
@@ -3833,8 +3975,9 @@ def run_gguf_batch(
 
 
 def _transformers_version_tuple() -> tuple[int, int]:
+    tf = _use_transformers()  # lazy transformers (cold-start task)
     parts: list[int] = []
-    for chunk in str(transformers.__version__).split(".")[:2]:
+    for chunk in str(tf.__version__).split(".")[:2]:
         m = re.match(r"\d+", chunk)
         parts.append(int(m.group()) if m else 0)
     while len(parts) < 2:
@@ -3924,6 +4067,10 @@ def _load_hf_model(
     progress_cb: Callable[[float, float, str], None] | None = None,
     model_label: str = "",
 ) -> AutoModelForCausalLM:
+    # The return annotation stays a lazily-evaluated string (PEP 563 via
+    # `from __future__ import annotations`); materialize the global here so the
+    # from_pretrained call below resolves (lazy import, cold-start task).
+    _use_hf_classes()
     tv = _transformers_version_tuple()
     dtype_kw = "dtype" if tv >= (4, 56) else "torch_dtype"
     base_kw: dict[str, Any] = {"local_files_only": True} if local_only else {}
@@ -3985,6 +4132,12 @@ def run_hf_batch(
     if not items:
         logger.warning("run_hf_batch: items is empty.")
         return []
+
+    # Lazy heavy ML imports (cold-start task, 2026-12-23): resolve through the
+    # module-global helpers so monkeypatched stubs (tests/test_runner.py) win
+    # and the real torch/transformers load at most once per process.
+    torch = _use_torch()
+    _use_hf_classes()
 
     if torch.cuda.is_available():
         device = "cuda"
@@ -4077,11 +4230,11 @@ def run_hf_batch(
                         )
 
                     gen_kwargs["stopping_criteria"] = StoppingCriteriaList(
-                        [_CancelStoppingCriteria(should_stop=should_stop, on_token=_hf_tok_cb)]
+                        [_cancel_stopping_criteria_cls()(should_stop=should_stop, on_token=_hf_tok_cb)]
                     )
                 elif should_stop is not None:
                     gen_kwargs["stopping_criteria"] = StoppingCriteriaList(
-                        [_CancelStoppingCriteria(should_stop=should_stop)]
+                        [_cancel_stopping_criteria_cls()(should_stop=should_stop)]
                     )
 
                 if device == "cuda":

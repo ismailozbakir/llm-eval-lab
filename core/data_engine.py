@@ -11,9 +11,12 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
 
-import pandas as pd
-import polars as pl
-
+# pandas/polars are imported LAZILY inside the helpers that actually touch them
+# at runtime (cold-start pass 2, 2026-12-23): they are this module's only heavy
+# consumers (~1.2 s combined) and data_engine sits on app.py's startup path
+# (app -> core.judge -> core.data_engine). Signature annotations keep
+# referencing ``pd``/``pl`` as lazily-evaluated strings (PEP 563 via the
+# __future__ import above) — those need no import.
 logger = logging.getLogger(__name__)
 
 EngineType = Literal["polars", "pandas"]
@@ -26,6 +29,8 @@ WINNER_TIE = "Tie"
 
 def _is_missing(val: Any) -> bool:
     """Detect missing/invalid values such as None, float('nan'), +/-inf, or pd.NA."""
+    import pandas as pd  # lazy (cold-start pass 2, 2026-12-23)
+
     if val is None:
         return True
     if isinstance(val, float):
@@ -104,6 +109,9 @@ def _check_engine(engine: str) -> None:
 
 
 def _check_df_type(df: Any, engine: EngineType, name: str = "df") -> None:
+    import pandas as pd  # lazy (cold-start pass 2, 2026-12-23)
+    import polars as pl  # lazy (cold-start pass 2, 2026-12-23)
+
     expected = pl.DataFrame if engine == "polars" else pd.DataFrame
     if not isinstance(df, expected):
         raise TypeError(
@@ -113,6 +121,8 @@ def _check_df_type(df: Any, engine: EngineType, name: str = "df") -> None:
 
 
 def _df_len(df: pl.DataFrame | pd.DataFrame) -> int:
+    import polars as pl  # lazy (cold-start pass 2, 2026-12-23)
+
     return df.height if isinstance(df, pl.DataFrame) else len(df)
 
 
@@ -145,6 +155,8 @@ def _require_cols(df: pl.DataFrame | pd.DataFrame, cols: Iterable[str], df_name:
 
 
 def _col_values(df: pl.DataFrame | pd.DataFrame, col: str) -> list[Any]:
+    import polars as pl  # lazy (cold-start pass 2, 2026-12-23)
+
     if isinstance(df, pl.DataFrame):
         return df[col].to_list()
     return df[col].tolist()
@@ -208,6 +220,9 @@ def read_jsonl(
     streaming ``scan_ndjson`` reader (opt-in; the crash site was the eager
     file reader).
     """
+    import pandas as pd  # lazy (cold-start pass 2, 2026-12-23)
+    import polars as pl  # lazy (cold-start pass 2, 2026-12-23)
+
     _check_engine(engine)
     p = Path(path)
     if not p.exists():
@@ -352,6 +367,9 @@ def _extract_benchmark_metrics(
 
 
 def _to_frame(rows: list[dict[str, Any]], engine: EngineType) -> pl.DataFrame | pd.DataFrame:
+    import pandas as pd  # lazy (cold-start pass 2, 2026-12-23)
+    import polars as pl  # lazy (cold-start pass 2, 2026-12-23)
+
     return pl.DataFrame(rows) if engine == "polars" else pd.DataFrame(rows)
 
 
@@ -433,6 +451,9 @@ def group_scores_by_column(
     engine: EngineType = "polars",
 ) -> pl.DataFrame | pd.DataFrame:
     """Group by a column, compute mean values, and optionally append 'Diff (B - A)'."""
+    import pandas as pd  # lazy (cold-start pass 2, 2026-12-23)
+    import polars as pl  # lazy (cold-start pass 2, 2026-12-23)
+
     _check_engine(engine)
     _check_df_type(df, engine, "df")
     if not value_cols:
