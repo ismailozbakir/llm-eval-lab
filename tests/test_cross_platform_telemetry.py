@@ -7,6 +7,7 @@ import platform
 import re
 import sys
 import threading
+import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -351,6 +352,230 @@ def test_all_windll_calls_in_telemetry_modules_have_argtypes() -> None:
     for dll, fname in sorted(call_sites):
         fn = getattr(getattr(ctypes.windll, dll), fname)
         assert fn.argtypes is not None, f"ctypes.windll.{dll}.{fname} has no argtypes"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-23 network-card regression suite: PHYSICAL-adapter selection, 32-bit
+# counter WRAPAROUND and adapter-set RE-BASELINING.
+#
+# The banner used to (a) sum every oper-status-5 row of ``GetIfTable`` — on a
+# dev box that is 50 rows for two real NICs, including the WFP/QoS/"Native
+# WiFi" BINDINGS that repeat the physical adapter's counters 4x and the idle
+# Hyper-V virtual adapters — and (b) answer a 32-bit counter rollover
+# (``dwInOctets`` wraps every 4 GiB) with a silent 0 B/s. Everything here is
+# OFFLINE: the per-platform row builders are stubbed, no HTTP, no real traffic.
+# ---------------------------------------------------------------------------
+
+_WIFI = "Killer(TM) Wi-Fi 7 BE1750x 320MHz Wireless Network Adapter (BE200NGW)"
+_ETHERNET = "Realtek Gaming 2.5GbE Family Controller"
+_U32 = 2 ** 32
+
+
+def _row(key: str, *, type_: int = 6, oper: int = 5, descr: str = _WIFI,
+         rx: int = 0, tx: int = 0) -> dict:
+    """One synthetic ``GetIfTable`` row (the shape ``_pick_net_rows`` consumes)."""
+    return {"key": key, "type": type_, "oper": oper, "descr": descr, "rx": rx, "tx": tx}
+
+
+def test_pick_net_rows_keeps_only_physical_oper_up_non_virtual_adapters() -> None:
+    """The 50-row reality of one Windows box collapses to the ONE real adapter.
+
+    Rows mirror a live ``GetIfTable`` dump: the physical Wi-Fi NIC, its four
+    filter/scheduler BINDINGS (same counters, 4x inflation), the Hyper-V virtual
+    adapters, the WAN miniports, the loopback pseudo-interface, the Teredo
+    tunnel, the Bluetooth PAN, the kernel-debug binding and the unplugged NIC.
+    """
+    rows = [
+        _row("15", type_=71, descr=_WIFI, rx=4_143_617_336, tx=837_926_299),
+        _row("30", type_=71, descr=f"{_WIFI}-WFP Native MAC Layer LightWeight Filter-0000",
+             rx=4_143_617_336, tx=837_926_299),
+        _row("31", type_=71, descr=f"{_WIFI}-Native WiFi Filter Driver-0000",
+             rx=4_143_617_336, tx=837_926_299),
+        _row("32", type_=71, descr=f"{_WIFI}-QoS Packet Scheduler-0000",
+             rx=4_143_617_336, tx=837_926_299),
+        _row("33", type_=71, descr=f"{_WIFI}-WFP 802.3 MAC Layer LightWeight Filter-0000",
+             rx=4_143_617_336, tx=837_926_299),
+        _row("34", type_=6, descr="Hyper-V Virtual Ethernet Adapter", tx=1_394_653),
+        _row("19", type_=6, descr="WAN Miniport (IP)"),
+        _row("1", type_=24, descr="Software Loopback Interface 1"),
+        _row("12", type_=131, descr="Microsoft Teredo Tunneling Adapter"),
+        _row("13", type_=6, descr="Bluetooth Device (Personal Area Network)"),
+        _row("3", type_=6, descr="Microsoft Kernel Debug Network Adapter"),
+        _row("9", type_=6, oper=0, descr=_ETHERNET),  # cable unplugged -> not oper-up
+    ]
+    picked = tel._pick_net_rows(rows)
+    assert [r["key"] for r in picked] == ["15"], "only the physical, oper-up NIC may be measured"
+    assert tel._net_selection_key(picked) == "15"
+    # The old sum would have been ~4x the real rx and included Hyper-V's bytes.
+    assert sum(r["rx"] for r in picked) == 4_143_617_336
+
+
+def test_pick_net_rows_prefers_adapters_with_nonzero_counters() -> None:
+    """A silent-but-plugged-in NIC must not dilute the busy one ..."""
+    idle = _row("9", type_=6, descr=_ETHERNET)
+    busy = _row("15", type_=71, descr=_WIFI, rx=1_024, tx=2_048)
+    assert [r["key"] for r in tel._pick_net_rows([idle, busy])] == ["15"]
+    # ... but with NO traffic anywhere the whole candidate set is kept, so the
+    # sample still carries a stable identity and reports a zero rate.
+    second_wifi = _row("7", type_=71, descr="Intel(R) Wi-Fi 6 AX201 160MHz")
+    assert [r["key"] for r in tel._pick_net_rows([idle, second_wifi])] == ["9", "7"]
+    assert tel._net_selection_key(tel._pick_net_rows([idle, second_wifi])) == "7|9"
+
+
+def test_net_selection_key_tracks_the_adapter_set() -> None:
+    """The key changes whenever the measured adapter SET changes (re-baseline)."""
+    wifi = tel._net_selection_key([_row("15", type_=71, descr=_WIFI)])
+    lan = tel._net_selection_key([_row("9", type_=6, descr=_ETHERNET)])
+    both = tel._net_selection_key([_row("9", type_=6, descr=_ETHERNET), _row("15", type_=71, descr=_WIFI)])
+    assert len({wifi, lan, both}) == 3
+    assert both == "15|9"  # keys sort as STRINGS ("1" < "9") -> order-independent, stable
+    assert tel._net_selection_key([]) == ""
+
+
+@pytest.mark.parametrize(("prev", "cur", "expected"), [
+    (100, 900, 800),                       # plain forward delta
+    (7, 7, 0),                             # no movement
+    (_U32 - 1_000, 500, 1_500),            # wrapped past 2**32 (the banner bug)
+    (_U32 - 1, 0, 1),                      # exact wrap boundary
+    (_U32 - 6, 3_000_000_000, 3_000_000_006),  # a full lap through the wrap
+    (0, _U32 - 1, _U32 - 1),               # no wrap yet
+])
+def test_net_delta_bytes_is_32bit_wrap_aware(prev: int, cur: int, expected: int) -> None:
+    """``cur < prev`` means the counter ROLLED OVER — never a zero / negative rate."""
+    delta = tel._net_delta_bytes(prev, cur)
+    assert delta == expected
+    assert delta >= 0
+    if cur < prev:
+        # The pre-fix ``cur - prev if cur >= prev else 0`` guard returned 0 here.
+        assert delta > 0
+
+
+def test_detect_net_sample_uses_the_physical_selection(monkeypatch) -> None:
+    """``_detect_net_sample``/``_detect_net_bytes`` read the SELECTED adapters only."""
+    rows = [
+        _row("15", type_=71, descr=_WIFI, rx=4_143_617_336, tx=837_926_299),
+        _row("32", type_=71, descr=f"{_WIFI}-QoS Packet Scheduler-0000",
+             rx=4_143_617_336, tx=837_926_299),
+        _row("34", type_=6, descr="Hyper-V Virtual Ethernet Adapter", tx=1_394_653),
+    ]
+    monkeypatch.setattr(tel, "_collect_net_rows", lambda: rows)
+    assert tel._detect_net_sample() == (4_143_617_336, 837_926_299, "15")
+    assert tel._detect_net_bytes() == (4_143_617_336, 837_926_299)
+
+
+def test_net_rows_linux_builder_excludes_loopback_and_tags_physical(monkeypatch) -> None:
+    """The /proc/net/dev leg keeps every non-loopback iface as a physical candidate
+    and lets the description filter drop the virtual ones."""
+    sample = (
+        "Inter-|   Receive                                                |  Transmit\n"
+        " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+        "    lo: 100000      100    0    0    0     0          0         0   100000      100    0    0    0     0       0          0\n"
+        "  eth0: 838860800   5000    0    0    0     0          0         0 209715200   3000    0    0    0     0       0          0\n"
+        "veth4f2a9c1: 4096       10    0    0    0     0          0         0     4096      10    0    0    0     0       0          0\n"
+        "    tun0: 2048        4    0    0    0     0          0         0     2048       4    0    0    0     0       0          0\n"
+    )
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: sample)
+    rows = tel._net_rows_linux()
+    assert [r["key"] for r in rows] == ["eth0", "veth4f2a9c1", "tun0"]  # "lo" is gone
+    picked = tel._pick_net_rows(rows)
+    assert [r["key"] for r in picked] == ["eth0"]
+    # End-to-end on the SAME rows: the sample carries the physical adapter's
+    # counters and its identity as the selection key ("lo"/veth/tun0 are gone).
+    monkeypatch.setattr(tel, "_collect_net_rows", lambda: rows)
+    assert tel._detect_net_sample() == (838_860_800, 209_715_200, "eth0")
+    assert tel._detect_net_bytes() == (838_860_800, 209_715_200)
+
+
+class _Clock:
+    """Deterministic ``time`` stand-in (telemetry only calls ``time.monotonic``)."""
+
+    def __init__(self, start: float = 1_000.0, step: float = 1.0) -> None:
+        self._now = start
+        self._step = step
+
+    def monotonic(self) -> float:
+        self._now += self._step
+        return self._now
+
+
+def _isolate_hardware(monkeypatch) -> None:
+    """Stub every host probe so ``collect_live_metrics`` is deterministic + offline."""
+    monkeypatch.setattr(tel, "_get_static_hw", lambda workspace=".": types.SimpleNamespace(
+        gpu_name="NVIDIA GeForce RTX 5090 Laptop GPU", vram_total_gb=24.0, vram_free_gb=6.0,
+    ))
+    monkeypatch.setattr(tel, "_query_nvidia_smi", lambda: None)
+    monkeypatch.setattr(tel, "_detect_ram_gb", lambda: (64.0, 16.0))
+    monkeypatch.setattr(tel, "_detect_cpu_usage_pct", lambda: 12.5)
+    monkeypatch.setattr(tel, "time", _Clock())
+    monkeypatch.setattr(tel, "_PREV_NET", None)
+
+
+def _feed_samples(monkeypatch, samples: list[tuple[int, int, str]]) -> None:
+    """Replay one ``(rx, tx, selection_key)`` sample per ``collect_live_metrics`` call."""
+    it = iter(samples)
+    monkeypatch.setattr(tel, "_detect_net_sample", lambda: next(it))
+
+
+def test_collect_live_metrics_reports_nonzero_throughput_over_samples(monkeypatch) -> None:
+    """MULTI-SAMPLE contract: the first poll only baselines, the next two report
+    real, non-zero ↑/↓ rates (5 KB/s in, 2 KB/s out over a 1 s interval)."""
+    _isolate_hardware(monkeypatch)
+    _feed_samples(monkeypatch, [
+        (1_000_000, 500_000, "15"),
+        (1_000_000 + 5 * 1024, 500_000 + 2 * 1024, "15"),
+        (1_000_000 + 10 * 1024, 500_000 + 4 * 1024, "15"),
+    ])
+    first = tel.collect_live_metrics(".")
+    second = tel.collect_live_metrics(".")
+    third = tel.collect_live_metrics(".")
+    assert first["net_in"] == "0 B/s" and first["net_out"] == "0 B/s"  # baseline only
+    for payload in (second, third):
+        assert payload["net_in"] == "5.0 KB/s"
+        assert payload["net_out"] == "2.0 KB/s"
+        assert payload["net_in"] != "0 B/s" and payload["net_out"] != "0 B/s"
+    assert tel._PREV_NET is not None and len(tel._PREV_NET) == 4
+    assert tel._PREV_NET[3] == "15"
+
+
+def test_collect_live_metrics_survives_a_32bit_counter_wraparound(monkeypatch) -> None:
+    """The headline regression: a counter that rolls past 2**32 between two polls
+    must still report the real rate (7 KB/s in), not a silent 0 B/s."""
+    _isolate_hardware(monkeypatch)
+    _feed_samples(monkeypatch, [
+        (_U32 - 1_000, _U32 - 500, "15"),   # just before the rollover
+        (6_000, 1_000, "15"),               # just after it
+    ])
+    tel.collect_live_metrics(".")
+    payload = tel.collect_live_metrics(".")
+    assert payload["net_in"] == "6.8 KB/s"   # 7000 wrapped bytes / 1.0 s
+    assert payload["net_out"] == "1.5 KB/s"  # 1500 wrapped bytes / 1.0 s
+    assert payload["net_in"] != "0 B/s"
+
+
+def test_collect_live_metrics_rebaselines_when_the_adapter_selection_changes(monkeypatch) -> None:
+    """Wi-Fi -> Ethernet between two polls re-baselines instead of diffing two
+    unrelated counter sets into a nonsense rate; the new set is then tracked."""
+    _isolate_hardware(monkeypatch)
+    _feed_samples(monkeypatch, [
+        (1_000_000, 500_000, "15"),          # Wi-Fi
+        (9_000_000, 4_000_000, "9"),         # ... cable yanked, Ethernet takes over
+        (9_000_000 + 2 * 1024, 4_000_000 + 1024, "9"),  # steady on the new NIC
+    ])
+    tel.collect_live_metrics(".")
+    switched = tel.collect_live_metrics(".")
+    assert switched["net_in"] == "0 B/s" and switched["net_out"] == "0 B/s"
+    assert tel._PREV_NET[3] == "9"
+    settled = tel.collect_live_metrics(".")
+    assert settled["net_in"] == "2.0 KB/s" and settled["net_out"] == "1.0 KB/s"
+
+
+def test_prev_net_is_declared_as_a_four_tuple_with_the_selection_key() -> None:
+    """Static guard: ``_PREV_NET`` must stay a (timestamp, rx, tx, selection) tuple
+    — a 3-tuple would silently drop the re-baseline guard."""
+    assert "_PREV_NET: tuple[float, int, int, str] | None = None" in inspect.getsource(tel)
+    src = inspect.getsource(tel)
+    assert "_PREV_NET = (now, rx_now, tx_now, sel_now)" in src
+    assert "prev_net[3] == sel_now" in src
 
 
 def run_all_platforms() -> None:

@@ -134,33 +134,40 @@ HF_SCORE_POPULARITY_MAX = 30
 # is rejected — a loose substring hit must never masquerade as the model's repo.
 HF_REPO_MATCH_MIN_SCORE = 120
 
-# --- In-memory SESSION cache for the two Hub lookup primitives (2026-12-23) -----------------------
+# --- In-memory SESSION cache for the three Hub lookup primitives (2026-12-23) ---------------------
 # Tier-1 profiling (Model A + Model B) and the Tier-2 worker steps resolve the SAME local GGUF
-# (``resolve_hf_repo_for_gguf``) and fetch the SAME repo card (``fetch_readme_text``) over and
-# over — once per Streamlit rerun — so the app re-queried huggingface.co/api/models and re-
-# downloaded the same README on every rerun. Both lookups are pure within a session, so their
-# outcomes are memoized HERE (in-memory only — nothing touches disk):
+# (``resolve_hf_repo_for_gguf``), read the SAME repo metadata (``fetch_hf_metadata``) and fetch
+# the SAME repo card (``fetch_readme_text``) over and over — once per Streamlit rerun — so the app
+# re-queried huggingface.co/api/models, re-fetched ``model_info`` and re-downloaded the same
+# README on every rerun. A local-GGUF enrichment issues all THREE calls for one repo, so all three
+# are pure within a session and their outcomes are memoized HERE (in-memory only — nothing
+# touches disk):
 #
 #   _GGUF_REPO_CACHE    canonical GGUF file name (lower-cased) + token presence -> repo id OR None.
 #                       Negative results ARE cached: an unmatched/offline GGUF must not re-query
 #                       the Hub on every rerun either.
 #   _README_TEXT_CACHE  (repo_id.strip(), bool(hf_token)) -> README text OR None (same rule).
+#   _HF_METADATA_CACHE  (repo_id.strip(), bool(hf_token)) -> metadata dict OR None (same rule).
+#                       Returned as a deep copy so a caller mutating the dict can never poison the
+#                       memoized entry for the rest of the session.
 #
-# One re-entrant lock guards BOTH dicts (Tier-2 may run worker steps on threads), and NO network
-# I/O happens while it is held — the check -> fetch -> store pattern serializes dict access only,
-# never the HTTP calls. A benign race (two threads resolving the same file at once, last store
-# wins) is acceptable for an idempotent lookup. ``clear_hub_lookup_caches()`` is the test-
-# isolation hook and the escape hatch for a long-lived process that must re-resolve.
+# One re-entrant lock guards ALL THREE dicts (Tier-2 may run worker steps on threads), and NO
+# network I/O happens while it is held — the check -> fetch -> store pattern serializes dict
+# access only, never the HTTP calls. A benign race (two threads resolving the same file at once,
+# last store wins) is acceptable for an idempotent lookup. ``clear_hub_lookup_caches()`` is the
+# test-isolation hook and the escape hatch for a long-lived process that must re-resolve.
 _GGUF_REPO_CACHE: dict[str, str | None] = {}
 _README_TEXT_CACHE: dict[str, str | None] = {}
+_HF_METADATA_CACHE: dict[str, dict | None] = {}
 _HUB_CACHE_LOCK = threading.RLock()
 
 
 def clear_hub_lookup_caches() -> None:
-    """Empty BOTH in-memory Hub lookup caches (tests / deliberate re-resolution)."""
+    """Empty ALL in-memory Hub lookup caches (tests / deliberate re-resolution)."""
     with _HUB_CACHE_LOCK:
         _GGUF_REPO_CACHE.clear()
         _README_TEXT_CACHE.clear()
+        _HF_METADATA_CACHE.clear()
 
 
 def _gguf_repo_cache_key(gguf_path_or_name: Any, hf_token: str | None) -> str:
@@ -178,6 +185,26 @@ def _gguf_repo_cache_key(gguf_path_or_name: Any, hf_token: str | None) -> str:
 def _readme_cache_key(repo_id: str, hf_token: str | None) -> str:
     """Session-cache key: stripped repo id + token presence (see ``_gguf_repo_cache_key``)."""
     return f"{str(repo_id or '').strip()}|{1 if hf_token else 0}"
+
+
+def _copy_hub_payload(payload: Any) -> Any:
+    """Deep copy of a memoized Hub payload (dicts only; ``None``/scalars pass through).
+
+    The three session caches store mutable payloads (the metadata dict), so every
+    value handed to a caller — and every value stored — is a private copy. Strings
+    (the README leg) and ``None`` are immutable and returned as-is.
+    """
+    return copy.deepcopy(payload) if isinstance(payload, dict) else payload
+
+
+def _hf_metadata_cache_key(repo_id: str, hf_token: str | None) -> str:
+    """Session-cache key for ``fetch_hf_metadata`` — same shape as the README key.
+
+    Repo-scoped lookups (metadata + README) share the ``(repo id, token presence)``
+    key grammar, so a token swap invalidates both legs symmetrically and no
+    credential ever enters a cache key.
+    """
+    return _readme_cache_key(repo_id, hf_token)
 
 
 __all__ = [
@@ -410,7 +437,35 @@ def load_config_json(path: str | Path) -> dict | None:
 
 
 def fetch_hf_metadata(repo_id: str, *, hf_token: str | None = None) -> dict | None:
-    """Fetch HF Hub model metadata (tags/language/pipeline_tag/...); None on any failure."""
+    """Fetch HF Hub model metadata (tags/language/pipeline_tag/...); None on any failure.
+
+    Session memoization (2026-12-23): symmetric with ``fetch_readme_text`` — the
+    outcome (metadata dict OR ``None``) is cached in ``_HF_METADATA_CACHE`` under
+    ``(repo_id.strip(), bool(hf_token))``, so the repeated Tier-1 / Tier-2 calls
+    for the same repo hit the Hub at most ONCE per session instead of once per
+    Streamlit rerun. A miss/``None`` is memoized too (an offline or 404 repo must
+    not re-query on every rerun), and a cached dict is handed back as a DEEP COPY
+    so no caller can mutate the memoized entry. ``clear_hub_lookup_caches()``
+    empties the cache — tests rely on that.
+    """
+    s = str(repo_id or "").strip()
+    if not s or "/" not in s:
+        return None
+    cache_key = _hf_metadata_cache_key(s, hf_token)
+    with _HUB_CACHE_LOCK:
+        if cache_key in _HF_METADATA_CACHE:
+            return _copy_hub_payload(_HF_METADATA_CACHE[cache_key])
+    meta = _fetch_hf_metadata_uncached(s, hf_token=hf_token)
+    with _HUB_CACHE_LOCK:
+        # Store a COPY and hand back ANOTHER copy: a caller mutating the dict it
+        # just received (even on the very first, uncached call) can never poison
+        # the memoized entry for the rest of the session.
+        _HF_METADATA_CACHE[cache_key] = _copy_hub_payload(meta)
+        return _copy_hub_payload(_HF_METADATA_CACHE[cache_key])
+
+
+def _fetch_hf_metadata_uncached(repo_id: str, *, hf_token: str | None = None) -> dict | None:
+    """One UNMEMOIZED ``fetch_hf_metadata`` run: a single ``HfApi.model_info`` call."""
     s = str(repo_id or "").strip()
     if not s or "/" not in s:
         return None

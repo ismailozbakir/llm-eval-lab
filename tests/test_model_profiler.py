@@ -1858,11 +1858,17 @@ def test_fetch_readme_text_caches_misses_too(monkeypatch):
     assert len(calls) == 1  # negative result served from cache
 
 
-def test_clear_hub_lookup_caches_empties_both_session_caches(monkeypatch):
-    """The reset hook (used by the autouse fixture) empties BOTH dicts — and re-queries after."""
+def test_clear_hub_lookup_caches_empties_all_three_session_caches(monkeypatch):
+    """The reset hook (used by the autouse fixture) empties ALL THREE dicts — then re-queries.
+
+    2026-12-23: the metadata leg joined the GGUF-repo + README caches, so the
+    three Hub primitives a local-GGUF enrichment issues are all session-memoized
+    and all cleared by the same hook.
+    """
     import requests
 
     calls: list[str] = []
+    meta_calls: list[str] = []
     monkeypatch.setattr(
         requests, "get",
         lambda url, **kw: (calls.append(url), _http_response(text=_HUB_README))[1],
@@ -1873,16 +1879,132 @@ def test_clear_hub_lookup_caches_empties_both_session_caches(monkeypatch):
         mp, "_hf_api_json",
         lambda url, **kw: [{"id": _HUB_REPO, "siblings": [{"rfilename": _GGUF_NAME}]}],
     )
+    monkeypatch.setattr(
+        mp, "_fetch_hf_metadata_uncached",
+        lambda repo_id, hf_token=None: (meta_calls.append(repo_id), dict(_HUB_METADATA))[1],
+    )
 
     assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) == _HUB_REPO
+    assert mp.fetch_hf_metadata(_HUB_REPO) == _HUB_METADATA
     assert mp.fetch_readme_text(_HUB_REPO) == _HUB_README
-    assert mp._GGUF_REPO_CACHE and mp._README_TEXT_CACHE  # both populated ...
+    assert mp._GGUF_REPO_CACHE and mp._README_TEXT_CACHE and mp._HF_METADATA_CACHE  # populated ...
 
     mp.clear_hub_lookup_caches()
-    assert mp._GGUF_REPO_CACHE == {} and mp._README_TEXT_CACHE == {}  # ... and emptied
+    assert mp._GGUF_REPO_CACHE == {}  # ... and ALL of them emptied
+    assert mp._README_TEXT_CACHE == {} and mp._HF_METADATA_CACHE == {}
 
     # After the reset the very next calls go to the transport again (no stale memo):
-    # the README is fetched once per cache generation -> 2 requests.get hits in total.
+    # every leg is fetched once per cache generation -> 2 hits each in total.
     assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) == _HUB_REPO
+    assert mp.fetch_hf_metadata(_HUB_REPO) == _HUB_METADATA
     assert mp.fetch_readme_text(_HUB_REPO) == _HUB_README
+    assert len(calls) == 2 and len(meta_calls) == 2
+
+
+# --- (6) fetch_hf_metadata: session memoization symmetric with the README leg (2026-12-23) -------------
+# A local-GGUF Tier-1 enrichment issues THREE Hub calls for one repo — repo discovery,
+# ``model_info`` metadata and the README. The first two were already memoized; the
+# metadata leg re-queried huggingface.co on every Streamlit rerun. These tests pin the
+# new ``_HF_METADATA_CACHE`` contract (same key grammar, same negative-result rule,
+# same reset hook) and prove Tier-1 now touches the Hub ONCE per session.
+
+
+def test_fetch_hf_metadata_is_memoized_per_repo_and_token(monkeypatch):
+    """ONE ``model_info`` call per ``(repo_id.strip(), bool(hf_token))`` per session."""
+    calls: list[tuple[str, object]] = []
+
+    def _fake(repo_id, hf_token=None):
+        calls.append((repo_id, hf_token))
+        return dict(_HUB_METADATA)
+
+    monkeypatch.setattr(mp, "_fetch_hf_metadata_uncached", _fake)
+
+    first = mp.fetch_hf_metadata(" org/f ")
+    second = mp.fetch_hf_metadata("org/f")  # whitespace-padded -> SAME key, no second call
+    assert calls == [("org/f", None)], "the second lookup must be served from _HF_METADATA_CACHE"
+    assert first == second == _HUB_METADATA
+
+    mp.fetch_hf_metadata("org/f", hf_token="tok")  # token PRESENCE splits the key ...
+    assert calls == [("org/f", None), ("org/f", "tok")]
+    mp.fetch_hf_metadata("org/f", hf_token="")     # ... and an empty token does not
     assert len(calls) == 2
+    mp.fetch_hf_metadata("org/other")              # a different repo is a different entry
+    assert len(calls) == 3
+    assert set(mp._HF_METADATA_CACHE) == {"org/f|0", "org/f|1", "org/other|0"}
+
+
+def test_fetch_hf_metadata_memoizes_negative_results(monkeypatch):
+    """A failed/offline lookup is memoized too — and junk ids never occupy a slot."""
+    calls: list[str] = []
+    monkeypatch.setattr(
+        mp, "_fetch_hf_metadata_uncached",
+        lambda repo_id, hf_token=None: (calls.append(repo_id), None)[1],
+    )
+
+    assert mp.fetch_hf_metadata("org/missing") is None
+    assert mp.fetch_hf_metadata("org/missing") is None
+    assert calls == ["org/missing"], "a None/miss must not re-query the Hub on every rerun"
+
+    # Not a repo id -> no lookup at all AND no cache entry (nothing to memoize).
+    assert mp.fetch_hf_metadata("no-slash") is None
+    assert mp.fetch_hf_metadata("") is None
+    assert calls == ["org/missing"]
+    assert list(mp._HF_METADATA_CACHE) == ["org/missing|0"]
+
+
+def test_fetch_hf_metadata_cache_hands_back_a_deep_copy(monkeypatch):
+    """A caller mutating the returned dict must not poison the memoized entry."""
+    monkeypatch.setattr(
+        mp, "_fetch_hf_metadata_uncached",
+        lambda repo_id, hf_token=None: {"tags": ["x"], "language": ["tr"]},
+    )
+
+    got = mp.fetch_hf_metadata("org/copy")
+    got["tags"].append("MUTATED")
+    got["language"].clear()
+    got["pipeline_tag"] = "injected"
+
+    assert mp.fetch_hf_metadata("org/copy") == {"tags": ["x"], "language": ["tr"]}
+    assert mp.fetch_hf_metadata("org/copy") is not mp.fetch_hf_metadata("org/copy")
+
+
+def test_profile_model_hub_enrichment_touches_the_hub_once_per_session(monkeypatch, cache_path):
+    """End-to-end: two Tier-1 enrichments of the SAME local GGUF resolve/discover/
+    fetch the Hub exactly ONCE each — the metadata leg included (2026-12-23)."""
+    resolve_calls: list[str] = []
+    meta_calls: list[str] = []
+    readme_calls: list[str] = []
+    # Stub the three INNER transport legs, never the memoizing wrappers: the
+    # session caches live IN the wrappers, so replacing those would measure
+    # nothing. ``_hf_snapshot_dir`` -> None keeps the offline README leg out.
+    monkeypatch.setattr(mp, "_hf_snapshot_dir", lambda repo_id: None)
+    monkeypatch.setattr(
+        mp, "_discover_hf_repo_for_gguf",
+        lambda target, **kw: (resolve_calls.append(str(target)), _HUB_REPO)[1],
+    )
+    monkeypatch.setattr(
+        mp, "_fetch_hf_metadata_uncached",
+        lambda repo_id, hf_token=None: (meta_calls.append(repo_id), dict(_HUB_METADATA))[1],
+    )
+    monkeypatch.setattr(
+        mp, "_fetch_readme_text_uncached",
+        lambda repo_id, hf_token=None: (readme_calls.append(repo_id), _HUB_README)[1],
+    )
+
+    # refresh=True keeps the PROFILE cache out of the equation: only the three Hub
+    # lookup caches may absorb the second run.
+    p1 = mp.profile_model(_GGUF_NAME, cache_path=cache_path, allow_network=True,
+                          use_local_hf_cache=False, refresh=True)
+    p2 = mp.profile_model(_GGUF_NAME, cache_path=cache_path, allow_network=True,
+                          use_local_hf_cache=False, refresh=True)
+
+    assert resolve_calls == [_GGUF_NAME]      # discovery: memoized
+    assert meta_calls == [_HUB_REPO]          # metadata:   memoized (the 2026-12-23 fix)
+    assert readme_calls == [_HUB_REPO]        # README:     memoized
+    # A third run changes nothing: all three legs stay memoized for the session.
+    mp.profile_model(_GGUF_NAME, cache_path=cache_path, allow_network=True,
+                     use_local_hf_cache=False, refresh=True)
+    assert len(resolve_calls) == len(meta_calls) == len(readme_calls) == 1
+    assert p1["hf_repo"] == p2["hf_repo"] == _HUB_REPO
+    assert p1["hf_languages"] == p2["hf_languages"] == ["tr", "en"]
+    assert "hf" in p1["evidence_sources"] and "hf" in p2["evidence_sources"]

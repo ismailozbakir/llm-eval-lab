@@ -116,14 +116,17 @@ div[data-testid="stAlert"] code {
     color: #f8fafc;
     font-weight: 550;
     line-height: 1.2;
-    white-space: nowrap;
-    /* Taşma koruması: dar kolonlarda değer kartın dışına taşıp
-       kırpılmasın ("24 GB VRAM" kayması); min-width:0 flex çocuğun
-       içerik genişliğinin altına inmesini sağlar, ellipsis ile
-       zarifçe kısaltılır. Tam değer title ipucunda (bkz. app.py). */
+    /* Zarif sarma (2026-12-23): tek satıra kilitlemek uzun donanım adlarını
+       sayı ORTASINDAN kırpıyordu ("RTX 50...", "Ultra 9 27...", "Wi-Fi ..."
+       yerine "RTX 5090", "64 GB DDR5", "Ultra 9 275HX", "Wi-Fi 7"). Değer
+       artık kart genişliğinde iki satıra zarifçe sarıyor; min-width:0 flex
+       çocuğun içerik genişliğinin altına inmesini sağlar. Tam değer her zaman
+       title ipucunda da duruyor (bkz. app.py::_render_hardware_banner). */
+    white-space: normal;
+    overflow-wrap: anywhere;
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow: visible;
+    text-overflow: clip;
 }
 
 .hw-bar-wrap {
@@ -206,9 +209,11 @@ div[data-testid="stAlert"] code {
     line-height: 1.3;
     text-align: left;
     width: 100%;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    /* Zarif sarma (2026-12-23): aynı nedenle — "GPU :" / "CPU :" alt yazıları
+       ("NVIDIA GeForce RTX 5090 Laptop GPU", "Intel Core Ultra 9 275HX")
+       artık kırpılmıyor, kart genişliğinde sarıyor. */
+    white-space: normal;
+    overflow-wrap: anywhere;
 }
 
 .hw-cat {

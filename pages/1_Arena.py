@@ -39,6 +39,28 @@ from app import (
     render_sidebar,
 )
 
+# Wide layout + expanded sidebar (2026-12-23 layout fix): app.py's
+# ``st.set_page_config(...)`` runs when the ``from app import ...`` above
+# imports that module — but that is a plain MODULE import, and Streamlit's
+# multipage router executes ``pages/1_Arena.py`` as its OWN script. Re-using
+# the main app's configuration here keeps this page pixel-identical to the
+# entry script (full-width content area + sidebar open on load) instead of
+# silently falling back to Streamlit's centered default layout.
+# The call is GUARDED: current Streamlit accepts repeated ``set_page_config``
+# calls (later calls only override the parameters they are given, so app.py's
+# page title / icon survive), while older releases raised
+# ``StreamlitAPIException`` when it was not the first command in the run — in
+# either case app.py's configuration wins and this block stays a no-op.
+try:
+    st.set_page_config(
+        page_title="LLM Eval Lab",
+        page_icon="🧪",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+except st.errors.StreamlitAPIException:  # pragma: no cover — legacy Streamlit guard
+    pass
+
 # RerunException (2026-12-22 audit, task 2): a BaseException-derived
 # control-flow signal — `except Exception` NEVER catches it. The synchronous
 # batch-run block catches it explicitly to record the localized stopped flash

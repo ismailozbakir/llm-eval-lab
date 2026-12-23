@@ -1730,7 +1730,12 @@ def _render_hardware_banner() -> None:
     </body>
     </html>
     """
-    st.iframe(banner_html, height=142)
+    # 160px (was 142): the banner CSS wraps .hw-value / .hw-caption instead of
+    # clipping them (assets/style_state_blue_sky_amber.css), so a long hardware
+    # name ("RTX 5090", "64 GB DDR5", "Ultra 9 275HX", "Wi-Fi 7") takes a second
+    # line and grows the card — the iframe needs the extra 18px or that second
+    # line is cut off at the bottom edge.
+    st.iframe(banner_html, height=160)
 
 
 def main() -> None:

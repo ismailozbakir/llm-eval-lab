@@ -83,6 +83,29 @@ from app import (
     render_progress_bar,
     render_sidebar,
 )
+
+# Wide layout + expanded sidebar (2026-12-23 layout fix): app.py's
+# ``st.set_page_config(...)`` runs when the ``from app import ...`` above
+# imports that module — but that is a plain MODULE import, and Streamlit's
+# multipage router executes ``pages/2_Eval_Lab.py`` as its OWN script. Re-using
+# the main app's configuration here keeps this page pixel-identical to the
+# entry script (full-width content area + sidebar open on load) instead of
+# silently falling back to Streamlit's centered default layout — which is what
+# squeezed the Tier-1 metric row into "Confi..." / "Evide..." labels.
+# The call is GUARDED: current Streamlit accepts repeated ``set_page_config``
+# calls (later calls only override the parameters they are given, so app.py's
+# page title / icon survive), while older releases raised
+# ``StreamlitAPIException`` when it was not the first command in the run — in
+# either case app.py's configuration wins and this block stays a no-op.
+try:
+    st.set_page_config(
+        page_title="LLM Eval Lab",
+        page_icon="🧪",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+except st.errors.StreamlitAPIException:  # pragma: no cover — legacy Streamlit guard
+    pass
 from core import eval_judge as ej
 from core import eval_report as erep
 from core import eval_runs as erun
@@ -141,6 +164,11 @@ st.markdown(_SIDEBAR_NAV_CSS, unsafe_allow_html=True)
 # and collided with the adjacent Confidence cell ("Instruction Followin55%"
 # in the 2-column A/B layout). ``white-space: normal`` + ``word-break:
 # break-word`` let the value wrap cleanly at the column edge instead.
+# Metric LABELS get the same treatment (2026-12-23): the theme keeps them on a
+# single nowrap line, so the two narrow numeric columns truncated their captions
+# to "Confi..." / "Evide..." — labels now wrap, clip nothing and sit one step
+# smaller than the values they caption (see ``_render_profile_stats``'s
+# ``[2.2, 1.05, 1.05]`` columns).
 st.markdown(
     """<style>
 [data-testid="stHorizontalBlock"] [data-testid="stMetric"] {
@@ -159,6 +187,15 @@ st.markdown(
     line-height: 1.2 !important;
     white-space: normal !important;
     word-break: break-word !important;
+}
+/* Scoped metric-label wrap (2026-12-23): "Confidence" and "Evidence sources"
+   must never truncate into "Confi..." / "Evide..." inside the narrow numeric
+   columns — the label wraps onto a second line instead of being clipped. */
+[data-testid="stHorizontalBlock"] [data-testid="stMetricLabel"] {
+    white-space: normal !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    font-size: 0.85rem !important;
 }
 </style>""",
     unsafe_allow_html=True,
@@ -877,18 +914,78 @@ def _spec_label(spec: dict | None, fallback: str = "—") -> str:
     return fallback
 
 
+def _is_local_gguf_target(model_id: str) -> bool:
+    """True when the profiled id is a LOCAL GGUF file (canonical file name).
+
+    ``_profile_target`` canonicalizes every GGUF shape (full path, relative
+    path, bare name) to its FILE NAME, so the ``.gguf`` suffix is the single
+    discriminator: an ``org/repo`` id never ends in ``.gguf``
+    (``mp.is_hf_repo_id`` excludes those from the Hub treatment), so this can
+    never turn a repo id into a network-enrichment target.
+    """
+    return str(model_id or "").strip().lower().endswith(".gguf")
+
+
+def _cached_hub_enriched_profile(model_id: str) -> dict | None:
+    """Cached Tier-1 card whose Hub evidence is ALREADY ingested, else ``None``.
+
+    Fast path for the 2026-12-23 Tier-1 Hub enrichment. ``profile_model`` with
+    ``allow_network=True`` deliberately BYPASSES its own cache read (an online
+    request must never be answered by a stale offline entry), so without this
+    every single Streamlit rerun would re-resolve the GGUF's official repo and
+    re-download its README. ``hf_repo`` is the provenance marker
+    ``profile_model`` writes ONLY after a successful Hub enrichment — never for
+    repo-id profiles — so its presence, together with a ``taxonomy_version``
+    matching the currently loaded taxonomy, proves the card is complete and can
+    be served straight from ``.cache/model_profiles.json``.
+
+    Never raises: a missing/corrupt cache or taxonomy simply means "no fast
+    path" and the normal (cache-aware) profiling call runs instead.
+    """
+    sid = str(model_id or "").strip()
+    if not sid:
+        return None
+    try:
+        entry = mp.load_profile_cache(mp.PROFILE_CACHE_FILE).get(sid)
+        if not isinstance(entry, dict) or not str(entry.get("hf_repo") or "").strip():
+            return None
+        return entry if entry.get("taxonomy_version") == mp.load_taxonomy()["version"] else None
+    except Exception:  # convention #8 — the fast path may never break the page
+        return None
+
+
 def _profile_spec(spec: dict | None) -> tuple[dict | None, str]:
     """Tier-1 profile for one spec → ``(profile | None, model_id)``; never raises.
 
     Profiling is split out of the renderer so the ``ab`` view can resolve BOTH
     models BEFORE choosing a layout (dual columns vs. a single attributed card)
     without profiling twice or emitting widgets in a mode-dependent order.
+
+    Tier-1 Hub enrichment (2026-12-23): a LOCAL GGUF target is profiled with
+    ``allow_network=True`` so ``mp.profile_model`` discovers its official Hugging
+    Face repo and ingests that repo's README / tags / languages — the very same
+    evidence a repo-id profile gets — instead of scoring the file blind on its
+    name and GGUF header alone. The session's HF token (sidebar) is forwarded.
+    Plain ``org/model`` repo ids keep the offline-safe ``allow_network=False``
+    default: they are already cache hits whenever the card exists. A card that
+    ALREADY carries ``hf_repo`` for the current taxonomy version short-circuits
+    through :func:`_cached_hub_enriched_profile`, so the Hub is touched at most
+    once per session per GGUF instead of once per rerun.
     """
     model_id, gguf_path = _profile_target(spec)
     if not model_id:
         return None, ""
+    is_local_gguf = _is_local_gguf_target(model_id)
     try:
-        profile = mp.profile_model(model_id, gguf_path=gguf_path)
+        cached = _cached_hub_enriched_profile(model_id)
+        if cached is not None:  # already enriched -> zero Hub traffic on reruns
+            return cached, model_id
+        profile = mp.profile_model(
+            model_id,
+            gguf_path=gguf_path,
+            allow_network=is_local_gguf,
+            hf_token=st.session_state.get("hf_token", ""),
+        )
     except Exception as exc:  # profiler must never break the page (convention #8)
         st.warning(f"Profiler could not analyze `{model_id}`: {type(exc).__name__}: {exc}")
         return None, model_id
@@ -901,9 +998,12 @@ def _render_profile_stats(profile: dict) -> None:
     Comfortable proportions: the specialty column gets 2.2x the width of the
     numeric ones so long labels ("Instruction Following") never crowd
     "Confidence"/"Evidence sources" (typography + left alignment to the card
-    content margin: see the metrics CSS override at the module top).
+    content margin: see the metrics CSS override at the module top). The 1.05
+    weight (2026-12-23) gives those two caption columns a hair more room than a
+    plain 1.0 split, so with the label-wrap CSS "Confidence" and "Evidence
+    sources" render in full instead of truncating to "Confi..." / "Evide...".
     """
-    c1, c2, c3 = st.columns([2.2, 1, 1])
+    c1, c2, c3 = st.columns([2.2, 1.05, 1.05])
     c1.metric("Detected specialty", str(profile.get("specialty_label") or profile.get("specialty") or "—"))
     conf = profile.get("confidence")
     c2.metric("Confidence", f"{float(conf) * 100:.0f}%" if isinstance(conf, (int, float)) else "—")

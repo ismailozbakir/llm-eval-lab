@@ -3412,3 +3412,338 @@ def test_every_daemon_thread_start_attaches_script_run_ctx(rel_path: str, expect
     attached = re.findall(r"_attach_script_run_ctx\(\s*th\s*\)\s*\n\s*th\.start\(\)", src)
     assert len(starts) == expected_sites, rel_path
     assert len(attached) == expected_sites, rel_path
+
+
+# --- 2026-12-23 wide-layout + Tier-1 Hub-enrichment regression suite --------------------------------
+# Three production changes are pinned here — statically for the CSS/layout
+# contract (no browser to measure truncation in a headless suite) and with a
+# fake ``st`` for the profiler fast path. Everything stays OFFLINE.
+#
+#   1. BOTH pages re-assert the main app's page config BEHIND A GUARD, because
+#      ``from app import ...`` only imports app.py as a MODULE while Streamlit's
+#      multipage router runs each ``pages/*.py`` as its own script — without the
+#      re-assertion a direct navigation falls back to Streamlit's CENTERED
+#      default layout (the squeeze behind the "Confi..." labels). app.py itself
+#      stays the single unguarded owner of the page config.
+#   2. The Tier-1 metric row uses ``[2.2, 1.05, 1.05]`` columns plus a scoped
+#      ``stMetricLabel`` no-truncation rule.
+#   3. ``_profile_spec`` enriches LOCAL GGUF targets through the Hub
+#      (``allow_network=True`` + the session token) while repo IDs stay offline,
+#      and a card that already carries ``hf_repo`` for the CURRENT taxonomy
+#      version is served from the profile cache (one Hub resolution per session,
+#      not one per Streamlit rerun).
+
+_LAYOUT_PAGES = ("pages/1_Arena.py", "pages/2_Eval_Lab.py")
+_NAV_INJECTION = "st.markdown(_SIDEBAR_NAV_CSS, unsafe_allow_html=True)"
+
+
+@pytest.mark.parametrize("rel", _LAYOUT_PAGES)
+def test_pages_reassert_wide_layout_behind_a_guarded_set_page_config(rel: str):
+    """Every page re-asserts ``layout="wide"`` + the expanded sidebar, guarded."""
+    src = (BASE_DIR / rel).read_text(encoding="utf-8")
+    call = re.search(r"try:\n\s+st\.set_page_config\(", src)
+    assert call is not None, f"{rel}: the guarded st.set_page_config(...) block is missing"
+    block = src[call.start():call.start() + 700]
+    assert 'layout="wide"' in block, f"{rel}: the page must re-assert the wide layout"
+    assert 'initial_sidebar_state="expanded"' in block, f"{rel}: the sidebar must open on load"
+    # [^\n]* allows the trailing "# pragma: no cover" comment on the except line.
+    assert re.search(r"except st\.errors\.StreamlitAPIException:[^\n]*\n\s+pass\n", src), (
+        f"{rel}: the page-config call must be guarded by st.errors.StreamlitAPIException "
+        "(older Streamlit rejects a second set_page_config in one run)"
+    )
+    # Ordering: right after the app import that runs app.py's own page config and
+    # BEFORE the first-paint nav injection (tests/test_first_paint_css.py guards
+    # that injection stays the page's first element).
+    assert src.index("from app import (") < call.start() < src.index(_NAV_INJECTION)
+
+
+def test_app_py_keeps_the_single_canonical_page_config():
+    """``app.py`` stays the ONE unguarded owner of the page config (untouched)."""
+    src = (BASE_DIR / "app.py").read_text(encoding="utf-8")
+    # COUNT THE CALL, not the string: app.py's own comments mention
+    # "st.set_page_config(...)" while explaining the first-paint CSS ordering.
+    assert len(re.findall(r"^st\.set_page_config\(", src, re.M)) == 1
+    assert "except st.errors.StreamlitAPIException" not in src, (
+        "app.py IS the entry script: its own set_page_config must stay unguarded"
+    )
+    assert 'layout="wide"' in src and 'initial_sidebar_state="expanded"' in src
+
+
+def test_hardware_banner_iframe_grows_for_the_wrapping_cards():
+    """The banner iframe carries the extra height the wrapping CSS needs.
+
+    ``.hw-value`` / ``.hw-caption`` wrap instead of ellipsizing (2026-12-23), so
+    a long hardware name takes a second line and grows the card — a 142px frame
+    would clip it. The theme file and the frame height must stay in sync.
+    """
+    app_src = (BASE_DIR / "app.py").read_text(encoding="utf-8")
+    assert "st.iframe(banner_html, height=160)" in app_src
+    assert "st.iframe(banner_html, height=142)" not in app_src
+    css = (BASE_DIR / "assets" / "style_state_blue_sky_amber.css").read_text(encoding="utf-8")
+    for selector in (".hw-value", ".hw-caption"):
+        rule = re.search(re.escape(selector) + r"\s*\{(.*?)\}", css, re.S)
+        assert rule is not None, f"{selector} rule missing from the theme"
+        body = rule.group(1)
+        assert "white-space: normal;" in body, f"{selector} must wrap, not stay on one line"
+        assert "overflow-wrap: anywhere;" in body, f"{selector} must break long names cleanly"
+        assert "text-overflow: ellipsis" not in body, f"{selector} must not truncate names"
+
+
+def test_profile_metric_label_css_never_truncates_the_numeric_columns():
+    """Scoped no-truncation rule for the Tier-1 metric LABELS (2026-12-23).
+
+    The theme keeps metric labels on a single nowrap line, which clipped
+    "Confidence" / "Evidence sources" to "Confi..." / "Evide..." inside the two
+    narrow numeric columns of the Tier-1 card.
+    """
+    src = PAGE.read_text(encoding="utf-8")
+    rule = re.search(
+        r'\[data-testid="stHorizontalBlock"\] \[data-testid="stMetricLabel"\] \{(.*?)\}',
+        src, re.S,
+    )
+    assert rule is not None, "the scoped stMetricLabel override is missing from the page"
+    body = rule.group(1)
+    for prop in (
+        "white-space: normal !important",
+        "overflow: visible !important",
+        "text-overflow: clip !important",
+        "font-size: 0.85rem !important",
+    ):
+        assert prop in body, f"the stMetricLabel rule must declare {prop!r}"
+    # Every selector that touches stMetricLabel stays SCOPED to a columns block —
+    # Arena's centered judge scorecards live on another page and keep the theme.
+    for line in src.splitlines():
+        if "stMetricLabel" in line and not line.strip().startswith("#"):
+            assert "stHorizontalBlock" in line, f"unscoped metric-label selector: {line!r}"
+
+
+class _MetricColumnSt:
+    """Fake ``st`` recording the column WEIGHTS and the metric cells drawn.
+
+    The truncation fix is a layout contract (column weights + label CSS) that a
+    headless suite cannot measure in pixels, so the weights themselves are the
+    observable: ``_render_profile_stats`` must ask for exactly ``[2.2, 1.05, 1.05]``
+    and render the three cells in order.
+    """
+
+    def __init__(self, state: dict | None = None):
+        self.column_specs: list[list] = []
+        self.metrics: list[tuple[str, str]] = []
+        self.captions: list[str] = []
+        self.session_state = _FakeSession(state or {})
+
+    def columns(self, spec, **kwargs) -> list:
+        weights = list(spec) if isinstance(spec, (list, tuple)) else [1.0] * int(spec)
+        self.column_specs.append(weights)
+        outer = self
+
+        class _Col:
+            def metric(self, label, value, **kwargs) -> None:
+                outer.metrics.append((str(label), str(value)))
+
+        return [_Col() for _ in weights]
+
+    def caption(self, body, **kwargs) -> None:
+        self.captions.append(str(body))
+
+    def __getattr__(self, name):  # unanticipated element calls degrade to no-ops
+        return lambda *args, **kwargs: None
+
+
+def test_render_profile_stats_uses_the_wide_numeric_column_weights(monkeypatch):
+    """``[2.2, 1.05, 1.05]`` + the three metric cells, in document order."""
+    page = _load_page_module()
+    rec = _MetricColumnSt()
+    monkeypatch.setattr(page, "st", rec)
+    page._render_profile_stats({
+        "specialty_label": "Instruction Following",
+        "confidence": 0.82,
+        "specialty_scores": {"instruction_following": 6.0, "coding": 2.0},
+        "detected_benchmarks": ["ifeval"],
+        "evidence_sources": ["name", "gguf_header", "hf"],
+    })
+    assert rec.column_specs == [[2.2, 1.05, 1.05]], (
+        "the specialty column keeps 2.2x width; the two caption columns get 1.05"
+    )
+    assert rec.metrics == [
+        ("Detected specialty", "Instruction Following"),
+        ("Confidence", "82%"),
+        ("Evidence sources", "3"),
+    ]
+    assert any(c.startswith("Specialty scores:") for c in rec.captions)
+    assert any(c.startswith("🏁 Detected benchmarks:") for c in rec.captions)
+
+
+def test_render_profile_stats_degrades_on_a_missing_confidence(monkeypatch):
+    """A profile without a numeric confidence still renders all three cells."""
+    page = _load_page_module()
+    rec = _MetricColumnSt()
+    monkeypatch.setattr(page, "st", rec)
+    page._render_profile_stats({"specialty": "coding", "evidence_sources": []})
+    assert rec.column_specs == [[2.2, 1.05, 1.05]]
+    assert rec.metrics == [("Detected specialty", "coding"), ("Confidence", "—"),
+                           ("Evidence sources", "0")]
+
+
+# --- Tier-1 Hub enrichment of LOCAL GGUF targets (2026-12-23) ---------------------------------------
+
+def _spy_profile_model(monkeypatch, result: dict | None = None) -> list[tuple[str, tuple, dict]]:
+    """Replace ``mp.profile_model`` with a recorder; returns the ``(id, args, kwargs)`` log."""
+    calls: list[tuple[str, tuple, dict]] = []
+
+    def _spy(model_id, *args, **kwargs):
+        calls.append((str(model_id), args, kwargs))
+        return result if result is not None else {"model_id": str(model_id), "specialty": "turkish"}
+
+    monkeypatch.setattr(mp, "profile_model", _spy)
+    return calls
+
+
+def _seed_enriched_profile(cache_file: Path, model_id: str, *, tax_version: int | None = None) -> dict:
+    """Write a Tier-1 card that ALREADY carries its Hub enrichment (``hf_repo``)."""
+    entry = {
+        "model_id": model_id, "generated_at": "2026-12-23T00:00:00", "tier": 1,
+        "taxonomy_version": mp.load_taxonomy()["version"] if tax_version is None else tax_version,
+        "specialty": "turkish", "specialty_label": "Türkçe Sohbet", "confidence": 0.72,
+        "specialty_scores": {"turkish": 5.5}, "language_scores": {}, "hf_languages": ["tr", "en"],
+        "detected_benchmarks": [], "evidence_sources": ["name", "gguf_header", "hf", "readme"],
+        "recommended_datasets": [{"dataset_id": "odulu/mmlu-tr", "label": "MMLU-TR"}],
+        "gguf_info": {"parameter_count": 9_031_693_312, "size_gb": 9.6},
+        "hf_repo": _HUB_REPO_OF_GGUF, "llm_analysis": None,
+    }
+    mp.save_profile_cache({model_id: entry}, cache_file)
+    return entry
+
+
+def test_is_local_gguf_target_classifies_only_gguf_ids():
+    """The GGUF/repo discriminator (separator-agnostic, junk-safe)."""
+    page = _load_page_module()
+    assert page._is_local_gguf_target("KTS-Bilge-9B-Sohbet-Q8_0.gguf") is True
+    assert page._is_local_gguf_target("  models/X.Q4_K_M.GGUF ") is True
+    assert page._is_local_gguf_target("Qwen/Qwen2.5-Coder-7B-Instruct") is False
+    assert page._is_local_gguf_target("openai/gpt-oss-20b") is False
+    assert page._is_local_gguf_target("") is False
+
+
+def test_cached_hub_enriched_profile_never_raises_on_junk_cache(profile_cache_file: Path):
+    """Missing entry / empty id / corrupt cache -> ``None`` (never an exception).
+
+    Convention #8: the fast path may not become a new failure mode — a corrupt
+    ``.cache/model_profiles.json`` simply means "no fast path".
+    """
+    page = _load_page_module()
+    assert page._cached_hub_enriched_profile("") is None
+    assert page._cached_hub_enriched_profile("no-such/model") is None
+    profile_cache_file.write_text("{ this is not json", encoding="utf-8")
+    assert page._cached_hub_enriched_profile(_GGUF_B) is None
+
+
+def test_profile_spec_forwards_hub_enrichment_for_local_gguf(
+    monkeypatch: pytest.MonkeyPatch, profile_cache_file: Path
+):
+    """A LOCAL GGUF target is profiled with ``allow_network=True`` + the token.
+
+    The full-path selector shape canonicalizes to the FILE-NAME cache key, and
+    the sidebar HF token is forwarded so gated/private repos enrich too.
+    """
+    page = _load_page_module()
+    calls = _spy_profile_model(monkeypatch)
+    monkeypatch.setattr(page, "st", _FakeSt({"hf_token": "tok-123"}))
+    full_path = str(Path("C:/models") / _GGUF_B)  # the "Local GGUF (models/)" shape
+    profile, model_id = page._profile_spec({"type": "gguf", "value": full_path, "label": _GGUF_B})
+    assert model_id == _GGUF_B, "a full path canonicalizes to the FILE-NAME key"
+    assert calls == [(_GGUF_B, (), {"gguf_path": full_path, "allow_network": True,
+                                    "hf_token": "tok-123"})]
+    assert profile == {"model_id": _GGUF_B, "specialty": "turkish"}
+
+
+def test_profile_spec_keeps_hf_repo_ids_offline(
+    monkeypatch: pytest.MonkeyPatch, profile_cache_file: Path
+):
+    """Repo IDs keep the offline-safe default (``allow_network=False``)."""
+    page = _load_page_module()
+    calls = _spy_profile_model(monkeypatch)
+    monkeypatch.setattr(page, "st", _FakeSt({"hf_token": "tok-123"}))
+    page._profile_spec({"type": "hf", "value": "Qwen/Qwen2.5-Coder-7B-Instruct", "label": "Qwen"})
+    assert calls == [("Qwen/Qwen2.5-Coder-7B-Instruct", (),
+                      {"gguf_path": None, "allow_network": False, "hf_token": "tok-123"})]
+
+
+def test_profile_spec_empty_spec_profiles_nothing(monkeypatch: pytest.MonkeyPatch,
+                                                 profile_cache_file: Path):
+    """Junk specs short-circuit before any profiler call (no warning, no I/O)."""
+    page = _load_page_module()
+    calls = _spy_profile_model(monkeypatch)
+    monkeypatch.setattr(page, "st", _FakeSt({}))
+    assert page._profile_spec(None) == (None, "")
+    assert page._profile_spec({"type": "gguf", "value": "", "label": "None"}) == (None, "")
+    assert calls == []
+
+
+def test_profile_spec_fast_path_serves_a_cached_hub_enriched_profile(
+    monkeypatch: pytest.MonkeyPatch, profile_cache_file: Path
+):
+    """``hf_repo`` + CURRENT taxonomy version -> served from cache, ZERO Hub traffic.
+
+    ``profile_model(allow_network=True)`` deliberately bypasses its own cache
+    read, so WITHOUT this fast path every Streamlit rerun would re-resolve the
+    GGUF's repo and re-download its README.
+    """
+    page = _load_page_module()
+    entry = _seed_enriched_profile(profile_cache_file, _GGUF_B)
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("an already-enriched card must never re-hit the Hub")
+
+    monkeypatch.setattr(mp, "profile_model", _boom)
+    monkeypatch.setattr(page, "st", _FakeSt({"hf_token": ""}))
+    profile, model_id = page._profile_spec({"type": "gguf", "value": _GGUF_B, "label": _GGUF_B})
+    assert model_id == _GGUF_B
+    assert profile == entry, "the cached, enriched card is served verbatim"
+
+
+def test_profile_spec_fast_path_is_invalidated_by_a_taxonomy_bump(
+    monkeypatch: pytest.MonkeyPatch, profile_cache_file: Path
+):
+    """Editing ``assets/model_taxonomy.json`` (version bump) re-profiles the GGUF."""
+    page = _load_page_module()
+    _seed_enriched_profile(profile_cache_file, _GGUF_B, tax_version=mp.load_taxonomy()["version"] - 1)
+    calls = _spy_profile_model(monkeypatch, result={"model_id": _GGUF_B, "specialty": "coding"})
+    monkeypatch.setattr(page, "st", _FakeSt({}))
+    profile, model_id = page._profile_spec({"type": "gguf", "value": _GGUF_B, "label": _GGUF_B})
+    assert len(calls) == 1 and calls[0][0] == _GGUF_B
+    assert calls[0][2]["allow_network"] is True, "the re-profile keeps the Hub enrichment"
+    assert model_id == _GGUF_B
+    assert profile == {"model_id": _GGUF_B, "specialty": "coding"}
+
+
+def test_profile_spec_fast_path_ignores_cards_without_hub_provenance(
+    monkeypatch: pytest.MonkeyPatch, profile_cache_file: Path
+):
+    """A plain offline card (no ``hf_repo``) is NOT a fast-path hit."""
+    page = _load_page_module()
+    _seed_tier1_profiles(profile_cache_file, {_GGUF_B: {
+        "specialty": "turkish", "specialty_label": "Türkçe Sohbet", "confidence": 0.72,
+        "specialty_scores": {"turkish": 5.5}, "detected_benchmarks": [],
+        "evidence_sources": ["name"], "recommended_datasets": [],
+    }})
+    calls = _spy_profile_model(monkeypatch)
+    monkeypatch.setattr(page, "st", _FakeSt({"hf_token": ""}))
+    page._profile_spec({"type": "gguf", "value": _GGUF_B, "label": _GGUF_B})
+    assert len(calls) == 1, "a name-only card must still be enriched through the Hub"
+    assert calls[0][2]["allow_network"] is True
+
+
+def test_run_view_still_renders_after_the_page_config_guard(profile_cache_file: Path):
+    """Smoke: the added guarded ``set_page_config`` does not break a live render,
+    and the Tier-1 metric row still carries all three labelled cells."""
+    _seed_tier1_profiles(profile_cache_file, {_ATTRIB_MODEL_A: _ATTRIB_SPECS[_ATTRIB_MODEL_A]})
+    at = _open_run_view(_ATTRIB_MODEL_A)
+    assert not at.exception
+    assert any("Model Profile" in m.value for m in at.markdown)
+    labels = [m.label for m in at.metric]
+    assert labels.count("Detected specialty") == 1
+    assert labels.count("Confidence") == 1
+    assert labels.count("Evidence sources") == 1
+    values = [m.value for m in at.metric if m.label == "Confidence"]
+    assert values == ["82%"]

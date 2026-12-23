@@ -4,6 +4,7 @@ import ctypes
 import json
 import logging
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,13 @@ _SERVER_LOCK = threading.Lock()
 _NET_LOCK = threading.Lock()  # _PREV_NET, birden fazla HTTP handler thread'inden erisilebilir
 _TELEMETRY_URL: str | None = None
 _STATIC_HW: HardwareProfile | None = None
-_PREV_NET: tuple[float, int, int] | None = None
+# (monotonic timestamp, rx bytes, tx bytes, adapter-selection key) of the PREVIOUS
+# network sample. The 4th element is the 2026-12-23 re-baseline guard: when the
+# set of adapters a sample is measured over changes (Wi-Fi <-> Ethernet, an
+# adapter plugged in / removed / re-created with a new ifIndex) the two counter
+# sets are UNRELATED, so the next sample re-baselines to 0 B/s instead of
+# diffing them into a nonsense — negative, or 4 GiB-sized — rate.
+_PREV_NET: tuple[float, int, int, str] | None = None
 
 if sys.platform == "win32":
     # Fix (2026-12-23): explicit 64-bit signatures for iphlpapi.GetIfTable —
@@ -70,93 +77,261 @@ def _query_nvidia_smi() -> tuple[float, float, int] | None:
         return None
 
 
-def _detect_net_bytes() -> tuple[int, int]:
-    """Return physical (rx_bytes, tx_bytes) across Windows, Linux, and macOS."""
+# --- Physical-adapter network sampling (2026-12-23) ---------------------------------------------
+# ``GetIfTable`` reports EVERY interface the OS knows about, not just the NIC: on a
+# developer machine that was 50 rows for two real adapters — the Hyper-V virtual
+# switches, the WFP / QoS / "Native WiFi Filter" BINDINGS of the physical NIC
+# (which repeat the SAME counters), the WAN miniports, the Teredo / 6to4 / SSTP /
+# IKEv2 tunnels and the loopback pseudo-interface. Summing every oper-status-5 row
+# therefore reported roughly 4-5x the real traffic (plus a Hyper-V adapter's idle
+# bytes on top). :func:`_pick_net_rows` keeps ONLY the oper-up PHYSICAL adapters
+# whose description is not a virtual / tunnel / loopback / miniport binding,
+# preferring the ones whose counters are already non-zero.
+#
+# ``dwInOctets`` / ``dwOutOctets`` are 32-BIT counters: they wrap to zero every
+# 4 GiB (a busy 1 GbE link does that within ~34 s of saturated traffic, and this
+# host's Wi-Fi adapter was already past 4.14 GB when the fix landed). The old
+# ``cur - prev if cur >= prev else 0`` guard answered that wrap with a silent
+# 0 B/s; :func:`_net_delta_bytes` computes the real distance through the wrap
+# instead, and ``_PREV_NET``'s selection key re-baselines when the adapter set
+# itself changes (see :func:`_detect_net_sample`).
+_NET_U32_MOD = 2 ** 32
+
+# MIB_IF_TYPE values of PHYSICAL adapters: 6 = Ethernet 802.3 (CSMACD) and
+# 71 = IEEE 802.11 (Wi-Fi) — the two this host actually reports — plus 62 / 69
+# for the other wired physical-media variants Windows can expose. Everything
+# else is a virtual or overlay binding (24 loopback, 23 PPP, 131 tunnel,
+# 74 pseudo-interface, ...).
+_NET_PHYSICAL_TYPES = frozenset({6, 62, 69, 71})
+# IfOperStatus: 1 = up, 5 = unknown. "Unknown" stays in the set because Windows
+# reports it for adapters whose media state it has not sampled yet, and dropping
+# them would blank a live link for one poll.
+_NET_OPER_STATUSES_UP = frozenset({1, 5})
+
+# Lower-cased substrings marking a NON-physical binding (matched against the
+# adapter description). Deliberately narrow and explicit: a real NIC name
+# ("Killer(TM) Wi-Fi 7 BE1750x 320MHz Wireless Network Adapter (BE200NGW)",
+# "Realtek Gaming 2.5GbE Family Controller") must never match one of these.
+_NET_VIRTUAL_TOKENS = (
+    # virtualization hosts, containers and bridges
+    "virtual", "hyper-v", "hyperv", "vmware", "virtualbox", "veth", "wsl",
+    "docker", "podman", "cni", "flannel", "bridge", "sandbox",
+    # loopback pseudo-interfaces
+    "loopback", "pseudo-interface",
+    # tunnels and VPN overlays (WAN miniports included)
+    "tunnel", "isatap", "teredo", "6to4", "ip-https", "utun", "pptp", "l2tp",
+    "ikev2", "sstp", "wireguard", "tailscale", "zerotier", "wan miniport",
+    "miniport",
+    # Windows filter / scheduler / debug bindings of a physical NIC
+    "qos", "filter", "scheduler", "kernel debug", "lightweight filter",
+    "ndis", "rserv", "sun loginwise",
+    # personal-area / Bluetooth PAN
+    "bluetooth",
+)
+
+# Bare TUNNEL device NAMES (Linux / macOS / Windows TAP): ``tun0``, ``tap0``,
+# ``utun3``, ``wg0``, ``ppp0``, ``gif0``, ``stf0``, ``sit1``, ``gre1``, ``zt5``.
+# Matched as a WHOLE name on purpose — a loose "tun"/"tap" substring search would
+# risk blanking a legitimate NIC description, while these names are unambiguous.
+_NET_TUNNEL_NAME_RE = re.compile(
+    r"^(?:tun|tap|utun|wg|ppp|gif|stf|sit|gre|ipsec|zt)\d*$", re.IGNORECASE
+)
+
+
+def _net_is_virtual(descr: str) -> bool:
+    """True when an adapter DESCRIPTION marks a virtual/tunnel/loopback binding."""
+    low = str(descr or "").strip().lower()
+    if _NET_TUNNEL_NAME_RE.match(low):
+        return True
+    return any(tok in low for tok in _NET_VIRTUAL_TOKENS)
+
+
+def _pick_net_rows(rows) -> list[dict]:
+    """Select the adapters whose counters represent REAL throughput.
+
+    ``rows`` is a sequence of mappings with ``key`` / ``type`` / ``oper`` /
+    ``descr`` / ``rx`` / ``tx`` (see the per-platform ``_net_rows_*`` builders).
+    A row survives when it is a PHYSICAL interface type, oper-up, and NOT a
+    virtual/tunnel/loopback/miniport binding; when any survivor already carries
+    non-zero counters THOSE win (an idle-but-plugged-in second NIC must not
+    dilute the busy one), otherwise the whole candidate set is returned so the
+    caller can still track its identity and report a zero rate.
+    """
+    picked = [
+        r for r in rows
+        if int(r.get("type") or 0) in _NET_PHYSICAL_TYPES
+        and int(r.get("oper") or 0) in _NET_OPER_STATUSES_UP
+        and not _net_is_virtual(str(r.get("descr") or ""))
+    ]
+    busy = [r for r in picked if int(r.get("rx") or 0) > 0 or int(r.get("tx") or 0) > 0]
+    return busy or picked
+
+
+def _net_selection_key(rows) -> str:
+    """Stable identity of one sample's adapter set (sorted ``key`` values, joined).
+
+    Stored next to the counters in ``_PREV_NET``: a change here means the next
+    sample measures a DIFFERENT set of adapters, so its delta is meaningless and
+    the reader re-baselines instead of reporting a bogus rate.
+    """
+    return "|".join(sorted(str(r.get("key") or "") for r in rows))
+
+
+def _net_delta_bytes(prev: int, cur: int) -> int:
+    """32-bit COUNTER-WRAP-AWARE byte delta between two samples of one counter.
+
+    ``cur - prev`` normally; when the counter wrapped past 2**32 in the meantime
+    (``cur < prev``) the transferred bytes are the distance THROUGH the wrap:
+    ``cur + 2**32 - prev``. Never negative, never truncated to zero.
+    """
+    prev_i, cur_i = int(prev), int(cur)
+    return cur_i - prev_i if cur_i >= prev_i else cur_i + _NET_U32_MOD - prev_i
+
+
+def _net_rows_windows() -> list[dict]:
+    """Every row of ``iphlpapi.GetIfTable`` as a plain mapping (empty on failure)."""
+    class _MIB_IFROW(ctypes.Structure):
+        _fields_ = [
+            ("wszName", wintypes.WCHAR * 256),
+            ("dwIndex", wintypes.DWORD),
+            ("dwType", wintypes.DWORD),
+            ("dwMtu", wintypes.DWORD),
+            ("dwSpeed", wintypes.DWORD),
+            ("dwPhysAddrLen", wintypes.DWORD),
+            ("bPhysAddr", ctypes.c_ubyte * 8),
+            ("dwAdminStatus", wintypes.DWORD),
+            ("dwOperStatus", wintypes.DWORD),
+            ("dwLastChange", wintypes.DWORD),
+            ("dwInOctets", wintypes.DWORD),
+            ("dwInUcastPkts", wintypes.DWORD),
+            ("dwInNUcastPkts", wintypes.DWORD),
+            ("dwInDiscards", wintypes.DWORD),
+            ("dwInErrors", wintypes.DWORD),
+            ("dwInUnknownProtos", wintypes.DWORD),
+            ("dwOutOctets", wintypes.DWORD),
+            ("dwOutUcastPkts", wintypes.DWORD),
+            ("dwOutNUcastPkts", wintypes.DWORD),
+            ("dwOutDiscards", wintypes.DWORD),
+            ("dwOutErrors", wintypes.DWORD),
+            ("dwOutQLen", wintypes.DWORD),
+            ("dwDescrLen", wintypes.DWORD),
+            ("bDescr", ctypes.c_char * 256),
+        ]
+
+    try:
+        iphlpapi = ctypes.windll.iphlpapi
+        size = wintypes.ULONG(0)
+        iphlpapi.GetIfTable(None, ctypes.byref(size), False)
+        buf = ctypes.create_string_buffer(size.value)
+        if iphlpapi.GetIfTable(buf, ctypes.byref(size), False) != 0:
+            return []
+        num_entries = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
+        offset = ctypes.sizeof(wintypes.DWORD)
+        row_size = ctypes.sizeof(_MIB_IFROW)
+        rows: list[dict] = []
+        for i in range(num_entries):
+            row = _MIB_IFROW.from_buffer_copy(buf, offset + i * row_size)
+            rows.append({
+                "key": str(row.dwIndex),  # ifIndex: the identity of ONE adapter
+                "type": int(row.dwType),
+                "oper": int(row.dwOperStatus),
+                "descr": bytes(row.bDescr[: row.dwDescrLen]).decode("mbcs", errors="ignore"),
+                "rx": int(row.dwInOctets),
+                "tx": int(row.dwOutOctets),
+            })
+        return rows
+    except Exception:
+        return []
+
+
+def _net_rows_linux() -> list[dict]:
+    """``/proc/net/dev`` rows.
+
+    The procfs file carries no type / oper state, so every non-loopback interface
+    is reported as a physical, oper-up candidate and the DESCRIPTION filter does
+    the virtual/tunnel work (``veth*``, ``docker*``, ``br-*``, ``tun*`` ...).
+    """
+    rows: list[dict] = []
+    for line in Path("/proc/net/dev").read_text(encoding="utf-8").splitlines()[2:]:
+        if ":" not in line:
+            continue
+        iface, data = line.split(":", 1)
+        name = iface.strip()
+        if not name or name.lower() == "lo":  # loopback (also covered by the tokens)
+            continue
+        cols = data.split()
+        if len(cols) >= 9:
+            rows.append({"key": name, "type": 6, "oper": 5, "descr": name,
+                         "rx": int(cols[0]), "tx": int(cols[8])})
+    return rows
+
+
+def _net_rows_darwin() -> list[dict]:
+    """``netstat -ibn`` rows.
+
+    ``en*`` is the physical Wi-Fi / Ethernet family; ``utun*`` is an IPsec /
+    WireGuard TUNNEL, so it is tagged with the L2-tunnel MIB type and
+    :func:`_pick_net_rows` excludes it — a VPN overlay must not stand in for the
+    physical NIC on the banner.
+    """
+    out = subprocess.check_output(["netstat", "-ibn"], text=True, timeout=1.5)
+    seen: set[str] = set()
+    rows: list[dict] = []
+    for line in out.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) >= 10 and cols[0].startswith(("en", "utun")) and "<Link#" in cols[2]:
+            iface = cols[0]
+            if iface in seen:
+                continue
+            seen.add(iface)
+            if cols[6].isdigit() and cols[9].isdigit():
+                rows.append({
+                    "key": iface,
+                    "type": 6 if iface.startswith("en") else 150,  # 150 = l2tunnel
+                    "oper": 5,  # netstat -ibn exposes no oper state
+                    "descr": iface,
+                    "rx": int(cols[6]),
+                    "tx": int(cols[9]),
+                })
+    return rows
+
+
+def _collect_net_rows() -> list[dict]:
+    """Raw interface rows of the current platform (empty list on any failure)."""
     sys_name = platform.system().lower()
     try:
         if "windows" in sys_name:
-            class _MIB_IFROW(ctypes.Structure):
-                _fields_ = [
-                    ("wszName", wintypes.WCHAR * 256),
-                    ("dwIndex", wintypes.DWORD),
-                    ("dwType", wintypes.DWORD),
-                    ("dwMtu", wintypes.DWORD),
-                    ("dwSpeed", wintypes.DWORD),
-                    ("dwPhysAddrLen", wintypes.DWORD),
-                    ("bPhysAddr", ctypes.c_ubyte * 8),
-                    ("dwAdminStatus", wintypes.DWORD),
-                    ("dwOperStatus", wintypes.DWORD),
-                    ("dwLastChange", wintypes.DWORD),
-                    ("dwInOctets", wintypes.DWORD),
-                    ("dwInUcastPkts", wintypes.DWORD),
-                    ("dwInNUcastPkts", wintypes.DWORD),
-                    ("dwInDiscards", wintypes.DWORD),
-                    ("dwInErrors", wintypes.DWORD),
-                    ("dwInUnknownProtos", wintypes.DWORD),
-                    ("dwOutOctets", wintypes.DWORD),
-                    ("dwOutUcastPkts", wintypes.DWORD),
-                    ("dwOutNUcastPkts", wintypes.DWORD),
-                    ("dwOutDiscards", wintypes.DWORD),
-                    ("dwOutErrors", wintypes.DWORD),
-                    ("dwOutQLen", wintypes.DWORD),
-                    ("dwDescrLen", wintypes.DWORD),
-                    ("bDescr", ctypes.c_char * 256),
-                ]
+            return _net_rows_windows()
+        if "linux" in sys_name and Path("/proc/net/dev").exists():
+            return _net_rows_linux()
+        if "darwin" in sys_name:
+            return _net_rows_darwin()
+    except Exception as exc:  # a sampling failure must never break a telemetry poll
+        logger.debug("Network interface sampling failed: %s", exc)
+    return []
 
-            iphlpapi = ctypes.windll.iphlpapi
-            size = wintypes.ULONG(0)
-            iphlpapi.GetIfTable(None, ctypes.byref(size), False)
-            buf = ctypes.create_string_buffer(size.value)
-            if iphlpapi.GetIfTable(buf, ctypes.byref(size), False) == 0:
-                num_entries = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
-                offset = ctypes.sizeof(wintypes.DWORD)
-                row_size = ctypes.sizeof(_MIB_IFROW)
-                rx_tot, tx_tot = 0, 0
-                for i in range(num_entries):
-                    row = _MIB_IFROW.from_buffer_copy(buf, offset + i * row_size)
-                    if row.dwType in (6, 71) and row.dwOperStatus == 5:
-                        descr = bytes(row.bDescr[: row.dwDescrLen]).decode("mbcs", errors="ignore").lower()
-                        if not any(
-                            v in descr
-                            for v in ("virtual", "hyper-v", "vmware", "virtualbox", "wsl", "loopback", "bluetooth", "wan miniport", "qos", "filter")
-                        ):
-                            rx_tot += int(row.dwInOctets)
-                            tx_tot += int(row.dwOutOctets)
-                if rx_tot > 0 or tx_tot > 0:
-                    return rx_tot, tx_tot
 
-        elif "linux" in sys_name and Path("/proc/net/dev").exists():
-            rx_tot, tx_tot = 0, 0
-            for line in Path("/proc/net/dev").read_text(encoding="utf-8").splitlines()[2:]:
-                if ":" not in line:
-                    continue
-                iface, data = line.split(":", 1)
-                if iface.strip() == "lo":
-                    continue
-                cols = data.split()
-                if len(cols) >= 9:
-                    rx_tot += int(cols[0])
-                    tx_tot += int(cols[8])
-            return rx_tot, tx_tot
+def _detect_net_sample() -> tuple[int, int, str]:
+    """``(rx_bytes, tx_bytes, selection_key)`` over the SELECTED physical adapters.
 
-        elif "darwin" in sys_name:
-            out = subprocess.check_output(["netstat", "-ibn"], text=True, timeout=1.5)
-            seen: set[str] = set()
-            rx_tot, tx_tot = 0, 0
-            for line in out.splitlines()[1:]:
-                cols = line.split()
-                if len(cols) >= 10 and cols[0].startswith(("en", "utun")) and "<Link#" in cols[2]:
-                    iface = cols[0]
-                    if iface in seen:
-                        continue
-                    seen.add(iface)
-                    if cols[6].isdigit() and cols[9].isdigit():
-                        rx_tot += int(cols[6])
-                        tx_tot += int(cols[9])
-            return rx_tot, tx_tot
-    except Exception:
-        pass
-    return 0, 0
+    The selection key is part of the sample so the reader can tell "the same
+    adapters moved forward" (a valid delta) from "a different adapter set"
+    (re-baseline — see ``_PREV_NET``).
+    """
+    picked = _pick_net_rows(_collect_net_rows())
+    rx_tot = sum(int(r.get("rx") or 0) for r in picked)
+    tx_tot = sum(int(r.get("tx") or 0) for r in picked)
+    return rx_tot, tx_tot, _net_selection_key(picked)
+
+
+def _detect_net_bytes() -> tuple[int, int]:
+    """Return physical (rx_bytes, tx_bytes) across Windows, Linux, and macOS.
+
+    Thin compatibility wrapper over :func:`_detect_net_sample` for callers (and
+    tests) that only need the counters, not the adapter-set identity.
+    """
+    rx_tot, tx_tot, _key = _detect_net_sample()
+    return rx_tot, tx_tot
 
 
 def _fmt_net_rate(bytes_per_sec: float) -> str:
@@ -219,19 +394,22 @@ def _collect_live_metrics_impl(workspace: str | Path = ".") -> dict:
     disk_free_str = f"{disk_free / 1024.0:.2f} TB Free" if disk_free >= 1024.0 else f"{int(round(disk_free))} GB Free"
 
     now = time.monotonic()
-    rx_now, tx_now = _detect_net_bytes()
+    rx_now, tx_now, sel_now = _detect_net_sample()
     # fix: prev okuma + yeni prev yazma tek kilit altinda (es zamanli /metrics istekleri)
     with _NET_LOCK:
         prev_net = _PREV_NET
         if rx_now > 0 or tx_now > 0:
-            _PREV_NET = (now, rx_now, tx_now)
-    if prev_net is not None and (rx_now > 0 or tx_now > 0):
-        prev_t, prev_rx, prev_tx = prev_net
+            _PREV_NET = (now, rx_now, tx_now, sel_now)
+    # Same adapter set on both samples -> the counters are comparable. A CHANGED
+    # selection key (Wi-Fi <-> Ethernet, adapter re-created, ...) re-baselines to
+    # 0 B/s for this one sample rather than diffing two unrelated counter sets.
+    if prev_net is not None and (rx_now > 0 or tx_now > 0) and prev_net[3] == sel_now:
+        prev_t, prev_rx, prev_tx = prev_net[0], prev_net[1], prev_net[2]
         dt = max(now - prev_t, 0.1)
-        rx_diff = rx_now - prev_rx if rx_now >= prev_rx else 0
-        tx_diff = tx_now - prev_tx if tx_now >= prev_tx else 0
-        rx_rate = rx_diff / dt
-        tx_rate = tx_diff / dt
+        # 32-bit WRAP-AWARE deltas: dwInOctets / dwOutOctets roll over every 4 GiB,
+        # and the old ``cur >= prev`` guard turned that roll into a silent 0 B/s.
+        rx_rate = _net_delta_bytes(prev_rx, rx_now) / dt
+        tx_rate = _net_delta_bytes(prev_tx, tx_now) / dt
     else:
         rx_rate, tx_rate = 0.0, 0.0
 
