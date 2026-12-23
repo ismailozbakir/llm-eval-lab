@@ -226,6 +226,16 @@ print("POWERSHELL_CALLS:", sum(1 for s in _seen if "powershell" in s.lower()))
 print("CACHE_WRITTEN:", os.path.exists(_cache))
 '''
 
+# LIVE_RAM_REFRESHED determinism (2026-12-23, three-OS audit): the warm phase
+# tripwires every subprocess entry point, so `warm.ram_free_gb > 0.0` only holds
+# if the live RAM refresh is subprocess-free ON THE PROBE'S OWN OS. It now is,
+# on all three: Windows -> GlobalMemoryStatusEx, Linux -> /proc/meminfo, macOS
+# -> os.sysconf / sysctlbyname("hw.memsize") / Mach host_statistics64 (the
+# `sysctl` / `vm_stat` / `top` subprocesses are last-resort fallbacks only).
+# The seeded `_seeded_check` above therefore never feeds the RAM path on macOS
+# (its "" answer for `sysctl` used to zero the snapshot's ram_total_gb there),
+# and SUBPROC_CALLS: 0 is a real invariant on every platform, not a Windows-only
+# accident.
 _PROBE_WARM_SCRIPT = _PROBE_HEADER + '''
 cold = hw.detect_hardware(_tmp, cache_file=_cache)
 

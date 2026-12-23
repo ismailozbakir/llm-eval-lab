@@ -2726,7 +2726,10 @@ _VS16 = "\ufe0f"  # Unicode variation selector-16 (emoji presentation form)
 # the body — the 2026-12-21 error-path tests above pinned this convention.
 _LEADING_EMOJI_RE = re.compile(
     "^[\U0001f300-\U0001faff\u2100-\u214f\u2300-\u23ff\u25a0-\u25ff"
-    "\u2600-\u27bf\u2b00-\u2bff\ufe0f]+\s*"
+    # Raw string: `re` interprets the \uXXXX escapes itself (identical pattern),
+    # while \s stays a valid regex escape instead of tripping Python's
+    # "invalid escape sequence" SyntaxWarning on Python 3.12+.
+    r"\u2600-\u27bf\u2b00-\u2bff\ufe0f]+\s*"
 )
 
 # Same emoji/symbol character class as the leading-run regex above (minus VS16

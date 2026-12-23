@@ -212,6 +212,248 @@ class HardwareProfile:
     slider_max_tokens: int
 
 
+# --- macOS zero-subprocess RAM / CPU probes (2026-12-23 macos-latest CI fix) ----------------
+# A warm-cache hit must spawn ZERO subprocesses on EVERY platform. Windows resolves
+# the live half through GlobalMemoryStatusEx / GetSystemTimes and Linux through
+# /proc/* — both pure libc/syscall paths. macOS used to shell out on EVERY warm
+# hit: `sysctl -n hw.memsize` twice (cache validation + live refresh) and
+# `top -l 2 -n 0` once (~1 s per spawn) — the three recorded subprocesses the
+# macos-latest warm-cache tripwire tests caught. All three measurements now have
+# a libc-level fast path; the old subprocess calls survive ONLY as last-resort
+# fallbacks for hosts where the fast path is unavailable:
+#
+#   total RAM : os.sysconf(SC_PHYS_PAGES*SC_PAGE_SIZE) -> sysctlbyname("hw.memsize") -> `sysctl`
+#   free RAM  : Mach host_statistics64(HOST_VM_INFO64)  -> os.sysconf(SC_AVPHYS_PAGES) -> `vm_stat`
+#   CPU %     : Mach host_statistics(HOST_CPU_LOAD_INFO) two-shot                   -> `top`
+#
+# The Mach structs mirror XNU's osfmk/mach/{vm_statistics,host_info}.h field for
+# field (verified: sizeof(vm_statistics64) == 160 bytes == 40 natural_t, the
+# kernel's HOST_VM_INFO64_COUNT; host_cpu_load_info == natural_t cpu_ticks[4]).
+# Explicit argtypes/restype are MANDATORY for the 64-bit Mach ABI — the same
+# discipline the Win32 block above documents for kernel32.
+
+_MACOS_LIBC = None  # libSystem handle, loaded lazily; False marks a failed load
+_MACOS_HOST = None  # cached mach_host_self() handle (int)
+
+_HOST_CPU_LOAD_INFO = 3  # mach/host_info.h: host_statistics()  flavor — CPU tick stats
+_HOST_VM_INFO64 = 4  # mach/host_info.h: host_statistics64() flavor — 64-bit VM stats
+
+
+class _VMStatistics64(ctypes.LittleEndianStructure):
+    """ctypes mirror of XNU's ``struct vm_statistics64`` (160 bytes / 40 natural_t).
+
+    Only ``free_count`` / ``inactive_count`` / ``speculative_count`` feed the
+    available-RAM math, but the FULL layout is declared so ctypes marshals the
+    kernel's struct byte-for-byte — a wrong offset would silently read garbage.
+    """
+
+    _fields_ = [
+        ("free_count", ctypes.c_uint32),  # natural_t @ 0
+        ("active_count", ctypes.c_uint32),  # @ 4
+        ("inactive_count", ctypes.c_uint32),  # @ 8
+        ("wire_count", ctypes.c_uint32),  # @ 12
+        ("zero_fill_count", ctypes.c_uint64),  # @ 16
+        ("reactivations", ctypes.c_uint64),
+        ("pageins", ctypes.c_uint64),
+        ("pageouts", ctypes.c_uint64),
+        ("faults", ctypes.c_uint64),
+        ("cow_faults", ctypes.c_uint64),
+        ("lookups", ctypes.c_uint64),
+        ("hits", ctypes.c_uint64),
+        ("purges", ctypes.c_uint64),  # @ 80
+        ("purgeable_count", ctypes.c_uint32),  # @ 88
+        ("speculative_count", ctypes.c_uint32),  # @ 92
+        ("decompressions", ctypes.c_uint64),  # @ 96
+        ("compressions", ctypes.c_uint64),
+        ("swapins", ctypes.c_uint64),
+        ("swapouts", ctypes.c_uint64),  # @ 120
+        ("compressor_page_count", ctypes.c_uint32),  # @ 128
+        ("throttled_count", ctypes.c_uint32),  # @ 132
+        ("external_page_count", ctypes.c_uint32),  # @ 136
+        ("internal_page_count", ctypes.c_uint32),  # @ 140
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),  # @ 144
+        ("swapped_count", ctypes.c_uint64),  # @ 152
+    ]
+
+
+# natural_t units the kernel expects for HOST_VM_INFO64 (== HOST_VM_INFO64_COUNT).
+_VM_INFO64_COUNT = ctypes.sizeof(_VMStatistics64) // 4
+
+
+def _macos_libc():
+    """libSystem handle with the Mach/sysctl prototypes declared, or ``None``.
+
+    Lazy + cached (``False`` marks a failed load, so a non-macOS host — or a
+    mocked-Darwin test running on one — never retries the dlopen per call).
+    """
+    global _MACOS_LIBC
+    if _MACOS_LIBC is not None:
+        return _MACOS_LIBC if _MACOS_LIBC is not False else None
+    for soname in ("libSystem.B.dylib", "libSystem.dylib"):
+        try:
+            libc = ctypes.CDLL(soname)
+            libc.mach_host_self.restype = ctypes.c_int  # mach_host_t is int
+            libc.host_statistics.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint),
+            ]
+            libc.host_statistics.restype = ctypes.c_int  # kern_return_t
+            libc.host_statistics64.argtypes = libc.host_statistics.argtypes
+            libc.host_statistics64.restype = ctypes.c_int
+            libc.sysctlbyname.argtypes = [
+                ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_void_p, ctypes.c_size_t,
+            ]
+            libc.sysctlbyname.restype = ctypes.c_int
+            _MACOS_LIBC = libc
+            return libc
+        except (OSError, AttributeError):
+            continue
+    _MACOS_LIBC = False
+    return None
+
+
+def _macos_host_self() -> int:
+    """``mach_host_self()`` (cached). Raises ``OSError`` when libSystem is absent."""
+    global _MACOS_HOST
+    if _MACOS_HOST is None:
+        libc = _macos_libc()
+        if libc is None:
+            raise OSError("libSystem unavailable: no Mach host port")
+        _MACOS_HOST = int(libc.mach_host_self())
+    return _MACOS_HOST
+
+
+def _macos_sysctl_int(name: str) -> int | None:
+    """``sysctlbyname(name)`` as an int, or ``None`` when unavailable. Zero subprocesses.
+
+    Reads into a uint64 with an 8-byte size: ``hw.memsize`` and the vm.stats
+    counters are 64-bit sysctls, and a uint64 target never truncates a >2 GiB
+    total the way a signed-32-bit read would (the classic 2147483648 cap).
+    """
+    libc = _macos_libc()
+    if libc is None:
+        return None
+    try:
+        value = ctypes.c_uint64(0)
+        size = ctypes.c_size_t(ctypes.sizeof(value))
+        if libc.sysctlbyname(name.encode("ascii"), ctypes.byref(value), ctypes.byref(size), None, 0) == 0:
+            return int(value.value)
+    except Exception:
+        pass
+    return None
+
+
+def _macos_page_size() -> int:
+    """Hardware page size in bytes; 16384 is the Apple Silicon default."""
+    for name in ("SC_PAGE_SIZE", "SC_PAGESIZE"):
+        try:
+            value = os.sysconf(name)
+        except (ValueError, OSError, AttributeError):
+            continue
+        if value > 0:
+            return int(value)
+    return 16384
+
+
+def _macos_vm_page_counts() -> tuple[int, int, int] | None:
+    """(free, speculative, inactive) page counts via Mach ``host_statistics64``.
+
+    The very counters ``vm_stat`` formats — read in-process instead of spawning
+    it. ``None`` when libSystem / the host port is unavailable.
+    """
+    libc = _macos_libc()
+    if libc is None:
+        return None
+    try:
+        stats = _VMStatistics64()
+        cnt = ctypes.c_uint(_VM_INFO64_COUNT)
+        rc = libc.host_statistics64(_macos_host_self(), _HOST_VM_INFO64, ctypes.byref(stats), ctypes.byref(cnt))
+        if rc == 0 and cnt.value >= _VM_INFO64_COUNT:
+            # free_count already includes speculative pages (XNU note), but the
+            # `vm_stat` fallback below sums all three — keep the arithmetic
+            # identical so the fast path and the fallback never disagree.
+            return stats.free_count, stats.speculative_count, stats.inactive_count
+    except Exception:
+        pass
+    return None
+
+
+def _macos_cpu_ticks() -> tuple[int, int, int, int] | None:
+    """Cumulative (user, system, idle, nice) ticks via Mach ``HOST_CPU_LOAD_INFO``.
+
+    ``None`` when unavailable; the caller two-shots the counters ~80 ms apart
+    (exactly like the Windows sampler) and keeps `top` as a last-resort fallback.
+    """
+    libc = _macos_libc()
+    if libc is None:
+        return None
+    try:
+        buf = (ctypes.c_uint32 * 4)()  # natural_t cpu_ticks[CPU_STATE_MAX]
+        cnt = ctypes.c_uint(4)
+        if libc.host_statistics(_macos_host_self(), _HOST_CPU_LOAD_INFO, buf, ctypes.byref(cnt)) == 0 and cnt.value == 4:
+            return int(buf[0]), int(buf[1]), int(buf[2]), int(buf[3])
+    except Exception:
+        pass
+    return None
+
+
+def _macos_total_ram_bytes() -> int:
+    """Total physical RAM in bytes — zero subprocesses whenever the host allows.
+
+    Ladder: POSIX ``sysconf`` (pure libc) -> ``sysctlbyname("hw.memsize")``
+    (pure libc) -> ``sysctl`` subprocess (legacy last resort). 0 = all failed.
+    """
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page > 0:
+            return int(pages) * int(page)
+    except (ValueError, OSError, AttributeError):
+        pass  # name absent from sysconf_names / platform without sysconf
+    total = _macos_sysctl_int("hw.memsize")
+    if total is not None and total > 0:
+        return total
+    try:
+        return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip())
+    except Exception:
+        return 0
+
+
+def _macos_free_ram_bytes() -> int:
+    """Available RAM in bytes — zero subprocesses whenever the host allows.
+
+    Ladder: Mach ``HOST_VM_INFO64`` counters (the same free + speculative +
+    inactive pages the ``vm_stat`` fallback sums) -> POSIX ``sysconf``
+    available-pages -> ``vm_stat`` subprocess (legacy last resort). 0 = all failed.
+    """
+    counts = _macos_vm_page_counts()
+    if counts is not None:
+        free_pages, spec_pages, inactive_pages = counts
+        return (free_pages + spec_pages + inactive_pages) * _macos_page_size()
+    try:
+        pages = os.sysconf("SC_AVPHYS_PAGES")
+        page = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page > 0:
+            return int(pages) * int(page)
+    except (ValueError, OSError, AttributeError):
+        pass
+    try:
+        vm = subprocess.check_output(["vm_stat"], text=True, timeout=1.5)
+        page_m = re.search(r"page size of (\d+) bytes", vm)
+        page_size = int(page_m.group(1)) if page_m else 16384
+        pages: dict[str, int] = {}
+        for line in vm.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                digits = re.sub(r"[^\d]", "", v)
+                if digits:
+                    pages[k.strip().lower()] = int(digits)
+        free_pages = pages.get("pages free", 0) + pages.get("pages speculative", 0) + pages.get("pages inactive", 0)
+        return free_pages * page_size
+    except Exception:
+        return 0
+
+
 def _detect_ram_gb() -> tuple[float, float]:
     """Return (total_ram_gb, free_ram_gb) across Windows, Linux, and macOS."""
     sys_name = platform.system().lower()
@@ -240,21 +482,16 @@ def _detect_ram_gb() -> tuple[float, float]:
                 return round(tot_kb / (1024 ** 2), 1), round(avail_kb / (1024 ** 2), 1)
 
         if "darwin" in sys_name:
-            tot_bytes = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip())
-            tot_gb = round(tot_bytes / (1024 ** 3), 1)
-            vm = subprocess.check_output(["vm_stat"], text=True, timeout=1.5)
-            page_m = re.search(r"page size of (\d+) bytes", vm)
-            page_size = int(page_m.group(1)) if page_m else 16384
-            pages: dict[str, int] = {}
-            for line in vm.splitlines():
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    digits = re.sub(r"[^\d]", "", v)
-                    if digits:
-                        pages[k.strip().lower()] = int(digits)
-            free_pages = pages.get("pages free", 0) + pages.get("pages speculative", 0) + pages.get("pages inactive", 0)
-            free_gb = round((free_pages * page_size) / (1024 ** 3), 1)
-            return tot_gb, min(tot_gb, max(0.0, free_gb))
+            # Zero-subprocess ladder (see the macOS probes section above):
+            # sysconf/sysctlbyname for the total, Mach host_statistics64 for
+            # the free half — the `sysctl`/`vm_stat` subprocesses survive only
+            # as last-resort fallbacks INSIDE the helpers, so a warm cache hit
+            # on macOS spawns nothing (2026-12-23 macos-latest CI fix).
+            tot_bytes = _macos_total_ram_bytes()
+            if tot_bytes > 0:
+                tot_gb = round(tot_bytes / (1024 ** 3), 1)
+                free_gb = round(_macos_free_ram_bytes() / (1024 ** 3), 1)
+                return tot_gb, min(tot_gb, max(0.0, free_gb))
     except Exception:
         pass
     return 0.0, 0.0
@@ -682,6 +919,19 @@ def _detect_cpu_usage_pct() -> float:
                 return round(max(0.0, min(100.0, (1.0 - (i2 - i1) / (t2 - t1)) * 100.0)), 1)
 
         if "darwin" in sys_name:
+            # Zero-subprocess first: Mach HOST_CPU_LOAD_INFO ticks, two-shotted
+            # ~80 ms apart exactly like the Windows sampler below. `top -l 2`
+            # cost BOTH a ~1 s spawn and a real subprocess on every warm-cache
+            # hit — it remains only as the last-resort fallback (2026-12-23).
+            ticks1 = _macos_cpu_ticks()
+            if ticks1 is not None:
+                time.sleep(0.08)
+                ticks2 = _macos_cpu_ticks()
+                if ticks2 is not None:
+                    idle_d = ticks2[2] - ticks1[2]
+                    tot_d = sum(b - a for a, b in zip(ticks1, ticks2))
+                    if tot_d > 0:
+                        return round(max(0.0, min(100.0, (1.0 - idle_d / tot_d) * 100.0)), 1)
             # fix: top -l 1'in ILK ornegi "boot'tan beri" ortalamasini gosterir;
             # -l 2 alip son eslesmeyi kullan -> gercek andaki kullanim
             out = subprocess.check_output(["top", "-l", "2", "-n", "0"], text=True, timeout=2.5)

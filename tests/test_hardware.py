@@ -491,6 +491,128 @@ def test_warm_cache_hit_skips_subprocesses_but_refreshes_live_stats(tmp_path, mo
     assert 0.0 <= profile.cpu_usage_pct <= 100.0
 
 
+# --- (b2) macOS warm-cache parity: zero subprocesses on Darwin too -------------------------------
+# 2026-12-23 macos-latest CI: the warm-cache tripwire above failed on Darwin
+# with THREE recorded spawns — `sysctl -n hw.memsize` twice (cache validation +
+# live refresh) and `top -l 2 -n 0` once (CPU sampler) — where Windows and
+# Linux warm hits spawn none. The Darwin branches of `_detect_ram_gb` /
+# `_detect_cpu_usage_pct` now resolve through os.sysconf / sysctlbyname /
+# Mach host_statistics{,64} BEFORE any subprocess fallback. These tests mock
+# that Darwin libc layer on ANY host (Windows CI included) and re-pin the
+# zero-subprocess contract for both legs of the RAM ladder.
+
+
+def _mock_darwin_sysconf(monkeypatch, table: dict[str, int]) -> None:
+    """Patch ``os.sysconf`` with a fake table (absent on Windows -> raising=False)."""
+    monkeypatch.setattr(os, "sysconf", lambda name: table.get(name, -1), raising=False)
+
+
+def test_warm_cache_hit_on_mocked_darwin_sysconf_spawns_zero_subprocesses(tmp_path, monkeypatch) -> None:
+    """A warm hit under a MOCKED Darwin (sysconf-answerable) spawns nothing.
+
+    ``os.sysconf`` answers SC_PHYS_PAGES/SC_AVPHYS_PAGES (16 GiB total; 8 GiB
+    available on a Windows/Linux test host, where the Mach leg is unavailable —
+    on a real macOS host the Mach HOST_VM_INFO64 leg answers free RAM instead).
+    Both legs are subprocess-free, which is the contract under test.
+    """
+    monkeypatch.setattr(hw.platform, "system", lambda: "Darwin")
+    _mock_darwin_sysconf(monkeypatch, {
+        "SC_PHYS_PAGES": 1048576,  # 1048576 * 16384 B = 16 GiB
+        "SC_AVPHYS_PAGES": 524288,  # 524288 * 16384 B = 8 GiB
+        "SC_PAGE_SIZE": 16384,
+        "SC_PAGESIZE": 16384,
+    })
+
+    cache = tmp_path / "hardware_profile.json"
+    hw.set_cached_hardware_entry(_make_live_profile(tmp_path), workspace_path=tmp_path, cache_file=cache)
+
+    calls = _no_subprocesses(monkeypatch)
+    profile = hw.detect_hardware(tmp_path, use_cache=True, cache_file=cache)
+
+    assert calls == [], f"a mocked-Darwin warm hit spawned subprocesses: {calls}"
+    assert profile.ram_total_gb == 16.0  # the sysconf leg, re-validated against the snapshot
+    assert profile.ram_free_gb > 0.0  # re-measured live, never read back from the file
+    assert 0.0 <= profile.cpu_usage_pct <= 100.0
+    # The snapshot survived validation and still serves the statics.
+    assert profile.gpu_name == "Fake NVIDIA GPU 9090"
+    assert profile.tier == "high"
+
+
+def test_warm_cache_hit_on_mocked_darwin_sysctlbyname_spawns_zero_subprocesses(tmp_path, monkeypatch) -> None:
+    """The libc fallback leg: sysconf unsupported -> sysctlbyname + Mach seams.
+
+    Mirrors a Darwin host whose libc does not implement SC_PHYS_PAGES /
+    SC_AVPHYS_PAGES (``os.sysconf`` raises ValueError, exactly what CPython
+    raises for names missing from ``sysconf_names``): total RAM must come from
+    ``sysctlbyname("hw.memsize")`` (32 GiB here) and free RAM from the Mach
+    HOST_VM_INFO64 counters, with zero subprocesses — the `sysctl` / `vm_stat`
+    / `top` fallbacks stay tripwired and must never fire.
+    """
+    monkeypatch.setattr(hw.platform, "system", lambda: "Darwin")
+
+    def _unsupported(name: str) -> int:
+        raise ValueError(f"sysconf name not supported: {name}")
+
+    monkeypatch.setattr(os, "sysconf", _unsupported, raising=False)
+    monkeypatch.setattr(hw, "_macos_sysctl_int", lambda name: 32 * 1024 ** 3 if name == "hw.memsize" else None)
+    # (free, speculative, inactive) pages = 6 GiB at the 16384-byte default page size.
+    monkeypatch.setattr(hw, "_macos_vm_page_counts", lambda: (262144, 0, 131072))
+    # Two-shot CPU sampler seam: cumulative ticks advancing per call (user, system, idle, nice).
+    counter = {"n": 0}
+
+    def _fake_ticks():
+        n = counter["n"]
+        counter["n"] = n + 1
+        return (1_000_000 + 80 * n, 400_000 + 10 * n, 9_000_000 + 900 * n, 0)
+
+    monkeypatch.setattr(hw, "_macos_cpu_ticks", _fake_ticks)
+
+    cache = tmp_path / "hardware_profile.json"
+    hw.set_cached_hardware_entry(_make_live_profile(tmp_path), workspace_path=tmp_path, cache_file=cache)
+
+    calls = _no_subprocesses(monkeypatch)
+    profile = hw.detect_hardware(tmp_path, use_cache=True, cache_file=cache)
+
+    assert calls == [], f"a mocked-Darwin warm hit spawned subprocesses: {calls}"
+    assert profile.ram_total_gb == 32.0  # the sysctlbyname("hw.memsize") leg
+    assert profile.ram_free_gb == 6.0  # (262144 + 0 + 131072) pages * 16384 B
+    assert 0.0 <= profile.cpu_usage_pct <= 100.0
+
+
+def test_darwin_ram_ladder_falls_back_to_subprocesses_when_libc_goes_dark(monkeypatch) -> None:
+    """Last-resort leg: no sysconf, no sysctlbyname, no Mach -> the legacy spawns.
+
+    The fast paths must DEGRADE, not break: with every libc seam dark, the
+    macOS RAM ladder still answers through `sysctl` + `vm_stat` subprocesses
+    (pre-2026-12-23 behavior), parsed exactly as before.
+    """
+    monkeypatch.setattr(hw.platform, "system", lambda: "Darwin")
+
+    def _unsupported(name: str) -> int:
+        raise ValueError(f"sysconf name not supported: {name}")
+
+    monkeypatch.setattr(os, "sysconf", _unsupported, raising=False)
+    monkeypatch.setattr(hw, "_macos_sysctl_int", lambda name: None)
+    monkeypatch.setattr(hw, "_macos_vm_page_counts", lambda: None)
+
+    spawned: list = []
+
+    def _fake_check_output(cmd, *a, **k):
+        spawned.append(list(cmd))
+        if cmd[0] == "sysctl":
+            return "34359738368\n"  # 32 GiB in bytes
+        if cmd[0] == "vm_stat":
+            # No "page size of" line -> the legacy 16384 default kicks in.
+            return "Pages free: 65536\nPages speculative: 0\nPages inactive: 196608\n"
+        return ""
+
+    monkeypatch.setattr(subprocess, "check_output", _fake_check_output)
+
+    total, free = _detect_ram_gb()
+    assert (total, free) == (32.0, 4.0)  # (65536 + 0 + 196608) pages * 16384 B = 4 GiB
+    assert spawned == [["sysctl", "-n", "hw.memsize"], ["vm_stat"]]
+
+
 def test_warm_cache_hit_never_reads_live_fields_back(tmp_path, monkeypatch) -> None:
     """The cache stores STATICS ONLY — utilization can never be served stale."""
     cache = tmp_path / "hardware_profile.json"
