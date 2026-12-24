@@ -271,6 +271,33 @@ def test_fetch_anthropic_live_model_list(env_keys, catalog_cache, monkeypatch):
     assert inits[0]["api_key"] == "sk-ant-test-123"
 
 
+def test_fetch_anthropic_probe_sends_version_header(env_keys, catalog_cache, monkeypatch):
+    """Anthropic requires the ``anthropic-version`` header even on the
+    OpenAI-compatible /v1/models listing (2026-12-24 fix): without it every
+    probe died with "400 - anthropic-version: header is required" and silently
+    degraded to the bundled catalog (the console's "Anthropic /v1/models probe
+    failed (...)" line)."""
+    env_keys.setenv("ANTHROPIC_API_KEY", "sk-ant-test-123")
+    client = _FakeClient(model_ids=["claude-sonnet-5-5"])
+    inits: list = []
+    _patch_module_openai(monkeypatch, runner, client, inits)
+    models = runner.fetch_openai_models(ANTHROPIC_URL, api_key="", auto_start=False)
+    assert models == ["claude-sonnet-5-5"]
+    assert inits[0]["default_headers"]["anthropic-version"] == "2023-06-01"
+
+
+def test_fetch_openai_cloud_probe_sends_no_anthropic_header(env_keys, catalog_cache, monkeypatch):
+    """The version header is Anthropic-only — the OpenAI-cloud probe sends
+    none (isolation holds in the request-header direction too)."""
+    env_keys.setenv("OPENAI_API_KEY", "sk-openai-xxx")
+    client = _FakeClient(model_ids=["gpt-6-sol"])
+    inits: list = []
+    _patch_module_openai(monkeypatch, runner, client, inits)
+    models = runner.fetch_openai_models("https://api.openai.com/v1", api_key="", auto_start=False)
+    assert models == ["gpt-6-sol"]
+    assert "anthropic-version" not in (inits[0].get("default_headers") or {})
+
+
 def test_fetch_anthropic_appends_v1_suffix(env_keys, catalog_cache, monkeypatch):
     env_keys.setenv("ANTHROPIC_API_KEY", "sk-ant-x")
     client = _FakeClient(model_ids=["claude-haiku-5-5"])

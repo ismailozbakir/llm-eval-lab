@@ -40,9 +40,6 @@ from app import (
     _attach_script_run_ctx,
     get_hardware_profile,
     model_selector,
-    PROBE_WATCHDOG_SEC,
-    probe_timeout_text,
-    render_chat_filter_toggle,
     render_progress_bar,
     render_sidebar,
 )
@@ -80,17 +77,6 @@ except ImportError:  # pragma: no cover — legacy Streamlit module layout
     from streamlit.runtime.scriptrunner.exceptions import RerunException  # type: ignore[import-not-found]
 from core.hardware import recommended_context_size
 from core.installer import detect_platform, server_binary_name
-# Unified chat-capable filter (ROADMAP Priority-2 modality guard, 2026-12-21):
-# the judge pickers hide non-chat local/API candidates with the SAME ruleset
-# model_selector uses (assets/chat_model_filter.json via core/model_filter.py).
-from core.model_filter import (
-    chat_only_enabled,
-    classify_gguf,
-    classify_hf_repo,
-    filter_api_models,
-    format_all_hidden_note,
-    format_filter_caption,
-)
 from core.judge import (
     build_judge_system_prompt,
     build_pair_messages,
@@ -105,16 +91,13 @@ from core.runner import (
     ANTHROPIC_BASE_URL,
     DownloadCancelled,
     discover_gguf_models,
-    discover_local_models,
     ensure_hf_gguf_downloaded,
-    fetch_openai_models,
-    gguf_file_info,
-    is_unsloth_family_url,
+    is_local_bridge_url,
     list_hf_gguf_files,
     load_anthropic_model_catalog,
     make_stop_check,
-    search_local_models,
     purge_orphan_server_procs,
+    resolve_bridge_api_key,
     resolve_local_api_key,
     RunStopped,
     run_gguf_batch,
@@ -122,7 +105,6 @@ from core.runner import (
     run_openai_compatible_batch,
     free_vram,
     unload_local_api_model,
-    unsloth_studio_setup_text
 )
 
 # First-paint fix (2026-12-21 FOUC): `from app import ...` above executes
@@ -161,10 +143,6 @@ ARENA_DIR.mkdir(parents=True, exist_ok=True)
 # ARENA_DIR dışındaki append-only defter; oturumlar silinince yetim kayıtlar
 # _prune_judge_runs ile temizlenir, "Delete All" defteri de sıfırlar (2026-12-20).
 JUDGE_RUNS_FILE = BASE_DIR / "runs" / "judge_runs.jsonl"
-# Curated lokal judge kataloğu ("indir" seçenekleri) — assets/local_judge_models.json (2026-12-20)
-LOCAL_JUDGE_CATALOG_FILE = BASE_DIR / "assets" / "local_judge_models.json"
-
-
 def _save_arena_entry(entry: dict) -> Path:
     """Persist a single Arena comparison session to runs/arena/<id>.json."""
     out_path = ARENA_DIR / f"{entry['id']}.json"
@@ -319,16 +297,6 @@ def _internet_ok() -> bool:
         except Exception:
             continue
     return False
-
-
-def _load_local_judge_catalog() -> list[dict]:
-    """Curated indirilebilir judge modelleri (assets/local_judge_models.json)."""
-    try:
-        data = json.loads(LOCAL_JUDGE_CATALOG_FILE.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    models = data.get("models") if isinstance(data, dict) else None
-    return [m for m in (models or []) if isinstance(m, dict) and m.get("repo_id")]
 
 
 # Quantization/varyant token'ları → aile anahtarı için temizlenir (2026-12-20)
@@ -488,261 +456,6 @@ def _pair_display(pair_items: list[dict]) -> str:
     return f"{parts[0]} vs {parts[1]} — {n} prompt{'s' if n != 1 else ''}{badge}{date_s}"
 
 
-# Dosya adından hızlı parametre sezgisi ('...-27b...', '...:35b') — GGUF header okumadan
-_PARAMS_NAME_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)b(?![a-z0-9])")
-
-
-def _params_from_name(name: str) -> int:
-    """Model adındaki parametre ipucunu oku ('qwen3.8-27b' → 27e9); yoksa 0.
-
-    GGUF header okuma (gguf_file_info) ~70ms/dosya sürer; 76 dosyalık sistem
-taramasında liste kurulumunu ~5sn'den ~0.2sn'ye indirmek için önce ad
-sezgisi kullanılır, sezgi yoksa dosyadan okunur (önbellekli).
-    """
-    cands = [float(m) for m in _PARAMS_NAME_RE.findall(str(name or "").lower())]
-    return int(max(cands) * 1e9) if cands else 0
-
-
-@st.cache_data(ttl=600, show_spinner=False)
-def _gguf_param_count_cached(path_str: str, mtime: float, size: int) -> int:
-    """gguf_file_info.param_count — dosya başına önbellek (mtime+boyut anahtarlı, 10 dk)."""
-    try:
-        return int(gguf_file_info(path_str).get("parameter_count") or 0)
-    except Exception:
-        return 0
-
-
-def _local_judge_options(
-    query: str = "",
-    chat_only: bool | None = None,
-    hidden_out: list | None = None,
-) -> list[dict]:
-    """Lokal judge adayları — sistemdeki TÜM GGUF'lar + katalog; en güçlüden sıralı; en fazla 10.
-
-    Varsayılan liste: discover_local_models ile TAM SİSTEM taraması
-    (HF cache + models/ + LM Studio + Ollama — search_local_models'ın filtresiz sürümü).
-    Aynı modelin quant varyantları aile-tekilleştirmeyle (_family_key) en güçlü (en büyük
-    dosya) temsile iner.
-    query (>=2 karakter) verilirse search_local_models ile aynı kaynaklar taranıp
-    ad eşleşmesi filtrelenir + katalog adı eşleşmesi.
-    Sıralama: disktekiler (en güçlü quant önce) → indirilebilir katalog.
-    VRAM uyumu sıralamayı DEĞİŞTİRMEZ (kullanıcı isteği: en güçlü diskteki model en başta);
-    sığmayanlar "⚠ may exceed VRAM" notuyla işaretlenir (CPU offload ile yine çalışır).
-
-    💬 Chat-only modality guard (2026-12-21): ``chat_only`` (None → default-ON,
-    ``chat_only_enabled``) iken embedding/rerank/ad-hoc kontrol YERİNE merkezi
-    sınıflandırıcı kullanılır — GGUF adayları ``classify_gguf(path, name=lbl)``
-    (dosya adı + GGUF header + mmproj/draft sidecar kanıtı), HF cache adayları
-    ``classify_hf_repo(rid)`` (config.json/name kanıtı). Elenenler ``hidden_out``
-    listesine {name, category, reason} sözlükleri olarak eklenir (caption için);
-    VLM sohbet modelleri (Qwen-VL/LLaVA/Gemma-3…) hakem olabilir ve görünür kalır.
-    """
-    q = (query or "").strip()
-    _chat_on = chat_only_enabled(chat_only)
-    opts: list[dict] = []
-    seen: set[str] = set()
-
-    try:
-        hw = get_hardware_profile()
-        vram = hw.vram_free_gb if (hw.vram_free_gb or 0) > 0 else (hw.vram_total_gb or 0)
-        ram = hw.ram_free_gb if (hw.ram_free_gb or 0) > 0 else (hw.ram_total_gb or 0)
-        tier = getattr(hw, "tier", "")
-    except Exception:
-        vram, ram, tier = 0.0, 0.0, ""
-    capacity = vram if vram > 0 else ram * 0.75  # GPU'suz: RAM esaslı (CPU çıkarımı)
-
-    def _mk_disk(value: str, label: str, size_bytes: int, source: str) -> None:
-        raw = str(value or "")
-        if not raw:
-            return
-        p = Path(raw)
-        if not p.exists():
-            return
-        lbl = str(label or p.name).strip()
-        # Ollama etiketi temizliği: "library/qwen2.5:14b (Ollama)" → "qwen2.5:14b"
-        if lbl.endswith(" (Ollama)"):
-            lbl = lbl[: -len(" (Ollama)")].strip()
-        lbl = lbl.removeprefix("library/")
-        if _chat_on:
-            # Merkezi sınıflandırıcı (eski ad-hoc "embed"/"rerank" kontrolünün yerine):
-            # embedding/reranker/audio/diffusion/OCR/reward + mmproj/draft sidecar'lar
-            # hakem olamaz (metin üretmez); VLM sohbet modelleri KEEP edilir.
-            verdict = classify_gguf(str(p), name=lbl)
-            if not verdict.is_chat:
-                if hidden_out is not None:
-                    hidden_out.append({
-                        "name": lbl, "category": verdict.category, "reason": verdict.reason,
-                    })
-                return
-        try:
-            key = str(p.resolve()).lower()
-        except OSError:
-            key = raw.lower()
-        if key in seen:
-            return
-        seen.add(key)
-        sz_raw = int(size_bytes) or p.stat().st_size
-        sz_gb = sz_raw / 1e9
-        pc = _params_from_name(lbl)
-        if not pc:
-            try:
-                # st_mtime/st_size: ATTRIBUTTUR (metot değil) — parantezTypeError cause
-                pc = _gguf_param_count_cached(str(p), p.stat().st_mtime, p.stat().st_size)
-            except Exception:
-                pc = 0  # tek dosyanın hatası tüm listeyi düşürmesin
-        disp = lbl
-        if source and source.strip("/").lower() != "models":
-            disp = f"{lbl}  [{source}]"
-        opts.append({
-            "label": disp,
-            "name": lbl,
-            "param_count": pc,
-            "size_gb": round(sz_gb, 1),
-            "size_bytes": sz_raw,
-            "on_disk": True, "path": str(p), "repo_id": "",
-            "judge_backend": "gguf", "source": source or "models",
-        })
-
-    def _mk_catalog(m: dict) -> None:
-        nm = str(m.get("label") or m["repo_id"])
-        opts.append({
-            "label": f"{nm}  (HF)",
-            "name": nm,
-            "param_count": int(m.get("param_count") or 0),
-            "size_gb": float(m.get("approx_size_gb") or 0.0),
-            "on_disk": False, "path": "", "repo_id": str(m["repo_id"]),
-            "judge_backend": "gguf", "source": "catalog",
-        })
-
-    def _mk_hf(repo_id: str, size_bytes: int, source: str) -> None:
-        # HF cache safetensors (transformers/unsloth indirmeleri) → transformers judge yolu.
-        # run_hf_batch config doğrulası (causal-LM) embedding mimarlarını runtime'da da reddeder.
-        rid = str(repo_id or "").strip()
-        if not rid:
-            return
-        if _chat_on:
-            # classify_hf_repo: offline config.json (HF cache) + repo-id ad
-            # kanıtı (bge-*, e5, whisper, ...) — causal-LM mimarili embedding
-            # aileleri (e5-mistral, qwen3-embedding) de yakalanır.
-            verdict = classify_hf_repo(rid)
-            if not verdict.is_chat:
-                if hidden_out is not None:
-                    hidden_out.append({
-                        "name": rid, "category": verdict.category, "reason": verdict.reason,
-                    })
-                return
-        if rid in seen:
-            return
-        seen.add(rid)
-        sz_raw = max(0, int(size_bytes or 0))
-        opts.append({
-            "label": f"{rid}  [transformers]",
-            "name": rid,
-            "param_count": _params_from_name(rid),
-            "size_gb": round(sz_raw / 1e9, 1),
-            "size_bytes": sz_raw,
-            "on_disk": True, "path": "", "repo_id": rid,
-            "judge_backend": "transformers", "source": source or "HF Cache",
-        })
-
-    if len(q) >= 2:
-        try:
-            for r in search_local_models(q, BASE_DIR / "models"):
-                _rt = str(r.get("type"))
-                if _rt == "gguf":
-                    _mk_disk(str(r.get("value") or ""), str(r.get("label") or ""),
-                             int(r.get("size_bytes") or 0), str(r.get("source_tag") or ""))
-                elif _rt == "hf":
-                    _mk_hf(str(r.get("value") or ""), int(r.get("size_bytes") or 0),
-                           str(r.get("source_tag") or "HF Cache"))
-        except Exception:
-            pass
-        for m in _load_local_judge_catalog():
-            if q.lower() in f"{m.get('label', '')} {m.get('repo_id', '')}".lower():
-                _mk_catalog(m)
-    else:
-        # Tam sistem taraması: HF cache + models/ + LM Studio + Ollama
-        # (search_local_models'ın kullandığı mekanizmanın filtresiz sürümü)
-        try:
-            for r in discover_local_models(BASE_DIR / "models"):
-                _rt = str(r.get("type"))
-                if _rt == "gguf":
-                    _mk_disk(str(r.get("value") or ""), str(r.get("label") or ""),
-                             int(r.get("size_bytes") or 0), str(r.get("source_tag") or ""))
-                elif _rt == "hf":
-                    # HF cache safetensors (transformers/unsloth) → transformers judge yolu
-                    _mk_hf(str(r.get("value") or ""), int(r.get("size_bytes") or 0),
-                           str(r.get("source_tag") or "HF Cache"))
-        except Exception:
-            pass
-        # Aile tekilleştirme: aynı modelin farklı quant/kaynak kopyaları yerine
-        # en güçlüsü (en büyük dosya = en yüksek quantization) kalır.
-        fam_best: dict[str, dict] = {}
-        for o in opts:
-            if not o.get("on_disk"):
-                continue
-            fk = _family_key(o.get("name") or o["label"])
-            cur = fam_best.get(fk)
-            if cur is None or o["size_gb"] > cur["size_gb"]:
-                fam_best[fk] = o
-        kept: list[dict] = []
-        for o in opts:
-            if not o.get("on_disk"):
-                kept.append(o)
-            elif fam_best.get(_family_key(o.get("name") or o["label"])) is o:
-                kept.append(o)
-        opts = kept
-        for m in _load_local_judge_catalog():
-            _mk_catalog(m)
-
-    # Kaynak-üstü tekilleştirme (HER İKİ MODDA): aynı exact boyut = aynı dosyanın
-    # kopyası (HF cache / models/ / LM Studio / Ollama); öncelik sırası korunur (ilk kazanır).
-    seen_sz: set[int] = set()
-    final: list[dict] = []
-    for o in opts:
-        if o.get("on_disk"):
-            szb = int(o.get("size_bytes") or 0)
-            if szb and szb in seen_sz:
-                continue
-            seen_sz.add(szb)
-        final.append(o)
-    opts = final
-
-    # Donanım uygunluk notu (sıralama anahtarı değil — aşağıda)
-    for o in opts:
-        need = o["size_gb"] * 1.12 + 2.0  # ağırlıklar + 8k ctx/KV tahmini
-        if capacity <= 0:
-            o["fits"] = True  # donanım bilinmiyor: uyarı yok, güce göre sırala
-            o["hw_note"] = ""
-        else:
-            o["fits"] = need <= capacity
-            if o["fits"]:
-                o["hw_note"] = " · CPU (slow)" if (tier == "entry" and vram <= 0) else ""
-            elif tier in ("high", "mid"):
-                o["hw_note"] = " · ⚠ may exceed VRAM"
-            else:
-                o["hw_note"] = " · CPU (slow)"
-    # Sıralama: disktekiler önce → en güçlü (parametre) → yüksek quantization (dosya boyutu).
-    # VRAM uyumu sıralama anahtarı DEĞİL (kullanıcı isteği: en güçlü diskteki model en başta);
-    # sığmayanlar yalnızca "⚠ may exceed VRAM" notuyla işaretlenir.
-    opts.sort(key=lambda o: (
-        0 if o["on_disk"] else 1,
-        -int(o["param_count"]),
-        -float(o["size_gb"]),
-        str(o["label"]).lower(),
-    ))
-    return opts[:10]
-
-
-def _format_judge_option(o: dict) -> str:
-    """Dropdown satırı: isim · parametre · boyut · 'on disk' / 'download' (+ donanım notu)."""
-    pc = int(o.get("param_count") or 0)
-    pc_s = f"{pc / 1e9:.0f}B" if pc >= 1e9 else (f"{pc / 1e6:.0f}M" if pc >= 1e6 else "?")
-    size_s = f"{o['size_gb']:.1f} GB" if o.get("size_gb") else "?"
-    disk_s = "✓ on disk" if o.get("on_disk") else "⬇ download"
-    return f"{o['label']} · {pc_s} · {size_s} · {disk_s}{o.get('hw_note', '')}"
-
-
 def _judge_model_note(ident: str, backend: str) -> str:
     """Base/chat-template'siz judge modelleri için KISA uyari notu (2026-12-20).
 
@@ -850,6 +563,12 @@ def _judge_entry(
     call goes through ``core.judge.evaluate_single_pair_anthropic`` against
     ``https://api.anthropic.com/v1`` — no OpenAI key, deprecation routing or 404
     fallback chain is involved (provider isolation).
+
+    ``local_model`` / ``api_key`` / ``base_url`` double as the picker-resolved
+    CLOUD judge (2026-12-24: the pickers embed the ORIGINAL unrestricted
+    ``app.model_selector`` — an "OpenAI-Compatible API" pick arrives as
+    kind="cloud" with the selector-resolved endpoint + credential + model id):
+    on the cloud-OpenAI branch those win over the sidebar judge when present.
     """
     if kind == "cloud" and str(cloud_provider or "openai") == "anthropic":
         return evaluate_single_pair_anthropic(
@@ -876,9 +595,21 @@ def _judge_entry(
             judge_model if judge_model is not None
             else str(st.session_state["judge_model"])
         )
+        # Picker-resolved cloud judge (the judge pickers embed the ORIGINAL,
+        # unrestricted app.model_selector — an "OpenAI-Compatible API" pick
+        # arrives as kind="cloud" carrying the selector-resolved base_url /
+        # api_key / model id): those win over the sidebar judge when present,
+        # and the client targets the resolved endpoint ("" → SDK default).
+        _picked_model = str(local_model or "").strip()
+        if _picked_model:
+            _judge_model = _picked_model
+        _picked_key = str(api_key or "").strip()
+        if _picked_key:
+            _api_key = _picked_key
         _use_openai()  # lazy: the SDK is only needed on this cloud-judge branch
         client = OpenAI(
-            api_key=_api_key.strip(), timeout=120.0, max_retries=1
+            base_url=str(base_url or "").strip() or None,
+            api_key=_api_key.strip(), timeout=120.0, max_retries=1,
         )
         return evaluate_single_pair(
             client=client,
@@ -1446,29 +1177,6 @@ def _render_bulk_judge_feedback() -> None:
     st.rerun()
 
 
-# Localized "🔎 List models" failure copy (2026-12-21) — exact templates, TR/EN via
-# the sidebar ``judge_lang``. Shown when auto-start is unavailable (no CLI /
-# sidebar command) or the server still refuses to connect; the raw exception is
-# kept in a caption underneath for debugging. Pure strings → unit-testable.
-# NOTE (2026-12-21 UX task): the Unsloth family (Studio/Desktop :8888 default,
-# `unsloth run` :8000, vLLM) does NOT use these generic templates — Studio
-# blocks unauthenticated local API calls until the user enables **Keyless API
-# access → Chat and inference** inside the app, so those failures get the
-# step-by-step activation guide instead (``core.runner``
-# ``unsloth_studio_setup_text``, shared with the runner-level errors).
-_LOCAL_PROBE_FAIL_TR = (
-    "❌ Yerel sunucuya bağlanılamadı ({server_label} @ {base_url}). Otomatik başlatma başarısız "
-    "oldu veya sunucu kapalı; lütfen {server_label} uygulamasının açık olduğundan ve port "
-    "bilgisinin doğru olduğundan emin olun (veya Sol Menü → API Server Settings kısmından "
-    "başlatma komutu tanımlayın)."
-)
-_LOCAL_PROBE_FAIL_EN = (
-    "❌ Could not connect to {server_label} at {base_url}. Auto-start was unavailable or failed; "
-    "please ensure {server_label} is running with the right port (or configure an auto-start "
-    "command in Sidebar → API Server Settings)."
-)
-
-
 # Localized "stopped" flash for a RerunException interrupt (2026-12-22 audit,
 # task 2) — exact TR/EN templates, unit-tested in tests/test_eval_lab_ui.py.
 _STOPPED_FLASH_TR = (
@@ -1496,294 +1204,36 @@ def _stopped_flash_text(lang: str) -> str:
     )
 
 
-def _local_probe_error_text(
-    server_label: str, base_url: str, *, lang: str = "tr", auth_rejected: bool = False
-) -> str:
-    """Localized, actionable connection-failure message for the local-server probe.
-
-    ``lang`` follows the sidebar ``judge_lang`` ("tr" → Turkish, anything else
-    → English). Empty label/URL fall back to ``?`` so the message always stays
-    readable.
-
-    Unsloth family (2026-12-21 UX task): when the label or URL identifies an
-    Unsloth-family server ("Unsloth / vLLM" preset, ``:8888`` Studio/Desktop
-    default, ``:8000`` ``unsloth run``, or an ``unsloth``/``vllm`` host), the
-    generic auto-start copy is replaced by the step-by-step Unsloth guidance —
-    the single-source ``core.runner.unsloth_studio_setup_text`` (shared with
-    the runner-level failures).
-
-    ``auth_rejected`` (2026-12-21 .env-key task): True when the endpoint answered
-    HTTP 401/403 — the server IS running at ``base_url`` but rejected the
-    (keyless) request — so the copy distinguishes auth-rejected from connection
-    refused and offers both fixes (.env ``UNSLOTH_API_KEY`` or in-app **Keyless
-    API access → Chat and inference**). Unit-tested in
-    ``tests/test_eval_lab_ui.py``.
-    """
-    label = str(server_label or "").strip() or "?"
-    url = str(base_url or "").strip() or "?"
-    blob = f"{label} {url}".lower()
-    if "unsloth" in blob or "vllm" in blob or is_unsloth_family_url(url):
-        return unsloth_studio_setup_text(url, lang=lang, auth_rejected=auth_rejected)
-    template = (
-        _LOCAL_PROBE_FAIL_TR
-        if str(lang or "tr").strip().lower().startswith("tr")
-        else _LOCAL_PROBE_FAIL_EN
-    )
-    return template.format(server_label=label, base_url=url)
-
-
-def _local_probe_active(pfx: str) -> bool:
-    """True while a “🔎 List models” probe thread is still in flight for this picker."""
-    probe = st.session_state.get(f"{pfx}_probe")
-    return bool(isinstance(probe, dict) and probe.get("active"))
-
-
-def _start_local_models_probe(pfx: str, base_url: str, server_label: str, tr: bool) -> dict:
-    """Start the “🔎 List models” probe in a daemon thread; return the shared state dict.
-
-    2026-12-21 cancel task: the probe can auto-start the local server and scan
-    Studio's 8888–8908 port range — seconds of waiting with no way out — so
-    ``fetch_openai_models`` runs inside a daemon ``threading.Thread`` instead
-    of blocking the script thread. ALL cross-thread state lives in a PLAIN
-    dict stored at ``st.session_state[f"{pfx}_probe"]``: the worker writes
-    into it (``status``/``models``/``error``/``cancelled``/``done``) and never
-    touches ``st.session_state`` itself — the script thread polls the dict and
-    owns every session-state write. ``stop_check=make_stop_check(stop_event)``
-    (convention #2) is what turns a ⏹️ cancel click into an immediate
-    ``RunStopped`` inside the runner.
-    """
-    stop_event = threading.Event()
-    state: dict = {
-        "active": True,
-        "stop_event": stop_event,
-        "thread": None,
-        "status": "",          # latest progress_cb stage message (worker writes)
-        "models": None,        # fetched model list (worker writes)
-        "error": "",           # raw error message (worker writes)
-        "exc_type": "",        # error type name (worker writes)
-        "status_code": None,   # 401/403 detection (worker writes)
-        "cancelled": False,    # worker aborted via RunStopped (worker writes)
-        "done": False,         # worker finished (worker writes)
-        # Wall-clock watchdog stamps (2026-12-22 audit, task 5): ``t0`` is the
-        # probe's start time; the poll loop in
-        # ``_probe_local_models_with_feedback`` must not wait on a wedged
-        # worker past ``PROBE_WATCHDOG_SEC`` — ``timed_out`` is the watchdog's
-        # expiry flag and the finalize surfaces ``probe_timeout_text``.
-        "t0": time.monotonic(),
-        "timed_out": False,
-    }
-    st.session_state[f"{pfx}_probe"] = state
-    # .env API-key resolution (2026-12-21 .env-key task): the sidebar Custom API Key
-    # wins; otherwise the family env var from .env — UNSLOTH_API_KEY (then
-    # UNSLOTH_TOKEN) for "Unsloth / vLLM", OLLAMA_API_KEY for Ollama,
-    # LM_STUDIO_API_KEY for LM Studio — else "not-needed". Resolved HERE (script
-    # thread) and captured in the worker closure; forwarded to
-    # fetch_openai_models (and stored on the picker for the judge calls).
-    api_key = resolve_local_api_key(
-        base_url,
-        server_label=server_label,
-        explicit=st.session_state.get("api_custom_key", ""),
-    )
-    judge_lang = "tr" if tr else "en"
-    unsloth_cmd = st.session_state.get("api_unsloth_cmd", "")
-
-    def _worker() -> None:
-        try:
-            models = fetch_openai_models(
-                base_url,
-                api_key=api_key,
-                auto_start=True,
-                unsloth_start_cmd=unsloth_cmd,
-                # judge_lang -> runner-level Unsloth failures (401/403 auth-rejected,
-                # or dead port / connection refused) carry the localized guidance too
-                # (2026-12-21 UX task + .env-key task).
-                lang=judge_lang,
-                progress_cb=lambda msg: state.__setitem__("status", str(msg)),
-                stop_check=make_stop_check(stop_event),
-            )
-            state["models"] = models
-        except RunStopped:
-            # The user hit ⏹️ — the runner aborted the probe; the finalize step
-            # in _probe_local_models_with_feedback renders the localized banner.
-            state["cancelled"] = True
-        except Exception as exc:
-            state["error"] = str(exc)
-            state["exc_type"] = type(exc).__name__
-            state["status_code"] = getattr(exc, "status_code", None)
-        finally:
-            state["done"] = True
-
-    th = threading.Thread(target=_worker, daemon=True)
-    state["thread"] = th
-    # "missing ScriptRunContext!" noise fix (2026-12-23): attach the script
-    # thread's context BEFORE start() — attach-only; the worker still writes
-    # ONLY plain state dicts + disk caches (never st.session_state / st.*).
-    _attach_script_run_ctx(th)
-    th.start()
-    return state
-
-
-def _probe_local_models_with_feedback(
-    pfx: str, base_url: str, server_label: str, *, start: bool = False
-) -> None:
-    """Cancellable, non-blocking “🔎 List models” probe UI (2026-12-21 cancel task).
-
-    ``fetch_openai_models`` can take seconds (server auto-start, Studio's
-    8888–8908 port scan, Ollama ``/api/tags`` fallback), so it runs in a daemon
-    thread (:func:`_start_local_models_probe`) and this function becomes the
-    light poller the picker calls on EVERY script run:
-
-    * while the probe is active it renders a localized ``st.spinner`` plus a
-      convention-#1 ``render_progress_bar`` line mirroring the worker's latest
-      ``progress_cb`` stage, and a **⏹️ İptal Et / ⏹️ Cancel** button whose
-      only job is setting the probe's ``stop_event`` (the runner's
-      ``stop_check`` then aborts with ``RunStopped``);
-    * it polls with a short ``time.sleep(0.15)`` + ``st.rerun()`` until the
-      worker finishes, errors, or is cancelled — each ``st.rerun()`` re-reads
-      widget state, so a cancel click lands within ~one poll;
-    * on completion it finalizes ON THE SCRIPT THREAD: the outcome is written
-      to ``st.session_state[f"{pfx}_models"]`` (list; ``[]`` + localized
-      ``st.error`` on failure; cancellation -> ``[]`` + the localized info
-      banner), the probe state is purged — the exact session-state contract
-      the picker already had, and no other widget key changes.
-
-    ``start=True`` (the picker's “🔎 List models” click) launches the worker
-    first; with no active probe this function is a no-op.
-    """
-    tr = str(st.session_state.get("judge_lang", "tr") or "tr").strip().lower().startswith("tr")
-    label = str(server_label or "").strip() or "?"
-    state = st.session_state.get(f"{pfx}_probe")
-    if not isinstance(state, dict) or not state.get("active"):
-        if not start:
-            return
-        state = _start_local_models_probe(pfx, base_url, label, tr)
-
-    spinner_text = (
-        f"🔍 Yerel sunucudan modeller sorgulanıyor ({label})..."
-        if tr
-        else f"🔍 Querying models from {label}..."
-    )
-    connecting = (
-        ("🔍 Yerel sunucuya bağlanıyor" if tr else "🔍 Connecting to local server")
-        + f" — {label}"
-    )
-    cancel_label = "⏹️ İptal Et" if tr else "⏹️ Cancel"
-    slot = st.empty()
-
-    # ⏹️ Cancel button (2026-12-21 cancel task) — rendered OUTSIDE the spinner
-    # so it stays a normal clickable widget, and read BEFORE the polling loop
-    # so the click is consumed on this very run. Setting the event is its ONLY
-    # job; the worker's stop_check (convention #2) turns it into a RunStopped
-    # inside the runner, and the finalize below renders the banner.
-    if not state.get("done") and st.button(
-        cancel_label,
-        key=f"{pfx}_probe_cancel",
-        help=("Model sorgusunu durdur" if tr else "Stop the model query"),
-    ):
-        state["stop_event"].set()
-
-    # Poll loop: each script run polls once (st.rerun re-reads widget state,
-    # so cancel clicks land within ~one poll) while the convention-#1 progress
-    # bar mirrors the worker's latest stage message.
-    t0 = float(state.get("t0") or time.monotonic())
-    with st.spinner(spinner_text):
-        while True:
-            if state.get("done"):
-                break
-            # Wall-clock watchdog (2026-12-22 audit, task 5): ``t0`` was stamped
-            # when the probe started; a worker wedged past the budget (e.g. an
-            # unresponsive auto-started server that ignores stop_check) must not
-            # keep this poll-forever loop alive — set its stop_event and break
-            # out to the localized timeout finalize below (the daemon worker
-            # dies with the process; its late state writes go nowhere).
-            if not state.get("timed_out") and (time.monotonic() - t0) > PROBE_WATCHDOG_SEC:
-                state["stop_event"].set()
-                state["timed_out"] = True
-                break
-            status = str(state.get("status") or "")
-            render_progress_bar(slot, 0.5, f"🔍 {status}" if status else connecting)
-            time.sleep(0.15)
-            st.rerun()
-
-    # --- finalize (script thread; the worker is done) ------------------------
-    st.session_state.pop(f"{pfx}_probe", None)
-    if state.get("timed_out"):
-        # Watchdog expiry: localized timeout copy through the SAME error
-        # channel the connection failures use (app.probe_timeout_text — its
-        # budget defaults to the current PROBE_WATCHDOG_SEC, read at call time,
-        # so the copy and the threshold can never disagree).
-        st.session_state[f"{pfx}_models"] = []
-        slot.empty()
-        st.error(probe_timeout_text(label, lang="tr" if tr else "en"))
-        return
-    if state.get("cancelled"):
-        # User hit ⏹️: clean reset + concise localized banner.
-        st.session_state[f"{pfx}_models"] = []
-        slot.empty()
-        st.info(
-            "ℹ️ Model listeleme kullanıcı tarafından iptal edildi."
-            if tr
-            else "ℹ️ Model listing cancelled by user."
-        )
-        return
-    if state.get("error"):
-        st.session_state[f"{pfx}_models"] = []
-        slot.empty()
-        # Localized recovery guidance (2026-12-21): auto-start may be
-        # unavailable (no `unsloth`/`lms`/`ollama` CLI, no sidebar command) or
-        # the server may simply be down — tell the user exactly what to check,
-        # in their sidebar language; the raw exception stays in a caption.
-        # 401/403 (runner's UnslothAuthRejectedError, or any status-carrying
-        # exception) means the server IS up but rejected auth -> the distinct
-        # auth-rejected guidance (.env UNSLOTH_API_KEY or Keyless API access).
-        localized = _local_probe_error_text(
-            label, base_url, lang="tr" if tr else "en",
-            auth_rejected=state.get("status_code") in (401, 403),
-        )
-        st.error(localized)
-        # 2026-12-21 dedup task: the runner already raises the SAME localized
-        # guide verbatim for Unsloth 401/403 (Keyless API access OFF) / dead
-        # port failures — repeating it inside the caption would render the
-        # 3-step block twice. Other exceptions keep their technical caption
-        # for debugging.
-        exc_msg = state.get("error", "")
-        if localized != exc_msg and not exc_msg.startswith("❌"):
-            st.caption(f"ℹ️ {state.get('exc_type') or 'Exception'}: {exc_msg}")
-        return
-    models = state.get("models") or []
-    st.session_state[f"{pfx}_models"] = models
-    render_progress_bar(
-        slot, 1.0,
-        (f"✅ {len(models)} model bulundu" if tr else f"✅ {len(models)} models found") + f" — {label}",
-    )
-
-
 def _render_judge_source_picker(pfx: str) -> dict:
-    """☁️ cloud / 💻 local endpoint / 💾 local GGUF judge kaynak seçici — bulk paneller paylaşır.
+    """☁️ cloud / 🖥️ local judge kaynak seçici — bulk paneller paylaşır.
 
-    Returns {"kind", "base_url", "local_model", "gguf", "ok"}; hiçbir şey otomatik başlamaz.
+    Returns {"kind", "base_url", "local_model", "gguf", "hf_model", "ok", ...};
+    hiçbir şey otomatik başlamaz. The local branch embeds the ONE app-wide
+    ``app.model_selector`` widget UNCHANGED — the original, unrestricted
+    three-option selector (``Hugging Face ID / Path`` | ``OpenAI-Compatible
+    API`` | ``Local GGUF (models/)``; no ``allowed_sources``, no wrapper). The
+    selected spec maps onto ``kind``: "api" → "cloud" (carrying the
+    selector-resolved ``base_url`` / ``api_key`` / model id — the standard
+    OpenAI-compatible client), "hf" / "gguf" → "local_hf" / "local_gguf"
+    (built-in runners), so :func:`_judge_bulk_run` and Eval Lab's
+    ``_judge_config_from_picker`` work seamlessly.
     """
     kind = st.radio(
         "Judge source",
-        options=["cloud", "local", "local_gguf", "local_hf"],
+        options=["cloud", "local"],
         format_func=lambda k: (
             "☁️ Cloud — OpenAI sidebar judge or Anthropic (Claude)"
             if k == "cloud"
-            else "💻 Local endpoint — Ollama / LM Studio / Unsloth / vLLM / custom"
-            if k == "local"
-            else "💾 Local GGUF — models on disk (llama.cpp, strongest first)"
-            if k == "local_gguf"
-            else "🧠 Local transformers — HF cache safetensors (strongest first)"
+            else "🖥️ Local model — runs on your hardware (llama.cpp / transformers)"
         ),
         key=f"{pfx}_kind",
         label_visibility="collapsed",
     )
 
     base_url, local_model, gguf_path, hf_model, ok = "", None, "", "", True
-    # .env-resolved endpoint credential (2026-12-21 .env-key task) — returned with
-    # the picker so the judge calls (``_judge_entry`` / ``JudgeConfig``) forward the
-    # SAME key the "List models" probe used; "" for the non-endpoint kinds. For the
-    # Anthropic cloud provider (2026-12-21) it carries the resolved ANTHROPIC_API_KEY.
+    # Anthropic cloud credential (2026-12-21 Anthropic task) — returned with
+    # the picker so the judge calls (``_judge_entry`` / ``JudgeConfig``) forward
+    # the resolved ANTHROPIC_API_KEY; "" for the local kinds.
     resolved_api_key = ""
     cloud_provider = "openai"
     if kind == "cloud":
@@ -1845,105 +1295,77 @@ def _render_judge_source_picker(pfx: str) -> dict:
                     "No OpenAI API Key set in the sidebar — add it there, or switch to a Local option."
                 )
             ok = bool(judge_id and api_key)
-    elif kind == "local":
-        presets = {
-            "Ollama": st.session_state.get("api_ollama_url", "http://localhost:11434/v1"),
-            "LM Studio": st.session_state.get("api_lmstudio_url", "http://localhost:1234/v1"),
-            "Unsloth / vLLM": st.session_state.get("api_unsloth_url", "http://127.0.0.1:8888/v1"),
-            "Custom URL": "",
-        }
-        preset = st.selectbox("Local server", list(presets.keys()), key=f"{pfx}_srv")
-        base_url = presets[preset]
-        # Sidebar Custom API Key wins; otherwise the family env var from .env
-        # (UNSLOTH_API_KEY/UNSLOTH_TOKEN for "Unsloth / vLLM", OLLAMA_API_KEY,
-        # LM_STUDIO_API_KEY) or "not-needed" — same resolution the probe uses.
-        resolved_api_key = resolve_local_api_key(
-            base_url,
-            server_label=str(preset),
-            explicit=st.session_state.get("api_custom_key", ""),
+    else:
+        # 🖥️ Local model — the ONE app-wide selector embedded UNCHANGED:
+        # ``app.model_selector(...)`` with NO source restriction — the
+        # original, canonical three-option widget (``Hugging Face ID / Path``
+        # | ``OpenAI-Compatible API`` | ``Local GGUF (models/)``; 💬 chat-only
+        # toggle, HF Repo ID / Local Path / Search Keyword input with [HF
+        # Cache] / [Local models/] matching + HF Hub search/download, pill
+        # badges) — the EXACT same component Model A / Model B use. Spec
+        # routing: "api" → kind="cloud" with the selector-resolved
+        # base_url / api_key / model id (the standard OpenAI-compatible
+        # client); "hf" / "gguf" → kind="local_hf" / "local_gguf" so the
+        # bulk-judge worker and ``_judge_config_from_picker`` consume them
+        # unchanged; the local models then run through the BUILT-IN runners
+        # (llama.cpp / Transformers) — no external server is configured or
+        # started.
+        _spec = model_selector(
+            "Local model",
+            f"{pfx}_judge_local",
+            discover_gguf_models(BASE_DIR / "models"),
         )
-        if preset == "Custom URL":
-            base_url = st.text_input(
-                "Base URL",
-                value=st.session_state.get("api_custom_url", ""),
-                placeholder="http://localhost:8080/v1",
-                key=f"{pfx}_url",
-            )
-        server_label = (base_url or "?") if preset == "Custom URL" else str(preset)
-        fetch_clicked = st.button("🔎 List models", key=f"{pfx}_fetch")
-        # Localized spinner + live status line + ⏹️ Cancel while the (possibly
-        # slow, auto-starting, fallback-probing) endpoint query runs — Fix
-        # 2026-12-21 + 2026-12-21 cancel task: the probe runs in a daemon
-        # thread and is polled HERE on every run (unconditional call, so the
-        # poll survives reruns; no-op when no probe is in flight).
-        _probe_local_models_with_feedback(pfx, base_url, server_label, start=fetch_clicked)
-        # 💬 modality guard: endpoint-discovered model ids pass the shared chat
-        # filter (filter_api_models) before they reach the judge selectbox.
-        _chat_only = render_chat_filter_toggle(pfx)
-        _judge_lang = str(st.session_state.get("judge_lang", "tr") or "tr")
-        models = st.session_state.get(f"{pfx}_models") or []
-        visible_models, hidden_api = filter_api_models(models, chat_only=_chat_only)
-        if models and hidden_api:
-            st.caption(format_filter_caption(len(visible_models), len(hidden_api), lang=_judge_lang))
-        if visible_models:
-            local_model = st.selectbox("Local model", options=visible_models, key=f"{pfx}_model")
-        elif models:
-            st.info(format_all_hidden_note(len(models), lang=_judge_lang))
-        elif not _local_probe_active(pfx):
-            # Don't nag "load the list first" WHILE the list is loading.
-            st.caption("Load the model list first (the server auto-starts when supported).")
-        ok = bool(base_url and local_model)
-    elif kind == "local_gguf":  # diskteki GGUF'lar, en güçlüden sıralı (llama.cpp)
-        # 💬 modality guard: the scan itself filters (classify_gguf per GGUF);
-        # hidden_out feeds the localized hidden-count caption below.
-        _chat_only = render_chat_filter_toggle(pfx)
-        _judge_lang = str(st.session_state.get("judge_lang", "tr") or "tr")
-        _hidden: list = []
-        _all_opts = _local_judge_options(chat_only=_chat_only, hidden_out=_hidden)
-        if _hidden:
-            st.caption(format_filter_caption(len(_all_opts), len(_hidden), lang=_judge_lang))
-        opts_disk = [o for o in _all_opts
-                     if o["on_disk"] and o.get("judge_backend", "gguf") == "gguf"]
-        if not opts_disk:
-            st.caption("No GGUF files on disk yet — add models first (or download one via New Comparison).")
-            ok = False
-        else:
-            _sel = st.selectbox(
-                "Local GGUF model",
-                options=range(len(opts_disk)),
-                format_func=lambda i: _format_judge_option(opts_disk[i]),
-                key=f"{pfx}_gguf",
-            )
-            gguf_path = str(opts_disk[_sel]["path"])
-            ok = bool(gguf_path)
-            _nt = _judge_model_note(str(opts_disk[_sel].get("name") or ""), "gguf")
+        _stype = str((_spec or {}).get("type") or "").strip().lower()
+        _svalue = str((_spec or {}).get("value") or "").strip()
+        if _stype == "api" and _svalue:
+            # "OpenAI-Compatible API" pick — kind="cloud" carrying the
+            # selector-resolved endpoint + credential + model id (Anthropic
+            # base_url → the Anthropic endpoint branch of _judge_entry).
+            # LOCAL bridge endpoints (Ollama / LM Studio / Unsloth / Custom)
+            # are keyless by design: an empty credential resolves to the .env
+            # family key or the "not-needed" placeholder
+            # (``resolve_bridge_api_key``) so ``OpenAI(...)`` never raises on
+            # it; cloud hosts keep "" ("not configured" → the warning below).
+            _abase = str((_spec or {}).get("base_url") or "").strip()
+            _a_key = str((_spec or {}).get("api_key") or "").strip()
+            if _abase and not _a_key:
+                _a_key = resolve_bridge_api_key(_abase)
+            if _abase and _a_key:
+                kind = "cloud"
+                base_url = _abase
+                local_model = _svalue
+                resolved_api_key = _a_key
+                cloud_provider = "anthropic" if _abase == ANTHROPIC_BASE_URL else "openai"
+                ok = True
+                st.caption(
+                    f"Will use: `{_svalue}` via "
+                    + ("Anthropic" if cloud_provider == "anthropic" else "OpenAI-compatible API")
+                )
+            else:
+                # No credential resolved (the selector already warned).
+                st.warning(
+                    "The selected cloud API model has no API key — add it in "
+                    "**Sidebar → 2. Engine & Credentials** (or `.env`), or pick another judge source."
+                )
+                ok = False
+        elif _stype == "hf" and _svalue:
+            kind = "local_hf"
+            hf_model = _svalue
+            ok = True
+            _nt = _judge_model_note(_svalue, "transformers")
             if _nt:
                 st.caption(_nt)
-    else:  # local_hf — HF cache safetensors (transformers/unsloth indirmeleri)
-        # 💬 modality guard: same toggle + classify_hf_repo evidence as local_gguf.
-        _chat_only = render_chat_filter_toggle(pfx)
-        _judge_lang = str(st.session_state.get("judge_lang", "tr") or "tr")
-        _hidden: list = []
-        _all_opts = _local_judge_options(chat_only=_chat_only, hidden_out=_hidden)
-        if _hidden:
-            st.caption(format_filter_caption(len(_all_opts), len(_hidden), lang=_judge_lang))
-        opts_hf = [o for o in _all_opts
-                   if o["on_disk"] and o.get("judge_backend") == "transformers"]
-        if not opts_hf:
-            st.caption("No safetensors models in HF cache — download one via transformers/unsloth first.")
-            ok = False
-        else:
-            _sel_hf = st.selectbox(
-                "Local transformers model",
-                options=range(len(opts_hf)),
-                format_func=lambda i: _format_judge_option(opts_hf[i]),
-                key=f"{pfx}_hf",
-            )
-            hf_model = str(opts_hf[_sel_hf]["repo_id"])
-            ok = bool(hf_model)
-            _nt = _judge_model_note(hf_model, "transformers")
+        elif _stype == "gguf" and _svalue:
+            kind = "local_gguf"
+            gguf_path = _svalue
+            ok = True
+            _nt = _judge_model_note(str((_spec or {}).get("label") or _svalue), "gguf")
             if _nt:
                 st.caption(_nt)
+        else:
+            # Nothing selectable (empty disk / filter hid everything — the
+            # selector already rendered the actionable warning for both).
+            ok = False
     return {"kind": kind, "base_url": base_url, "local_model": local_model,
             "gguf": gguf_path, "hf_model": hf_model, "ok": ok,
             "api_key": resolved_api_key, "cloud_provider": cloud_provider}
@@ -2199,44 +1621,76 @@ def main() -> None:
             if _j_default_local:
                 _why = "no OpenAI API key" if not _j_key else "no internet connection"
                 st.info(f"💻 Local judge is the default right now ({_why}).")
-            # 💬 modality guard (non-cloud source): default-ON toggle + hidden count.
-            _j_chat_only = render_chat_filter_toggle("arena_judge")
-            _j_query = st.text_input(
-                "🔎 Search system for models",
-                placeholder="Type a model name… (searches models/, HF cache, Ollama, LM Studio)",
-                key="arena_judge_search",
-            ).strip()
-            if _j_query and len(_j_query) < 2:
-                st.caption("⌨️ Type at least 2 characters — showing the default list meanwhile.")
-            _j_hidden: list = []
-            _j_local_opts = _local_judge_options(_j_query, chat_only=_j_chat_only, hidden_out=_j_hidden)
-            if _j_hidden:
-                st.caption(format_filter_caption(len(_j_local_opts), len(_j_hidden), lang=judge_lang_ui))
-            if not _j_local_opts:
-                st.caption("No local judge candidates found — add GGUF files to `models/` or adjust the search.")
-            else:
-                _j_idx = st.selectbox(
-                    "Local judge model",
-                    options=range(len(_j_local_opts)),
-                    format_func=lambda i: _format_judge_option(_j_local_opts[i]),
-                    index=None,
-                    placeholder="Select a judge model…",
-                    key="arena_judge_local_sel",
-                )
-                if _j_idx is not None:
-                    _jopt_sel = _j_local_opts[_j_idx]
-                    # HF cache safetensors → transformers judge yolu; GGUF → llama.cpp
+            # The ONE app-wide selector embedded UNCHANGED:
+            # ``app.model_selector(...)`` with NO source restriction — the
+            # original, canonical three-option widget (``Hugging Face ID /
+            # Path`` | ``OpenAI-Compatible API`` | ``Local GGUF (models/)``;
+            # 💬 chat-only toggle, HF Repo ID / Local Path / Search Keyword
+            # input with [HF Cache] / [Local models/] matching + HF Hub
+            # search/download, pill badges) — the EXACT same component Model
+            # A / Model B use. Spec routing: "api" → kind="cloud" with the
+            # selector-resolved base_url / api_key / model id (the standard
+            # OpenAI-compatible client); local picks map onto the historical
+            # option contract (``path`` / ``repo_id`` + ``judge_backend``) so
+            # the run block consumes them unchanged; HF cache safetensors →
+            # transformers judge yolu, GGUF → llama.cpp yolu.
+            _j_spec = model_selector(
+                "Local judge model",
+                "arena_judge",
+                gguf_files,
+            )
+            _jtype = str((_j_spec or {}).get("type") or "").strip().lower()
+            _jvalue = str((_j_spec or {}).get("value") or "").strip()
+            if _jtype == "api" and _jvalue:
+                # "OpenAI-Compatible API" pick — kind="cloud" carrying the
+                # selector-resolved endpoint + credential + model id; the run
+                # block's cloud branch forwards them to _judge_entry.
+                _j_base = str((_j_spec or {}).get("base_url") or "").strip()
+                _j_key = str((_j_spec or {}).get("api_key") or "").strip()
+                if _j_base and not _j_key:
+                    # LOCAL bridge endpoint (Ollama / LM Studio / Unsloth /
+                    # Custom): keyless by design — the .env family key or the
+                    # "not-needed" placeholder, so OpenAI(...) never raises on
+                    # an empty local key; cloud hosts stay "not configured".
+                    _j_key = resolve_bridge_api_key(_j_base)
+                if _j_base and _j_key:
                     _j_choice = {
-                        "kind": "local_hf" if _jopt_sel.get("judge_backend") == "transformers" else "local_gguf",
-                        "option": _jopt_sel,
+                        "kind": "cloud",
+                        "base_url": _j_base,
+                        "api_key": _j_key,
+                        "model": _jvalue,
                     }
                     _judge_ok = True
-                    _jnote = _judge_model_note(
-                        str(_jopt_sel.get("repo_id") or _jopt_sel.get("name") or ""),
-                        str(_jopt_sel.get("judge_backend") or "gguf"),
+                else:
+                    # No credential resolved (the selector already warned).
+                    st.warning(
+                        "The selected cloud API model has no API key — add it in "
+                        "**Sidebar → 2. Engine & Credentials** (or `.env`), or pick another judge source."
                     )
-                    if _jnote:
-                        st.caption(_jnote)
+            elif _jvalue:
+                _jopt_sel = {
+                    "label": str((_j_spec or {}).get("label") or _jvalue),
+                    "name": str((_j_spec or {}).get("label") or _jvalue),
+                    "on_disk": True,
+                    "path": _jvalue if _jtype == "gguf" else "",
+                    # "hf_gguf" (a Hub GGUF quant picked in the selector) keeps
+                    # its repo id so the run block downloads a quant and judges
+                    # through llama.cpp — same contract as a repo-id judge.
+                    "repo_id": _jvalue if _jtype in ("hf", "hf_gguf") else "",
+                    "judge_backend": "transformers" if _jtype == "hf" else "gguf",
+                    "source": str((_j_spec or {}).get("source_tag") or ""),
+                }
+                _j_choice = {
+                    "kind": "local_hf" if _jtype == "hf" else "local_gguf",
+                    "option": _jopt_sel,
+                }
+                _judge_ok = True
+                _jnote = _judge_model_note(
+                    str(_jopt_sel.get("repo_id") or _jopt_sel.get("name") or ""),
+                    str(_jopt_sel.get("judge_backend") or "gguf"),
+                )
+                if _jnote:
+                    st.caption(_jnote)
         if not _judge_ok:
             st.caption("⚠️ Judge selection is required: comparison cards don't give healthy information without judge scores.")
 
@@ -2309,7 +1763,10 @@ def main() -> None:
             completed_ids: list[str] = []
             saved_entries: list[dict] = []
             judge_lang_run = str(st.session_state.get("judge_lang", "tr"))
-            judge_id_run = str(st.session_state.get("judge_model", ""))
+            # Cloud judge id: the picker-resolved model (a model_selector
+            # "OpenAI-Compatible API" pick arrives via judge_cfg["model"]) wins;
+            # otherwise the sidebar judge model (historical behavior).
+            judge_id_run = str(judge_cfg.get("model") or st.session_state.get("judge_model", ""))
             j_run_id, j_n_ok = "", 0
 
             try:
@@ -2476,6 +1933,16 @@ def main() -> None:
                             )
                             j_n_ok = len(j_results)
                     elif judge_kind == "cloud":
+                        # Cloud judge wiring: a model_selector "OpenAI-Compatible
+                        # API" pick arrives in judge_cfg carrying the
+                        # picker-resolved base_url / api_key / model — those
+                        # route through the standard OpenAI-compatible client
+                        # (Anthropic base_url → the Anthropic endpoint branch);
+                        # the sidebar cloud path leaves them empty (the
+                        # historical session_state reads inside _judge_entry).
+                        _jc_base = str(judge_cfg.get("base_url") or "")
+                        _jc_key = str(judge_cfg.get("api_key") or "")
+                        _jc_model = str(judge_cfg.get("model") or "")
                         for _ji, _e in enumerate(saved_entries, 1):
                             if stop_event.is_set():
                                 break
@@ -2485,8 +1952,12 @@ def main() -> None:
                             )
                             try:
                                 _v = _judge_entry(
-                                    _e, "cloud", "", None, judge_lang_run,
+                                    _e, "cloud", _jc_base, _jc_model or None, judge_lang_run,
                                     zlib.crc32(f"{_e.get('id')}_{judge_id_run}".encode("utf-8")) % 100_000,
+                                    _jc_key,
+                                    cloud_provider=("anthropic" if _jc_base == ANTHROPIC_BASE_URL else "openai"),
+                                    openai_api_key=(_jc_key or None),
+                                    judge_model=(_jc_model or None),
                                 )
                                 _archive_and_save(_e, _v)
                                 j_results.append({
@@ -2499,7 +1970,7 @@ def main() -> None:
                             except Exception as jexc:
                                 j_failed.append(f"{_e.get('id')}: {type(jexc).__name__}: {str(jexc)[:120]}")
                         _write_judge_run_record(
-                            j_run_id, "cloud", judge_id_run, "",
+                            j_run_id, "cloud", judge_id_run, _jc_base,
                             j_results, j_failed, trigger="run",
                         )
                         j_n_ok = len(j_results)

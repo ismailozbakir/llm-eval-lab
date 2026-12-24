@@ -15,9 +15,11 @@ Covers the whole Priority-2 "Text-only modality guard" surface — fully hermeti
   ``meta_reader`` injection, mixed local entries.
 * Localized UI strings: EN/TR captions, all-hidden note, typed non-chat warning,
   toggle labels/help (``get_filter_ui_labels`` / ``format_*``).
-* Arena integration: ``pages/1_Arena.py`` ``_local_judge_options`` filters GGUF
-  candidates via ``classify_gguf`` and HF-cache candidates via ``classify_hf_repo``
-  (replacing the old ad-hoc "embed"/"rerank" checks) and populates ``hidden_out``.
+* Unified selector integration: ``app.collect_local_matches`` (the ONE
+  discovery + filter path behind every local-model picker since the 2026-12-24
+  unification) filters GGUF candidates via ``classify_gguf`` and HF-cache
+  candidates via ``classify_hf_repo`` (replacing the old ad-hoc "embed"/"rerank"
+  checks) and populates the hidden ``(entry, verdict)`` list.
 * AppTest driving ``app.model_selector``: the default-ON \U0001f4ac toggle hides
   non-chat models in all three sources (GGUF / HF typed repo / OpenAI-compatible
   API), toggle-OFF reveals everything, the all-hidden GGUF info note + empty
@@ -26,7 +28,6 @@ Covers the whole Priority-2 "Text-only modality guard" surface — fully hermeti
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import sys
@@ -477,30 +478,31 @@ def test_get_filter_ui_labels_language_selection():
     assert mf.get_filter_ui_labels("tr-TR")["toggle_label"] == tr["toggle_label"]
 
 
-# --- Arena integration: _local_judge_options -------------------------------------------
+# --- Unified selector integration: app.collect_local_matches -----------------------------
+# The judge pickers (Arena's judge panel + Eval Lab's Tier-2 local judge) and
+# the shared local-model selector ALL resolve candidates through
+# ``app.collect_local_matches`` — ONE discovery, ONE chat-only filter
+# (classify_gguf / classify_hf_repo via core.model_filter.filter_local_entries,
+# returning [(entry, FilterVerdict), ...] for the localized hidden-count
+# caption). The old ``pages/1_Arena._local_judge_options`` tests were removed
+# with the 2026-12-24 unified-selector refactor; these drive the shared helper
+# directly with fake scans (fully hermetic — no real models/ or HF cache).
+
+
+def _entry_label(entry: dict) -> str:
+    return str(entry.get("label") or entry.get("value"))
+
 
 @pytest.fixture(scope="module")
-def arena_mod():
-    """Import pages/1_Arena.py once (module name starts with a digit -> importlib)."""
-    path = BASE_DIR / "pages" / "1_Arena.py"
-    key = "test_arena_page_model_filter"
-    spec = importlib.util.spec_from_file_location(key, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[key] = mod
-    try:
-        spec.loader.exec_module(mod)
-    except Exception:
-        sys.modules.pop(key, None)
-        raise
-    yield mod
-    sys.modules.pop(key, None)
+def app_mod():
+    """The main app module, imported once (BASE_DIR is on sys.path above)."""
+    import app
+    return app
 
 
 @pytest.fixture
-def arena_env(arena_mod, monkeypatch, tmp_path):
-    """Hermetic Arena env: fake scans, no hardware probe, no real judge catalog."""
-    mod = arena_mod
+def selector_env(app_mod, monkeypatch, tmp_path):
+    """Hermetic discovery env: fake on-disk scans (GGUF + HF-cache entries)."""
     chat = tmp_path / "qwen2.5-14b-instruct-q4_k_m.gguf"; chat.write_bytes(b"x" * 8)
     emb = tmp_path / "nomic-embed-text-f16.gguf"; emb.write_bytes(b"x" * 8)
     mm = tmp_path / "mmproj-model-f16.gguf"; mm.write_bytes(b"x" * 8)
@@ -511,61 +513,62 @@ def arena_env(arena_mod, monkeypatch, tmp_path):
         {"type": "hf", "value": "mock-org/mock-embed-model", "size_bytes": 2_000_000_000, "source_tag": "HF Cache"},
         {"type": "hf", "value": "mock-org/mock-chat-model", "size_bytes": 15_000_000_000, "source_tag": "HF Cache"},
     ]
-    monkeypatch.setattr(mod, "get_hardware_profile", lambda: None)  # -> except branch (capacity 0)
-    monkeypatch.setattr(mod, "_gguf_param_count_cached", lambda *a, **k: 0)
-    monkeypatch.setattr(mod, "discover_local_models", lambda d=None: [dict(e) for e in entries])
-    monkeypatch.setattr(mod, "search_local_models", lambda q, d=None: [dict(e) for e in entries])
-    monkeypatch.setattr(mod, "_load_local_judge_catalog", lambda: [])
-    return mod, entries, {"chat": chat, "emb": emb, "mm": mm}
+    # collect_local_matches resolves BOTH cached scans as module globals —
+    # patching them here bypasses st.cache_data AND the real directory walk.
+    monkeypatch.setattr(app_mod, "_cached_search_local_models", lambda q: [dict(e) for e in entries])
+    monkeypatch.setattr(app_mod, "_cached_discover_local_models", lambda: [dict(e) for e in entries])
+    return app_mod, entries, {"chat": chat, "emb": emb, "mm": mm}
 
 
-def test_arena_local_judge_options_filters_non_chat(arena_env):
-    """classify_gguf/classify_hf_repo replace the ad-hoc embed/rerank checks; hidden_out populates."""
-    mod, entries, _ = arena_env
-    hidden: list = []
-    opts = mod._local_judge_options(chat_only=True, hidden_out=hidden)
-    names = {o["name"] for o in opts}
-    assert "qwen2.5:14b" in names
-    assert "mock-org/mock-chat-model" in names
-    assert "nomic-embed-text" not in names           # embedding
-    assert "mmproj-model" not in names               # aux sidecar
-    assert "mock-org/mock-embed-model" not in names  # embedding repo
-    hidden_by_name = {h["name"]: h for h in hidden}
-    assert set(hidden_by_name) == {"nomic-embed-text", "mmproj-model", "mock-org/mock-embed-model"}
-    assert hidden_by_name["nomic-embed-text"]["category"] == "embedding"
-    assert hidden_by_name["mmproj-model"]["category"] == "auxiliary"
-    assert hidden_by_name["mock-org/mock-embed-model"]["category"] == "embedding"
-    # Option shape preserved (the judge runner consumes these keys).
-    for o in opts:
-        assert {"label", "name", "judge_backend", "source", "on_disk"} <= set(o)
+def test_collect_local_matches_filters_non_chat(selector_env):
+    """classify_gguf/classify_hf_repo drive the chat-only filter; hidden populates."""
+    app, entries, _ = selector_env
+    matches, hidden = app.collect_local_matches("", chat_only=True)
+    labels = {_entry_label(m) for m in matches}
+    assert "qwen2.5:14b" in labels
+    assert "mock-org/mock-chat-model" in labels
+    assert "nomic-embed-text" not in labels           # embedding
+    assert "mmproj-model" not in labels               # aux sidecar
+    assert "mock-org/mock-embed-model" not in labels  # embedding repo
+    hidden_by_label = {_entry_label(e): verdict for e, verdict in hidden}
+    assert set(hidden_by_label) == {"nomic-embed-text", "mmproj-model", "mock-org/mock-embed-model"}
+    assert hidden_by_label["nomic-embed-text"].category == "embedding"
+    assert hidden_by_label["mmproj-model"].category == "auxiliary"
+    assert hidden_by_label["mock-org/mock-embed-model"].category == "embedding"
+    # Every hidden entry is non-chat by definition (the UI caption counts these).
+    assert all(not verdict.is_chat for verdict in hidden_by_label.values())
 
 
-def test_arena_local_judge_options_default_and_off(arena_env):
-    mod, entries, _ = arena_env
-    hidden_on: list = []
-    opts_default = mod._local_judge_options(hidden_out=hidden_on)  # None -> default ON
-    assert "nomic-embed-text" not in {o["name"] for o in opts_default}
-    assert hidden_on
-    hidden_off: list = []
-    opts_off = mod._local_judge_options(chat_only=False, hidden_out=hidden_off)
+def test_collect_local_matches_default_and_off(selector_env):
+    app, entries, _ = selector_env
+    matches_default, hidden_default = app.collect_local_matches("")  # None -> default ON
+    assert "nomic-embed-text" not in {_entry_label(m) for m in matches_default}
+    assert hidden_default
+    matches_off, hidden_off = app.collect_local_matches("", chat_only=False)
     assert hidden_off == []
-    names_off = {o["name"] for o in opts_off}
-    assert {"qwen2.5:14b", "nomic-embed-text", "mmproj-model",
-            "mock-org/mock-embed-model", "mock-org/mock-chat-model"} <= names_off
+    assert {_entry_label(m) for m in matches_off} == {_entry_label(e) for e in entries}
 
 
-def test_arena_local_judge_options_query_mode_filters(arena_env, monkeypatch):
-    mod, entries, paths = arena_env
+def test_collect_local_matches_query_mode_filters(selector_env, monkeypatch):
+    """len(query) >= 2 -> keyword search over ALL sources, then the same filter."""
+    app, entries, paths = selector_env
     chat, emb = paths["chat"], paths["emb"]
-    monkeypatch.setattr(mod, "search_local_models", lambda q, d=None: [
+    monkeypatch.setattr(app, "_cached_search_local_models", lambda q: [
         {"type": "gguf", "value": str(chat), "label": "qwen2.5:14b", "size_bytes": 9_000_000_000, "source_tag": "models"},
         {"type": "gguf", "value": str(emb), "label": "nomic-embed-text", "size_bytes": 500_000_000, "source_tag": "models"},
         {"type": "hf", "value": "mock-org/mock-embed-model", "size_bytes": 2_000_000_000, "source_tag": "HF Cache"},
     ])
-    hidden: list = []
-    opts = mod._local_judge_options("qwen", chat_only=True, hidden_out=hidden)
-    assert [o["name"] for o in opts] == ["qwen2.5:14b"]
-    assert {h["name"] for h in hidden} == {"nomic-embed-text", "mock-org/mock-embed-model"}
+    matches, hidden = app.collect_local_matches("qwen", chat_only=True)
+    assert [_entry_label(m) for m in matches] == ["qwen2.5:14b"]
+    assert {_entry_label(e) for e, _v in hidden} == {"nomic-embed-text", "mock-org/mock-embed-model"}
+
+
+def test_collect_local_matches_single_char_query_is_empty(selector_env):
+    """Legacy Model A/B typing contract: 1 char -> no matches yet (the full
+    disk list only returns for the empty query; >= 2 chars searches)."""
+    app, entries, _ = selector_env
+    matches, hidden = app.collect_local_matches("q")
+    assert matches == [] and hidden == []
 
 
 # --- AppTest: app.model_selector with the 💬 toggle ---------------------------------------
@@ -678,6 +681,63 @@ def test_app_model_selector_gguf_toggle_label_localized_tr(tmp_path):
     assert "3 sohbet modeli · 4 sohbet dışı gizlendi" in [c.value for c in at.caption]
 
 
+# --- AppTest: app.model_selector is NEVER restricted (ONE selector component) ---------------
+# The Tier-2 / Arena judge pickers embed THIS selector UNCHANGED — the original,
+# canonical three-option widget (``Hugging Face ID / Path`` | ``OpenAI-Compatible
+# API`` | ``Local GGUF (models/)``); there is no ``allowed_sources`` parameter
+# and no wrapper, so EVERY embedded call renders the full 3-option radio.
+
+_JUDGE_PICKER_DRIVER_BODY = """
+_spec = model_selector("Local model", "tst", [])
+st.session_state["selector_spec"] = _spec
+"""
+
+_DEFAULT_ALL_DRIVER_BODY = """
+_spec = model_selector("Model A", "tst", [])
+st.session_state["selector_spec"] = _spec
+"""
+
+
+def test_app_model_selector_judge_picker_embed_keeps_three_source_radio(tmp_path):
+    """A judge-picker-style embed (the EXACT call the pages make) renders ALL
+    three radios — there is no restricted variant anywhere.
+
+    gguf mode + an empty file list keeps the driver fully offline (no HF Hub
+    listing / cache probing); the 💬 toggle + spec contract stay identical.
+    """
+    driver = _write_driver(tmp_path, "judge_picker_embed", _JUDGE_PICKER_DRIVER_BODY)
+    at = AppTest.from_file(driver, default_timeout=TIMEOUT)
+    at.session_state["judge_lang"] = "en"
+    at.session_state["tst_mode"] = "gguf"  # all three sources always offered
+    at.run()
+    assert not at.exception
+    opts = [str(o) for o in at.radio[0].options]
+    assert len(opts) == 3
+    assert any("Hugging Face ID / Path" in o for o in opts)
+    assert any("OpenAI-Compatible API" in o for o in opts)
+    assert any("Local GGUF (models/)" in o for o in opts)
+    # The 💬 toggle is part of the embedded widget (one per picker instance).
+    assert len(at.toggle) == 1
+    # Empty models/ dir -> the actionable warning + the empty placeholder spec.
+    assert at.session_state["selector_spec"] == {"type": "gguf", "value": "", "label": "None"}
+
+
+def test_app_model_selector_default_keeps_three_source_radio(tmp_path):
+    """The default (Model A / Model B) call renders the original canonical
+    three-option radio — every label exactly as designed."""
+    driver = _write_driver(tmp_path, "allowed_full", _DEFAULT_ALL_DRIVER_BODY)
+    at = AppTest.from_file(driver, default_timeout=TIMEOUT)
+    at.session_state["judge_lang"] = "en"
+    at.session_state["tst_mode"] = "gguf"
+    at.run()
+    assert not at.exception
+    opts = [str(o) for o in at.radio[0].options]
+    assert len(opts) == 3
+    assert any("OpenAI-Compatible API" in o for o in opts)
+    assert any("Hugging Face" in o for o in opts)
+    assert any("Local GGUF" in o for o in opts)
+
+
 API_DRIVER_BODY = """
 _spec = model_selector("Model A", "tst", [], default_idx=0)
 st.session_state["selector_spec"] = _spec
@@ -728,6 +788,97 @@ def test_app_model_selector_api_all_filtered_falls_back_to_text_input(tmp_path):
     assert any(ti.label == "Model A Model ID" for ti in at.text_input)
     spec = at.session_state["selector_spec"]
     assert spec["type"] == "api" and spec["value"] == "" and spec["label"] == "API Model"
+
+
+# --- Restored local bridge presets in model_selector's "api" branch (2026-12-24 restore) ----
+# The unification refactor had replaced the ORIGINAL local server bridge options
+# (Ollama / LM Studio / Unsloth / Custom URL — the way to reach LOCAL models over
+# local OpenAI-compatible bridges) with cloud-only presets. The restore brings
+# them back INSIDE the ONE unrestricted model_selector; the tests below pin the
+# preset list, the inline URL defaults (the sidebar expander stays removed —
+# model_selector reads the api_* session keys with these defaults), the
+# keyless "not-needed" placeholder credential and the stripped server_tag.
+LOCAL_BRIDGE_DRIVER_BODY = """
+import os as _os
+for _k in ("OLLAMA_API_KEY", "LM_STUDIO_API_KEY", "UNSLOTH_API_KEY", "UNSLOTH_TOKEN",
+           "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+    _os.environ.pop(_k, None)
+_app._render_model_badges = lambda spec: spec
+_spec = model_selector("Model A", "tst", [], default_idx=0)
+st.session_state["selector_spec"] = _spec
+"""
+
+
+def _local_bridge_app(tmp_path: Path, name: str, preset: str, models: list) -> AppTest:
+    # Same offline contract as ``_api_app`` (badges patched out, preset +
+    # last_preset pre-seeded -> NO auto-probe -> fully offline), with the
+    # local-bridge family env keys cleared INSIDE the driver so the
+    # "not-needed" placeholder is deterministic regardless of the .env.
+    driver = _write_driver(tmp_path, name, LOCAL_BRIDGE_DRIVER_BODY)
+    at = AppTest.from_file(driver, default_timeout=TIMEOUT)
+    at.session_state["tst_mode"] = "api"
+    at.session_state["judge_lang"] = "en"
+    at.session_state["tst_api_preset"] = preset
+    at.session_state["tst_api_last_preset"] = preset
+    at.session_state["tst_api_models"] = models
+    at.session_state["tst_api_sizes"] = {}
+    return at
+
+
+def test_app_model_selector_api_local_bridge_presets_restored(tmp_path):
+    """The "OpenAI-Compatible API" branch offers the ORIGINAL local bridge
+    presets (Ollama / LM Studio / Unsloth / Custom URL) alongside the two
+    cloud presets — in the original order."""
+    at = _local_bridge_app(tmp_path, "api_bridges", "Ollama (Local)", ["qwen3:8b"])
+    at.run()
+    assert not at.exception
+    sel = next(sb for sb in at.selectbox if sb.label == "Model A Server")
+    assert sel.options == [
+        "Ollama (Local)", "LM Studio (Local)", "Unsloth / vLLM (Local)",
+        "OpenAI Cloud", "Anthropic (Claude)", "Custom URL",
+    ]
+    spec = at.session_state["selector_spec"]
+    assert spec["type"] == "api"
+    assert spec["value"] == "qwen3:8b"
+    assert spec["base_url"] == "http://localhost:11434/v1"
+    assert spec["api_key"] == "not-needed"  # keyless local bridge placeholder
+    assert spec["label"] == "qwen3:8b (Ollama)"  # server_tag strips " (Local)"
+
+
+def test_app_model_selector_api_local_bridge_url_defaults(tmp_path):
+    """LM Studio / Unsloth presets keep the inline URL defaults (IPv4 loopback
+    for Unsloth — Studio's official Windows bind)."""
+    at = _local_bridge_app(tmp_path, "api_lms", "LM Studio (Local)", ["qwen3:8b"])
+    at.run()
+    assert not at.exception
+    spec = at.session_state["selector_spec"]
+    assert spec["base_url"] == "http://localhost:1234/v1"
+    assert spec["api_key"] == "not-needed"
+    assert spec["label"] == "qwen3:8b (LM Studio)"
+
+    at = _local_bridge_app(tmp_path, "api_unsloth", "Unsloth / vLLM (Local)", ["qwen3:8b"])
+    at.run()
+    assert not at.exception
+    spec = at.session_state["selector_spec"]
+    assert spec["base_url"] == "http://127.0.0.1:8888/v1"
+    assert spec["api_key"] == "not-needed"
+    assert spec["label"] == "qwen3:8b (Unsloth / vLLM)"
+
+
+def test_app_model_selector_api_custom_url_falls_back_to_manual_input(tmp_path):
+    """Custom URL with nothing configured: no probe, the manual model-ID input
+    takes over, and the empty-base_url spec still carries the keyless
+    placeholder credential."""
+    at = _local_bridge_app(tmp_path, "api_custom", "Custom URL", [])
+    at.run()
+    assert not at.exception
+    assert not any(sb.label == "Select Model A Model" for sb in at.selectbox)
+    assert any(ti.label == "Model A Model ID" for ti in at.text_input)
+    spec = at.session_state["selector_spec"]
+    assert spec == {
+        "type": "api", "value": "", "base_url": "",
+        "api_key": "not-needed", "label": "API Model",
+    }
 
 
 HF_DRIVER_BODY = """

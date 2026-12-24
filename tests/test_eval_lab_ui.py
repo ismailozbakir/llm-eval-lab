@@ -52,9 +52,9 @@ import re
 import sys
 import threading
 import time
-import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("POLARS_SKIP_CPU_CHECK", "1")
 
@@ -76,6 +76,7 @@ from core.eval_runner import (
 )
 
 PAGE = BASE_DIR / "pages" / "2_Eval_Lab.py"
+_ARENA_MOD_KEY = "llm_eval_lab_arena_page"  # must match pages/2_Eval_Lab.py's bridge key
 VIEW_RUN = "🚀 Run New Benchmark"
 VIEW_RESULTS = "📊 Evaluation Run Results"
 VIEW_LEADERBOARD = "🏆 Personal Leaderboard & History"
@@ -2239,136 +2240,6 @@ def test_tier2_panel_renders_worker_notes_below_and_consumes_them(monkeypatch: p
     assert not any(k == "warning" for _c, k, _t in rec.events)
 
 
-# --- "🔎 List models" loading feedback (2026-12-21): shared Arena picker in the v2 judge panel ---
-# The v2 judge panel renders ARENA's `_render_judge_source_picker` via `_arena_module()`, so these
-# AppTest runs verify the localized spinner + status feedback works consistently in Eval Lab
-# (the picker implementation is shared with pages/1_Arena.py — one source of truth, TASK_SPEC §0).
-
-_ARENA_MOD_KEY = "llm_eval_lab_arena_page"  # must match pages/2_Eval_Lab.py
-
-
-def _arm_list_models_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Spy on ``streamlit.spinner`` (the real spinner still runs) and record its texts."""
-    import streamlit as st_real
-
-    seen: list[str] = []
-    real_spinner = st_real.spinner
-
-    def spy(*args, **kwargs):
-        if args:
-            seen.append(str(args[0]))
-        return real_spinner(*args, **kwargs)
-
-    monkeypatch.setattr(st_real, "spinner", spy)
-    return seen
-
-
-def _open_local_judge_picker(at: AppTest) -> None:
-    """Flip the shared judge picker to 'local' and assert the List models button rendered."""
-    at.radio(key="eval2_judge_kind").set_value("local")
-    at.run()
-    assert not at.exception
-    assert any("List models" in (b.label or "") for b in at.button)
-
-
-def test_list_models_shows_localized_spinner_and_status(
-    populated_runs: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """'🔎 List models' probes inside a localized spinner + render_progress_bar status line.
-
-    TR (sidebar default) -> TR spinner copy; flipping the sidebar language to EN
-    switches the copy. Success stores the model list in session state and
-    populates the 'Local model' selectbox — the picker contract is unchanged.
-    """
-    seen = _arm_list_models_spy(monkeypatch)
-    at = _set_view(_app(), VIEW_RESULTS, eval2_selected_run="run_smoke_single")
-    arena_mod = sys.modules.get(_ARENA_MOD_KEY)
-    assert arena_mod is not None  # loaded while the judge panel rendered
-
-    def fake_fetch(base_url, api_key="local", timeout=8.0, auto_start=True,
-                   unsloth_start_cmd="", lang="tr", progress_cb=None, stop_check=None):
-        assert base_url  # endpoint URL forwarded from the picker
-        assert lang in ("tr", "en")  # sidebar judge_lang forwarded (2026-12-21 UX task)
-        assert stop_check is not None  # cancel-task: the worker forwards make_stop_check (convention #2)
-        if progress_cb is not None:
-            progress_cb("Querying /v1/models...")  # stage hook -> status line
-        return ["qwen2.5-coder:7b", "llama3.1:8b"]
-
-    monkeypatch.setattr(arena_mod, "fetch_openai_models", fake_fetch)
-    _open_local_judge_picker(at)
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception
-    # localized TR spinner (sidebar judge_lang default = tr) + stage status line
-    assert any("Yerel sunucudan modeller sorgulanıyor (Ollama)" in s for s in seen)
-    assert any("run-prog-fill" in m.value for m in at.markdown)  # render_progress_bar (convention #1)
-    # picker contract: session state + populated 'Local model' selectbox
-    assert at.session_state["eval2_judge_models"] == ["qwen2.5-coder:7b", "llama3.1:8b"]
-    assert list(at.selectbox(key="eval2_judge_model").options) == ["qwen2.5-coder:7b", "llama3.1:8b"]
-
-    # EN sidebar language -> EN spinner copy on the next probe
-    seen.clear()
-    at.radio(key="sidebar_judge_lang").set_value("en")
-    at.run()
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception
-    assert any("Querying models from Ollama" in s for s in seen)
-
-
-def test_list_models_error_path_keeps_picker_contract(
-    populated_runs: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """A failed probe: spinner shown, models reset to [], localized (TR→EN) error surfaced."""
-    seen = _arm_list_models_spy(monkeypatch)
-    at = _set_view(_app(), VIEW_RESULTS, eval2_selected_run="run_smoke_single")
-    arena_mod = sys.modules.get(_ARENA_MOD_KEY)
-    assert arena_mod is not None
-
-    def boom(base_url, **kw):
-        raise RuntimeError("connection refused")
-
-    monkeypatch.setattr(arena_mod, "fetch_openai_models", boom)
-    _open_local_judge_picker(at)
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception  # the failure is surfaced, never raised
-    assert at.session_state["eval2_judge_models"] == []
-    # Localized TR failure copy (sidebar judge_lang default = tr): the exact
-    # 2026-12-21 template with the preset label + configured URL interpolated;
-    # the raw exception stays in a caption for debugging. Streamlit renders
-    # st.error with its own icon and drops a redundant LEADING emoji from the
-    # body, so accept the exact spec string or its emoji-stripped rendered form
-    # (the pure-string unit test below locks the exact template).
-    expected_tr = (
-        "❌ Yerel sunucuya bağlanılamadı (Ollama @ http://localhost:11434/v1). Otomatik başlatma "
-        "başarısız oldu veya sunucu kapalı; lütfen Ollama uygulamasının açık olduğundan ve port "
-        "bilgisinin doğru olduğundan emin olun (veya Sol Menü → API Server Settings kısmından "
-        "başlatma komutu tanımlayın)."
-    )
-    tr_variants = {expected_tr, expected_tr.removeprefix("❌").lstrip()}
-    assert any(e.value in tr_variants for e in at.error)
-    assert any("connection refused" in c.value for c in at.caption)  # technical detail kept
-    assert any("Load the model list first" in c.value for c in at.caption)
-    assert any("Yerel sunucudan modeller sorgulanıyor" in s for s in seen)  # feedback was shown
-
-    # EN sidebar language -> the EN failure template on the next probe
-    seen.clear()
-    at.radio(key="sidebar_judge_lang").set_value("en")
-    at.run()
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception
-    expected_en = (
-        "❌ Could not connect to Ollama at http://localhost:11434/v1. Auto-start was "
-        "unavailable or failed; please ensure Ollama is running with the right port "
-        "(or configure an auto-start command in Sidebar → API Server Settings)."
-    )
-    en_variants = {expected_en, expected_en.removeprefix("❌").lstrip()}
-    assert any(e.value in en_variants for e in at.error)
-    assert any("Querying models from Ollama" in s for s in seen)
-
-
 # --- Localized probe-failure copy + clean pagination label (2026-12-21) -----------------------
 # Pure-helper unit tests: the Arena page module is reused from the picker bridge's
 # cache (or imported here — main() is guarded behind __name__ == "__main__").
@@ -2393,303 +2264,6 @@ def _arena_helper_module():
     return mod
 
 
-def test_local_probe_error_text_exact_templates():
-    """The localized “List models” failure copy matches the 2026-12-21 spec exactly.
-
-    Non-Unsloth servers keep the generic auto-start template; the Unsloth family
-    (Studio/Desktop :8888 default, legacy `unsloth run` :8000, vLLM) instead gets
-    the step-by-step **Keyless API access** activation guide (2026-12-21 UX task)
-    — Studio blocks unauthenticated local API calls until it is enabled in-app.
-    """
-    arena = _arena_helper_module()
-    # Generic template (non-Unsloth) — TR + EN, unchanged.
-    tr = arena._local_probe_error_text("Ollama", "http://localhost:11434/v1", lang="tr")
-    assert tr == (
-        "❌ Yerel sunucuya bağlanılamadı (Ollama @ http://localhost:11434/v1). Otomatik başlatma "
-        "başarısız oldu veya sunucu kapalı; lütfen Ollama uygulamasının açık olduğundan ve port "
-        "bilgisinin doğru olduğundan emin olun (veya Sol Menü → API Server Settings kısmından "
-        "başlatma komutu tanımlayın)."
-    )
-    en_generic = arena._local_probe_error_text("Ollama", "http://localhost:11434/v1", lang="en")
-    assert en_generic == (
-        "❌ Could not connect to Ollama at http://localhost:11434/v1. Auto-start was "
-        "unavailable or failed; please ensure Ollama is running with the right port "
-        "(or configure an auto-start command in Sidebar → API Server Settings)."
-    )
-    # Unsloth family -> keyless-API activation guide (new IPv4 :8888 default —
-    # 2026-12-21 task: Studio's official Windows bind is 127.0.0.1), TR + EN exact.
-    unsloth_tr = arena._local_probe_error_text(
-        "Unsloth / vLLM", "http://127.0.0.1:8888/v1", lang="tr"
-    )
-    assert unsloth_tr == (
-        "❌ Unsloth Studio sunucusuna bağlanılamadı (http://127.0.0.1:8888/v1). Yerel API erişimini açmak için Unsloth Studio içinde şu adımları izleyin:\n"
-        "1. Sol menüden **Ayarlar → Uzak ve LAN (Remote & LAN)** bölümüne girin.\n"
-        "2. **Keyless API access** altında **Chat and inference** seçeneğini **Açık (ON)** yapın (isteğe bağlı olarak üstteki **Start automatically** ayarını da açabilirsiniz).\n"
-        "3. Ardından burada tekrar **List models** butonuna basın."
-    )
-    unsloth_en = arena._local_probe_error_text(
-        "Unsloth / vLLM", "http://127.0.0.1:8888/v1", lang="en"
-    )
-    assert unsloth_en == (
-        "❌ Could not connect to Unsloth Studio (http://127.0.0.1:8888/v1). To enable local API access inside Unsloth Studio:\n"
-        "1. Open **Settings → Remote & LAN** in Unsloth Studio's left sidebar.\n"
-        "2. Under **Keyless API access**, turn **Chat and inference** **ON** (optionally enable **Start automatically** at the top).\n"
-        "3. Return here and click **List models** again."
-    )
-    # Language resolution: TR prefix match, EN fallback, "?" for empty values.
-    assert arena._local_probe_error_text("Ollama", "http://localhost:11434/v1", lang="TR") == tr
-    assert arena._local_probe_error_text("Unsloth / vLLM", "http://127.0.0.1:8888/v1", lang="en-US") == unsloth_en
-    assert arena._local_probe_error_text("", "", lang="tr").startswith("❌ Yerel sunucuya bağlanılamadı (? @ ?)")
-    # Legacy :8000 (`unsloth run`, incl. the old localhost form) and empty URLs
-    # stay in the Unsloth guide family.
-    legacy = arena._local_probe_error_text("Unsloth / vLLM", "http://localhost:8000/v1", lang="en")
-    assert legacy.startswith("❌ Could not connect to Unsloth Studio (http://localhost:8000/v1).")
-    assert "Keyless API access" in legacy
-    empty_url = arena._local_probe_error_text("Unsloth / vLLM", "", lang="tr")
-    assert empty_url.startswith("❌ Unsloth Studio sunucusuna bağlanılamadı (?).")
-
-
-def test_list_models_unsloth_guide_not_duplicated_in_caption(
-    populated_runs: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """Unsloth keyless-gate failure: the runner raises the SAME localized guide
-    verbatim -> st.error shows it once and the debug caption is OMITTED (the
-    3-step block must not render twice — 2026-12-21 dedup task). Also locks the
-    new IPv4 default: the Unsloth preset resolves to http://127.0.0.1:8888/v1."""
-    at = _set_view(_app(), VIEW_RESULTS, eval2_selected_run="run_smoke_single")
-    arena_mod = sys.modules.get(_ARENA_MOD_KEY)
-    assert arena_mod is not None  # loaded while the judge panel rendered
-    seen: dict = {}
-
-    def raise_guide(base_url, **kw):
-        seen["url"] = base_url
-        seen["lang"] = kw.get("lang", "tr")
-        # Mirrors the runner's Unsloth access-failure path: the RuntimeError
-        # message IS the formatted unsloth_studio_setup_text guide.
-        raise RuntimeError(arena_mod.unsloth_studio_setup_text(base_url, lang=seen["lang"]))
-
-    monkeypatch.setattr(arena_mod, "fetch_openai_models", raise_guide)
-    _open_local_judge_picker(at)
-    at.selectbox(key="eval2_judge_srv").set_value("Unsloth / vLLM")
-    at.run()
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception
-    assert at.session_state["eval2_judge_models"] == []
-    # The picker forwarded the NEW IPv4 default URL + the sidebar language.
-    assert seen["url"] == "http://127.0.0.1:8888/v1"
-    assert seen["lang"] == "tr"
-    guide = arena_mod.unsloth_studio_setup_text("http://127.0.0.1:8888/v1", lang="tr")
-    # Streamlit renders st.error with its own icon and drops the redundant
-    # leading emoji from the body, so match the guide's emoji-free FIRST LINE
-    # (URL + interpolation locked) instead of the full prefixed string...
-    line1 = "Unsloth Studio sunucusuna bağlanılamadı (http://127.0.0.1:8888/v1)."
-    assert line1 in guide  # sanity: the template really carries this line
-    assert any(line1 in e.value for e in at.error), "Unsloth keyless guide missing from st.error"
-    # ...and the 3-step block is NOT repeated inside the debug caption
-    # (dedup: localized == str(exc) -> caption omitted entirely).
-    assert not any(line1 in c.value or "Keyless API access" in c.value for c in at.caption)
-
-
-# --- .env API-key forwarding for local endpoints (2026-12-21 .env-key task) ---------------------
-# The shared Arena judge picker resolves the endpoint credential via
-# core.runner.resolve_local_api_key (sidebar Custom API Key -> .env family var:
-# UNSLOTH_API_KEY / UNSLOTH_TOKEN for "Unsloth / vLLM", OLLAMA_API_KEY,
-# LM_STUDIO_API_KEY -> "not-needed") and forwards it to fetch_openai_models.
-# These AppTest runs lock the probe-side forwarding (UI layer) — the pure helper
-# precedence chain is unit-tested in tests/test_runner.py.
-
-
-def test_list_models_forwards_env_api_key(populated_runs: Path, monkeypatch: pytest.MonkeyPatch):
-    """'🔎 List models' probes with the .env-resolved key: UNSLOTH_API_KEY -> UNSLOTH_TOKEN -> 'not-needed'."""
-    at = _set_view(_app(), VIEW_RESULTS, eval2_selected_run="run_smoke_single")
-    arena_mod = sys.modules.get(_ARENA_MOD_KEY)
-    assert arena_mod is not None  # loaded while the judge panel rendered
-
-    captured: dict = {}
-
-    def fake_fetch(base_url, api_key="local", timeout=8.0, auto_start=True,
-                   unsloth_start_cmd="", lang="tr", progress_cb=None, stop_check=None):
-        captured["url"] = base_url
-        captured["api_key"] = api_key
-        return ["gemma-4-26b-a4b"]
-
-    monkeypatch.setattr(arena_mod, "fetch_openai_models", fake_fetch)
-    # Hermetic env: clear the family vars (app.py's load_dotenv may have loaded
-    # the real .env into os.environ during the first AppTest import).
-    for var in ("UNSLOTH_API_KEY", "UNSLOTH_TOKEN", "OLLAMA_API_KEY", "LM_STUDIO_API_KEY"):
-        monkeypatch.delenv(var, raising=False)
-
-    _open_local_judge_picker(at)
-    at.selectbox(key="eval2_judge_srv").set_value("Unsloth / vLLM")
-    at.run()
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception
-    assert captured["url"] == "http://127.0.0.1:8888/v1"
-    # Nothing configured in .env -> the "not-needed" sentinel (NOT the OpenAI cloud key).
-    assert captured["api_key"] == "not-needed"
-
-    # .env UNSLOTH_API_KEY set -> forwarded verbatim to fetch_openai_models.
-    monkeypatch.setenv("UNSLOTH_API_KEY", "sk-unsloth-env-123")
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception
-    assert captured["api_key"] == "sk-unsloth-env-123"
-
-    # Primary var unset -> UNSLOTH_TOKEN fallback.
-    monkeypatch.delenv("UNSLOTH_API_KEY")
-    monkeypatch.setenv("UNSLOTH_TOKEN", "unsloth-tok-456")
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception
-    assert captured["api_key"] == "unsloth-tok-456"
-
-    # Ollama preset: OLLAMA_API_KEY when set in .env, otherwise "not-needed".
-    monkeypatch.delenv("UNSLOTH_TOKEN")
-    at.selectbox(key="eval2_judge_srv").set_value("Ollama")
-    at.run()
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception
-    assert captured["url"] == "http://localhost:11434/v1"
-    assert captured["api_key"] == "not-needed"
-    monkeypatch.setenv("OLLAMA_API_KEY", "ollama-env-tok")
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception
-    assert captured["api_key"] == "ollama-env-tok"
-
-
-def test_list_models_unsloth_401_shows_auth_rejected_guidance(
-    populated_runs: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """401/403 (server IS reachable, auth rejected) -> the DISTINCT auth-rejected guidance.
-
-    Mirrors the runner's UnslothAuthRejectedError path: st.error carries the
-    'çalışıyor ancak kimlik doğrulamayı reddetti' copy with BOTH fixes (.env
-    UNSLOTH_API_KEY or Keyless API access), never the dead-port 'bağlanılamadı'
-    line, and the dedup contract holds (no raw-exception caption).
-    """
-    from core import runner as runner_mod
-
-    at = _set_view(_app(), VIEW_RESULTS, eval2_selected_run="run_smoke_single")
-    arena_mod = sys.modules.get(_ARENA_MOD_KEY)
-    assert arena_mod is not None
-
-    def raise_401(base_url, **kw):
-        lang = kw.get("lang", "tr")
-        msg = runner_mod.unsloth_studio_setup_text(base_url, lang=lang, auth_rejected=True)
-        raise runner_mod.UnslothAuthRejectedError(msg, status_code=401, base_url=base_url)
-
-    monkeypatch.setattr(arena_mod, "fetch_openai_models", raise_401)
-    _open_local_judge_picker(at)
-    at.selectbox(key="eval2_judge_srv").set_value("Unsloth / vLLM")
-    at.run()
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception
-    assert at.session_state["eval2_judge_models"] == []
-    # Streamlit drops the redundant leading emoji from st.error bodies -> match
-    # the emoji-free FIRST LINE (URL + interpolation locked).
-    line1 = (
-        "Unsloth Studio (http://127.0.0.1:8888/v1) çalışıyor ancak "
-        "kimlik doğrulamayı reddetti (HTTP 401/403)"
-    )
-    assert any(line1 in e.value for e in at.error), "401 auth-rejected guidance missing from st.error"
-    err_joined = "\n".join(e.value for e in at.error)
-    assert ".env" in err_joined and "UNSLOTH_API_KEY" in err_joined  # .env fix path
-    assert "Keyless API access" in err_joined and "Chat and inference" in err_joined  # in-app fix
-    assert "bağlanılamadı" not in err_joined  # NOT the connection-refused copy
-    # Dedup: the runner's message IS the guidance -> no raw-exception caption.
-    assert not any("UnslothAuthRejectedError" in c.value for c in at.caption)
-
-
-# --- ⏹️ Cancel button for the "🔎 List models" probe (2026-12-21 cancel task) -------------------
-# The shared Arena picker now runs fetch_openai_models in a daemon thread and
-# polls it with a short sleep(0.15)+st.rerun() loop, rendering a ⏹️ İptal Et /
-# ⏹️ Cancel button whose ONLY job is setting the probe's stop_event; the
-# runner-side stop_check (convention #2) turns it into a RunStopped and the
-# finalize step renders the localized cancellation banner + clean state reset.
-# AppTest drives widget values per script run and the poll loop keeps at.run()
-# busy until the worker finishes — so the Cancel button's return value is
-# simulated at the widget-FUNCTION level (the same spy technique this suite
-# already uses for st.spinner). Everything the button drives — stop_event.set(),
-# the runner-side stop contract and the finalize/banner/reset — is the REAL
-# production code path.
-
-
-def test_list_models_cancel_button_stops_probe(
-    populated_runs: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """⏹️ Cancel: stop_event -> RunStopped -> localized banner + clean reset (TR & EN)."""
-    import time as _time
-
-    import streamlit as st_real
-
-    at = _set_view(_app(), VIEW_RESULTS, eval2_selected_run="run_smoke_single")
-    arena_mod = sys.modules.get(_ARENA_MOD_KEY)
-    assert arena_mod is not None  # loaded while the judge panel rendered
-
-    def slow_fetch(base_url, api_key="local", timeout=8.0, auto_start=True,
-                   unsloth_start_cmd="", lang="tr", progress_cb=None, stop_check=None):
-        """Stand-in for a slow probe honoring the runner's stop contract."""
-        if progress_cb is not None:
-            progress_cb("Querying /v1/models...")
-        for _ in range(400):  # up to ~10 s — the cancel must beat this
-            if stop_check is not None and stop_check():
-                raise arena_mod.RunStopped("Model listing cancelled by user.")
-            _time.sleep(0.025)
-        return ["should-not-be-shown"]
-
-    monkeypatch.setattr(arena_mod, "fetch_openai_models", slow_fetch)
-
-    # Simulate the user clicking ⏹️: return True for the probe's cancel key
-    # (every other button still registers through the real st.button).
-    clicked_labels: list[str] = []
-    real_button = st_real.button
-
-    def fake_button(label, *args, **kwargs):
-        if str(kwargs.get("key", "")).endswith("_probe_cancel"):
-            clicked_labels.append(str(label))
-            return True
-        return real_button(label, *args, **kwargs)
-
-    monkeypatch.setattr(st_real, "button", fake_button)
-
-    _open_local_judge_picker(at)
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception
-
-    # TR (sidebar judge_lang default): the ⏹️ İptal Et button rendered + "clicked".
-    assert clicked_labels and "İptal Et" in clicked_labels[0]
-    # Localized cancellation banner (exact 2026-12-21 template; Streamlit
-    # renders st.info with its own icon and drops the leading emoji ->
-    # accept both forms, same convention as the st.error tests above).
-    banner_tr = "ℹ️ Model listeleme kullanıcı tarafından iptal edildi."
-    tr_variants = {banner_tr, banner_tr.removeprefix("ℹ️").lstrip()}
-    assert any(i.value in tr_variants for i in at.info)
-    # Clean reset: no models, probe state purged, picker hint restored.
-    assert at.session_state["eval2_judge_models"] == []
-    assert at.session_state.get("eval2_judge_probe") is None
-    assert any("Load the model list first" in c.value for c in at.caption)
-
-    # EN sidebar language -> ⏹️ Cancel label + EN banner on the next probe.
-    clicked_labels.clear()
-    at.radio(key="sidebar_judge_lang").set_value("en")
-    at.run()
-    at.button(key="eval2_judge_fetch").click()
-    at.run()
-    assert not at.exception
-    assert clicked_labels and "Cancel" in clicked_labels[0]
-    banner_en = "ℹ️ Model listing cancelled by user."
-    en_variants = {banner_en, banner_en.removeprefix("ℹ️").lstrip()}
-    assert any(i.value in en_variants for i in at.info)
-    assert at.session_state["eval2_judge_models"] == []
-    assert at.session_state.get("eval2_judge_probe") is None
-
-
 def test_pagination_label_helper_is_plain_text():
     """Pager label is plain text — the old `Page **1** / 1` leaked literal asterisks."""
     page = _load_page_module()
@@ -2710,18 +2284,15 @@ def test_pagination_bar_renders_without_literal_markdown(populated_runs: Path):
 
 
 # =====================================================================================
-# Phase 2 — probe watchdog & wedged-probe resilience (2026-12-22 audit, tasks 4 & 5)
+# Phase 2 — probe watchdog copy + probe-state contract helpers (2026-12-22 audit)
 # =====================================================================================
-# ``app.PROBE_WATCHDOG_SEC`` + ``app.probe_timeout_text`` (task 4) and the Arena
-# poll loop's watchdog (task 5) guarantee a wedged model-list worker can never
-# keep the UI hostage: every probe stamps its start time (``t0``); the pollers
-# compare against the budget, set the probe's ``stop_event`` on expiry and
-# surface the localized timeout copy through the SAME error channel connection
-# failures use. The helpers below drive
-# ``pages/1_Arena._probe_local_models_with_feedback`` directly from a minimal
-# AppTest driver app (the page's ``main()`` is ``__name__``-guarded, so importing
-# it only runs defs) against seeded probe state — fully offline, no model
-# execution, no judge calls, no network (``_hermetic_env``).
+# ``app.PROBE_WATCHDOG_SEC`` + ``app.probe_timeout_text`` keep the localized
+# wedged-probe copy on ONE source of truth, and the ``_bulk_entry`` /
+# ``_bulk_state`` / ``_wedged_probe`` helpers below pin the probe-state dict
+# contract the poll loops read and write (pure-unit; the old AppTest driver-app
+# tests that drove ``pages/1_Arena._probe_local_models_with_feedback`` directly
+# were REMOVED with the 2026-12-24 unified local-model selector refactor — the
+# legacy Ollama / LM Studio / custom-URL endpoint probe is gone).
 
 _VS16 = "\ufe0f"  # Unicode variation selector-16 (emoji presentation form)
 
@@ -2793,25 +2364,13 @@ def _bulk_entry(pfx: str = "wd", **overrides) -> dict:
 
 
 def _bulk_state(pfx: str = "wd", *, judge_lang: str | None = None, **probe_overrides) -> dict:
-    """Full pre-run session-state seed for a driver-app test: the optional
-    ``judge_lang`` + ``{pfx}_probe`` — the exact keys
-    ``_probe_local_models_with_feedback`` reads and writes."""
+    """Full pre-run session-state seed: the optional ``judge_lang`` +
+    ``{pfx}_probe`` — the exact keys the probe poll loops read and write."""
     seed: dict = {}
     if judge_lang is not None:
         seed["judge_lang"] = judge_lang
     seed[f"{pfx}_probe"] = _bulk_entry(pfx, **probe_overrides)
     return seed
-
-
-def _seed_probe_state(
-    at: AppTest, pfx: str = "wd", *, judge_lang: str | None = None, **probe_overrides
-) -> dict:
-    """Seed a live AppTest's session_state (BEFORE its first run) with a bulk
-    probe state; returns the entry dict so the test keeps the Event reference."""
-    seed = _bulk_state(pfx, judge_lang=judge_lang, **probe_overrides)
-    for key, val in seed.items():
-        at.session_state[key] = val
-    return seed[f"{pfx}_probe"]
 
 
 def _wedged_probe(*, age_sec: float | None = None, **extra) -> dict:
@@ -2865,56 +2424,6 @@ def _hermetic_env(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(socket, "create_connection", _blocked)
     yield
-
-
-_DRIVER_PRELUDE = '''\
-# --- Phase-2 probe driver prelude (generated by tests/test_eval_lab_ui.py) ---
-import importlib.util
-import sys
-import threading
-import time
-from pathlib import Path
-
-import streamlit as st
-
-BASE_DIR = Path({base_dir!r})
-if str(BASE_DIR) not in sys.path:
-    sys.path.insert(0, str(BASE_DIR))
-
-_ARENA_MOD_KEY = "llm_eval_lab_arena_page"  # must match pages/2_Eval_Lab.py bridge
-if _ARENA_MOD_KEY in sys.modules:
-    arena_page = sys.modules[_ARENA_MOD_KEY]
-else:
-    _spec = importlib.util.spec_from_file_location(
-        _ARENA_MOD_KEY, BASE_DIR / "pages" / "1_Arena.py"
-    )
-    assert _spec is not None and _spec.loader is not None
-    arena_page = importlib.util.module_from_spec(_spec)
-    sys.modules[_ARENA_MOD_KEY] = arena_page
-    _spec.loader.exec_module(arena_page)
-
-import app as app_module
-'''
-
-
-def _probe_driver_app(tmp_path: Path, body: str, *, name: str | None = None) -> Path:
-    """Write a minimal Streamlit driver app (prelude + body) into ``tmp_path``
-    and return its path for ``AppTest.from_file``. The prelude imports the Arena
-    page module (``main()`` is ``__name__``-guarded -> only defs run) plus app;
-    the body then drives ``_probe_local_models_with_feedback`` directly against
-    the seeded session state — no full-page render, no model execution."""
-    stem = name or f"probe_driver_{uuid.uuid4().hex[:10]}"
-    script = tmp_path / f"{stem}.py"
-    script.write_text(
-        _DRIVER_PRELUDE.format(base_dir=str(BASE_DIR)) + "\n" + body.rstrip() + "\n",
-        encoding="utf-8",
-    )
-    return script
-
-
-def _driver_app(tmp_path: Path, body: str, *, name: str | None = None) -> AppTest:
-    """``AppTest`` over a fresh driver script (callers seed via ``_seed_probe_state``)."""
-    return AppTest.from_file(str(_probe_driver_app(tmp_path, body, name=name)), default_timeout=TIMEOUT)
 
 
 # --- Unit: the task-4 copy contract + the builder/seed helpers --------------------------
@@ -3018,34 +2527,6 @@ def test_wedged_probe_is_beyond_watchdog_budget():
     assert w2["status"] == "wedged in a native call"
 
 
-def test_seed_probe_state_patches_live_session_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """End-to-end seed path: ``_seed_probe_state`` writes the wedged entry into
-    the RUNNING app's session_state (objects survive by reference) and the
-    driver body observes it verbatim."""
-    body = """
-_s = st.session_state.get("wd_probe")
-assert isinstance(_s, dict), "probe entry missing from session_state"
-st.session_state["obs"] = {
-    "active": bool(_s.get("active")),
-    "done": bool(_s.get("done")),
-    "has_event": isinstance(_s.get("stop_event"), threading.Event),
-    "past_budget": (time.monotonic() - float(_s.get("t0", 0.0))) > arena_page.PROBE_WATCHDOG_SEC,
-    "judge_lang": st.session_state.get("judge_lang"),
-}
-st.success("seeded")
-"""
-    at = _driver_app(tmp_path, body, name="seed_check")
-    _seed_probe_state(at, "wd", judge_lang="tr", **_wedged_probe())
-    with _hermetic_env(monkeypatch):
-        at.run()
-    assert not at.exception
-    assert at.session_state["obs"] == {
-        "active": True, "done": False, "has_event": True,
-        "past_budget": True, "judge_lang": "tr",
-    }
-    assert any("seeded" in s.value for s in at.success)
-
-
 def test_hermetic_env_blocks_outbound_connections(monkeypatch: pytest.MonkeyPatch):
     """The offline guard actually bites: HF/transformers OFF + socket blocked."""
     import socket
@@ -3055,189 +2536,6 @@ def test_hermetic_env_blocks_outbound_connections(monkeypatch: pytest.MonkeyPatc
         assert os.environ["TRANSFORMERS_OFFLINE"] == "1"
         with pytest.raises(AssertionError, match="hermetic"):
             socket.create_connection(("example.invalid", 80), timeout=1)
-
-
-def test_probe_driver_app_harness_renders_body(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Harness smoke: the prelude loads the Arena page module + app inside the
-    AppTest runtime and the body runs — before any probe logic is exercised.
-    Also pins the no-op contract: with NO active probe, the poller returns
-    immediately (``start=False``)."""
-    body = """
-assert callable(arena_page._probe_local_models_with_feedback)
-assert callable(arena_page._start_local_models_probe)
-assert app_module.PROBE_WATCHDOG_SEC > 0
-assert callable(app_module.probe_timeout_text)
-assert float(arena_page.PROBE_WATCHDOG_SEC) == float(app_module.PROBE_WATCHDOG_SEC)
-st.session_state["judge_lang"] = "tr"
-arena_page._probe_local_models_with_feedback("none", "http://127.0.0.1:9/v1", "Srv", start=False)
-assert st.session_state.get("none_probe") is None
-st.success("harness-ok")
-"""
-    at = _driver_app(tmp_path, body, name="harness_check")
-    with _hermetic_env(monkeypatch):
-        at.run()
-    assert not at.exception
-    assert any("harness-ok" in s.value for s in at.success)
-
-
-# --- AppTest: the task-5 Arena poll-loop watchdog ---------------------------------------
-
-_WEDGED_OBS_BODY = """
-_state = st.session_state.get("wd_probe")
-assert isinstance(_state, dict), "probe entry missing"
-_stop = _state["stop_event"]
-arena_page._probe_local_models_with_feedback("wd", "http://127.0.0.1:9/v1", "Wedged Server", start=False)
-st.session_state["obs"] = {
-    "stop_set": bool(_stop.is_set()),
-    "timed_out": bool(_state.get("timed_out")),
-    "purged": st.session_state.get("wd_probe") is None,
-    "models": st.session_state.get("wd_models"),
-}
-st.success("driver-done")
-"""
-
-
-def test_arena_probe_watchdog_expiry_stops_worker_and_flags_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Task-5 core: a wedged worker (``done=False`` forever) past the budget ->
-    the poller sets the probe's ``stop_event``, stamps ``timed_out``, purges the
-    probe state and resets the model cache — in ONE run (no sleep/st.rerun)."""
-    at = _driver_app(tmp_path, _WEDGED_OBS_BODY, name="wd_flags")
-    _seed_probe_state(at, "wd", judge_lang="tr", **_wedged_probe())
-    with _hermetic_env(monkeypatch):
-        at.run()
-    assert not at.exception
-    obs = at.session_state["obs"]
-    assert obs["stop_set"] is True   # the wedged worker's stop signal fired
-    assert obs["timed_out"] is True  # watchdog expiry flag stamped
-    assert obs["purged"] is True     # probe state removed from session_state
-    assert obs["models"] == []       # model cache reset (no partial list)
-    assert any("driver-done" in s.value for s in at.success)
-
-
-def test_arena_probe_watchdog_expiry_is_bounded_not_infinite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """The watchdog's whole point: the call RETURNS in bounded wall-clock time
-    even though the fake worker never finishes — without it the poll loop would
-    st.rerun() until the 180 s budget and the AppTest would time out."""
-    body = """
-arena_page._probe_local_models_with_feedback("wd", "http://127.0.0.1:9/v1", "Wedged Server", start=False)
-st.success("returned")
-"""
-    t_start = time.monotonic()
-    at = _driver_app(tmp_path, body, name="wd_bounded")
-    _seed_probe_state(at, "wd", **_wedged_probe())
-    with _hermetic_env(monkeypatch):
-        at.run()
-    elapsed = time.monotonic() - t_start
-    assert not at.exception
-    assert any("returned" in s.value for s in at.success)
-    assert elapsed < 60.0, f"watchdog did not bound the poll loop ({elapsed:.1f}s)"
-
-
-def test_arena_probe_error_path_surfaces_localized_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """A finished-but-failed probe (the worker wrote ``error`` + ``exc_type``):
-    the SAME localized failure channel as the 2026-12-21 tests — st.error
-    (template) + technical caption, models reset, probe purged."""
-    body = """
-arena_page._probe_local_models_with_feedback("wd", "http://127.0.0.1:9/v1", "Ollama", start=False)
-st.session_state["obs"] = {
-    "purged": st.session_state.get("wd_probe") is None,
-    "models": st.session_state.get("wd_models"),
-}
-"""
-    at = _driver_app(tmp_path, body, name="wd_error")
-    _seed_probe_state(
-        at, "wd", judge_lang="tr",
-        done=True, error="connection refused", exc_type="RuntimeError",
-        t0=time.monotonic() - 2.0,
-    )
-    with _hermetic_env(monkeypatch):
-        at.run()
-    assert not at.exception
-    obs = at.session_state["obs"]
-    assert obs["purged"] is True and obs["models"] == []
-    arena = _arena_helper_module()
-    expected = arena._local_probe_error_text("Ollama", "http://127.0.0.1:9/v1", lang="tr")
-    variants = _emoji_variants(expected)
-    assert any(e.value in variants for e in at.error)
-    assert any("connection refused" in c.value for c in at.caption)  # technical detail kept
-
-
-def test_arena_probe_cancel_button_stops_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """⏹️ Cancel on a LIVE (non-wedged) probe: the stop event reaches the worker,
-    which flips ``cancelled`` + ``done`` -> localized cancellation banner +
-    clean reset. A FRESH ``t0`` must NOT trip the watchdog (timed_out stays
-    False) — the complement of the expiry tests above."""
-    import streamlit as st_real
-
-    body = """
-_state = st.session_state.get("wd_probe")
-assert isinstance(_state, dict), "probe entry missing"
-
-def _fake_worker():
-    # Stands in for fetch_openai_models honoring stop_check (convention #2):
-    # the cancel click -> RunStopped -> cancelled + done.
-    _state["stop_event"].wait(timeout=15)
-    _state["cancelled"] = True
-    _state["done"] = True
-
-threading.Thread(target=_fake_worker, daemon=True).start()
-arena_page._probe_local_models_with_feedback("wd", "http://127.0.0.1:9/v1", "Ollama", start=False)
-st.session_state["obs"] = {
-    "stop_set": bool(_state["stop_event"].is_set()),
-    "timed_out": bool(_state.get("timed_out")),
-    "models": st.session_state.get("wd_models"),
-}
-"""
-    # Pre-armed click: the probe's cancel key returns True on every run (the
-    # fake_button pattern test_list_models_cancel_button_stops_probe uses).
-    clicked: list[str] = []
-    real_button = st_real.button
-
-    def fake_button(label, *args, **kwargs):
-        if str(kwargs.get("key", "")).endswith("_probe_cancel"):
-            clicked.append(str(label))
-            return True
-        return real_button(label, *args, **kwargs)
-
-    monkeypatch.setattr(st_real, "button", fake_button)
-    at = _driver_app(tmp_path, body, name="wd_cancel")
-    _seed_probe_state(at, "wd", judge_lang="tr", t0=time.monotonic())  # FRESH t0
-    with _hermetic_env(monkeypatch):
-        at.run()
-    assert not at.exception
-    assert clicked and "İptal Et" in clicked[0]  # TR cancel label rendered + clicked
-    obs = at.session_state["obs"]
-    assert obs["stop_set"] is True
-    assert obs["timed_out"] is False  # the watchdog did NOT fire (fresh t0)
-    banner = "ℹ️ Model listeleme kullanıcı tarafından iptal edildi."
-    assert any(i.value in _emoji_variants(banner) for i in at.info)
-    assert obs["models"] == []  # clean reset
-
-
-def test_arena_probe_happy_path_caches_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """A finished SUCCESSFUL probe: the model list is cached under
-    ``{pfx}_models``, no error/info surfaces, the probe state is purged and the
-    ✅ progress line renders (the contract the picker reads back)."""
-    body = """
-arena_page._probe_local_models_with_feedback("wd", "http://127.0.0.1:9/v1", "Ollama", start=False)
-st.session_state["obs"] = {
-    "purged": st.session_state.get("wd_probe") is None,
-    "models": st.session_state.get("wd_models"),
-}
-"""
-    at = _driver_app(tmp_path, body, name="wd_happy")
-    _seed_probe_state(
-        at, "wd", judge_lang="en", done=True,
-        models=["llama3.1:8b", "qwen2.5:7b"], t0=time.monotonic() - 1.0,
-    )
-    with _hermetic_env(monkeypatch):
-        at.run()
-    assert not at.exception
-    obs = at.session_state["obs"]
-    assert obs["models"] == ["llama3.1:8b", "qwen2.5:7b"]
-    assert obs["purged"] is True
-    assert not at.error and not at.info
-    assert any("models found" in m.value for m in at.markdown)  # ✅ EN progress line
 
 
 def test_arena_rerun_exception_contract():
@@ -3270,37 +2568,9 @@ def test_arena_rerun_exception_contract():
     assert "from streamlit.runtime.scriptrunner_utils.exceptions import RerunException" in src
 
 
-def test_arena_probe_watchdog_timeout_rendering_tr_en(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Flagship rendering check (task 5): watchdog expiry surfaces
-    ``app.probe_timeout_text`` through st.error — TR by default, EN when the
-    sidebar ``judge_lang`` is EN — the same single-source copy the unit tests
-    pin, rendered through the live Arena poll loop."""
-    body = """
-arena_page._probe_local_models_with_feedback("wd", "http://127.0.0.1:9/v1", "Wedged Server", start=False)
-st.session_state["obs"] = {"purged": st.session_state.get("wd_probe") is None}
-"""
-    app = _app_module()
-    with _hermetic_env(monkeypatch):
-        at_tr = _driver_app(tmp_path, body, name="wd_tr")
-        _seed_probe_state(at_tr, "wd", judge_lang="tr", **_wedged_probe())
-        at_tr.run()
-        assert not at_tr.exception
-        expected_tr = app.probe_timeout_text("Wedged Server", lang="tr")
-        assert any(e.value in _emoji_variants(expected_tr) for e in at_tr.error)
-        assert at_tr.session_state["obs"]["purged"] is True
-
-        at_en = _driver_app(tmp_path, body, name="wd_en")
-        _seed_probe_state(at_en, "wd", judge_lang="en", **_wedged_probe())
-        at_en.run()
-        assert not at_en.exception
-        expected_en = app.probe_timeout_text("Wedged Server", lang="en")
-        assert any(e.value in _emoji_variants(expected_en) for e in at_en.error)
-        # No cross-talk: the TR run never renders the EN copy (and vice-versa).
-        assert not any(e.value in _emoji_variants(expected_en) for e in at_tr.error)
-
-
 # --- ScriptRunContext attach (2026-12-23: "missing ScriptRunContext!" console noise) -------------
-# The daemon workers (app's API probe, Arena's bulk judge + local-models probe,
+# The daemon workers (app's API probe, Arena's bulk judge — the local-models
+# probe thread is gone with the 2026-12-24 unified selector refactor — and
 # Eval Lab's Tier-2 job) run OFF the script thread, so Streamlit's framework
 # internals log "Thread '<name>': missing ScriptRunContext!" from them. The
 # shared helper ``_attach_script_run_ctx`` (defined ONCE in app.py, imported by
@@ -3407,13 +2677,14 @@ def test_attach_script_run_ctx_is_shared_by_both_pages():
 
 @pytest.mark.parametrize(
     ("rel_path", "expected_sites"),
-    [("app.py", 2), ("pages/1_Arena.py", 2), ("pages/2_Eval_Lab.py", 1)],
+    [("app.py", 2), ("pages/1_Arena.py", 1), ("pages/2_Eval_Lab.py", 1)],
 )
 def test_every_daemon_thread_start_attaches_script_run_ctx(rel_path: str, expected_sites: int):
     """Static guard: EVERY ``th.start()`` in the three UI entrypoints is
     immediately preceded by ``_attach_script_run_ctx(th)`` — app's API probe +
     the background runtime-update check (cold-start task, 2026-12-23: 2 sites),
-    Arena's bulk judge + local-models probe (2 sites) and Eval Lab's Tier-2 job
+    Arena's bulk judge (1 site — the local-models probe thread is GONE with
+    the 2026-12-24 unified selector refactor) and Eval Lab's Tier-2 job
     (1 site). A new bare ``th.start()`` fails this guard."""
     src = (BASE_DIR / rel_path).read_text(encoding="utf-8")
     starts = re.findall(r"\bth\.start\(\)", src)
@@ -3889,3 +3160,959 @@ def test_tier2_worker_quant_gguf_base_model_readme_merged_for_judge(
     final_cache = mp.load_profile_cache(profile_cache_file)
     assert _SPLIT_SHARD_2 in final_cache and final_cache[_SPLIT_SHARD_2].get("tier") == 2
     assert _QUANT_REPO_2 not in final_cache and _UPSTREAM_REPO_2 not in final_cache
+
+
+# --- Unified local-model selector: Tier-2 local judge + static guards -----------------------
+# The legacy "Local endpoint" mechanism (Ollama / LM Studio / Unsloth / vLLM /
+# custom-URL presets + a typed model name) is GONE from every UI entrypoint —
+# judging embeds the ONE app-wide ``app.model_selector`` widget UNCHANGED: the
+# original, unrestricted three-option selector (``Hugging Face ID / Path`` |
+# ``OpenAI-Compatible API`` | ``Local GGUF (models/)``) — no ``allowed_sources``
+# restriction, no wrapper. Local picks ("hf" / "gguf") run through
+# ``core.runner.LocalRunnerJudgeClient`` (the built-in llama.cpp / Transformers
+# runners); an "api" pick routes to the standard OpenAI-compatible client
+# (``spec["base_url"]`` / ``spec["api_key"]`` / ``spec["value"]``). There is
+# exactly ONE model selector component. The tests below pin the contract.
+
+
+class _Tier2PickerSt:
+    """Fake ``st`` for :func:`_tier2_judge_target`: the source radio always
+    answers ``source`` and records its kwargs (labels + format_func)."""
+
+    def __init__(self, source: str, state: dict | None = None):
+        self.session_state = _FakeSession(state or {})
+        self._source = source
+        self.radio_calls: list[dict] = []
+
+    def radio(self, label, options=None, **kwargs):
+        self.radio_calls.append({"label": label, "options": list(options or []), **kwargs})
+        return self._source
+
+
+def test_tier2_judge_target_local_selector_returns_runner_spec(monkeypatch):
+    """🖥️ Local branch: ``app.model_selector`` is embedded DIRECTLY.
+
+    ``_tier2_judge_target("local")`` calls the ONE app-wide
+    ``app.model_selector(...)`` UNCHANGED — the original, unrestricted
+    three-option selector (no ``allowed_sources`` kwarg, no separate wrapper
+    widget, no OpenAI client from typed URLs/endpoint names) — and returns
+    ``{"client": None, "runner_spec": {"type", "value", "label"},
+    "model", "label"}`` for the worker's ``LocalRunnerJudgeClient``; the
+    source radio labels are the unified ones.
+    """
+    page = _load_page_module()
+    spec = {
+        "type": "gguf", "value": r"C:\models\qwen2.5-14b-instruct-q4_k_m.gguf",
+        "label": "qwen2.5:14b", "source_tag": "models", "size_bytes": 9_000_000_000,
+        "display": "qwen2.5:14b [Local models/]",
+    }
+    seen_calls: list[dict] = []
+    gguf_sentinel = [Path("models/qwen2.5-14b-instruct-q4_k_m.gguf")]
+    monkeypatch.setattr(page, "discover_gguf_models", lambda *a, **k: list(gguf_sentinel))
+
+    def fake_selector(label, key_prefix, gguf_files, **kwargs):
+        seen_calls.append({"label": label, "key_prefix": str(key_prefix),
+                           "gguf_files": list(gguf_files), **kwargs})
+        return dict(spec)
+
+    st_fake = _Tier2PickerSt("local")
+    monkeypatch.setattr(page, "st", st_fake)
+    monkeypatch.setattr(page, "model_selector", fake_selector)
+    out = page._tier2_judge_target("a")
+    assert out is not None
+    assert out["client"] is None  # the worker builds a LocalRunnerJudgeClient instead
+    assert out["runner_spec"] == {
+        "type": "gguf", "value": spec["value"], "label": "qwen2.5:14b",
+    }
+    assert out["model"] == spec["value"]
+    assert "qwen2.5:14b" in out["label"]
+    # ONE selector component: the Tier-2 local branch embeds app.model_selector
+    # itself — the full original three-option widget (Hugging Face ID / Path |
+    # OpenAI-Compatible API | Local GGUF), with NO source restriction.
+    assert len(seen_calls) == 1
+    call = seen_calls[0]
+    assert call["key_prefix"] == "eval2_tier2_local_a"  # the Tier-2 slot key prefix
+    assert call["label"] == "Local model"
+    assert "allowed_sources" not in call  # the ORIGINAL unrestricted signature
+    assert call["gguf_files"] == gguf_sentinel  # forwarded from discover_gguf_models
+    # Radio labels: cloud vs. the unified LOCAL MODEL option (no "Local endpoint").
+    src_radio = st_fake.radio_calls[0]
+    fmt = src_radio["format_func"]
+    assert fmt("cloud") == "☁️ Cloud judge (sidebar)"
+    assert fmt("local") == "🖥️ Local model"
+    assert src_radio["options"] == ["cloud", "local"]
+
+
+def test_tier2_judge_target_local_selector_hf_and_empty(monkeypatch):
+    """HF-cache specs flow through unchanged; an empty/filtered disk returns None.
+
+    The selector itself renders the actionable warnings (empty disk / all
+    hidden) — the picker just degrades to ``None`` (the panel then shows its
+    missing-config caption) instead of inventing endpoint inputs.
+    """
+    page = _load_page_module()
+    st_fake = _Tier2PickerSt("local")
+    monkeypatch.setattr(page, "st", st_fake)
+    monkeypatch.setattr(page, "discover_gguf_models", lambda *a, **k: [])
+    # HF-cache spec -> runner_spec type "hf" with the repo id as value.
+    monkeypatch.setattr(page, "model_selector", lambda label, pfx, gguf_files, **kw: {
+        "type": "hf", "value": "mock-org/mock-chat-model", "label": "mock-org/mock-chat-model",
+    })
+    out = page._tier2_judge_target("a")
+    assert out is not None and out["client"] is None
+    assert out["runner_spec"] == {
+        "type": "hf", "value": "mock-org/mock-chat-model",
+        "label": "mock-org/mock-chat-model",
+    }
+    assert out["model"] == "mock-org/mock-chat-model"
+    # Selector found nothing selectable (empty disk / filter hid everything).
+    monkeypatch.setattr(page, "model_selector", lambda label, pfx, gguf_files, **kw: None)
+    assert page._tier2_judge_target("a") is None
+
+
+def test_tier2_judge_target_selector_api_spec_routes_to_openai_client(monkeypatch):
+    """The unrestricted selector's "OpenAI-Compatible API" pick → standard client.
+
+    ``model_selector`` is embedded with NO source restriction, so the Tier-2
+    local branch can receive an ``{"type": "api", ...}`` spec: it routes to the
+    standard OpenAI-compatible client built from ``spec["base_url"]`` /
+    ``spec["api_key"]`` / ``spec["value"]`` (``client`` set, NO ``runner_spec``
+    — ``LocalRunnerJudgeClient`` is the "hf" / "gguf" route only). A spec
+    without a credential degrades to None ("not configured") — the SDK raises
+    on ``OpenAI(api_key="")``.
+    """
+    page = _load_page_module()
+    seen: dict = {}
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+    monkeypatch.setattr(page, "OpenAI", _FakeOpenAI)
+    st_fake = _Tier2PickerSt("local")
+    monkeypatch.setattr(page, "st", st_fake)
+    monkeypatch.setattr(page, "discover_gguf_models", lambda *a, **k: [])
+    monkeypatch.setattr(page, "model_selector", lambda label, pfx, gguf_files, **kw: {
+        "type": "api", "value": "gpt-4o-mini",
+        "base_url": "https://api.example.com/v1", "api_key": "sk-test",
+        "label": "gpt-4o-mini (Cloud)",
+    })
+    out = page._tier2_judge_target("a")
+    assert out is not None
+    assert out["client"] is not None  # the standard OpenAI-compatible client
+    assert "runner_spec" not in out  # NOT the LocalRunnerJudgeClient route
+    assert out["model"] == "gpt-4o-mini"
+    assert "gpt-4o-mini" in out["label"]
+    assert seen == {
+        "base_url": "https://api.example.com/v1", "api_key": "sk-test",
+        "timeout": 120.0, "max_retries": 1,
+    }
+    # No credential resolved -> "not configured" (None); the client is never built.
+    monkeypatch.setattr(page, "model_selector", lambda label, pfx, gguf_files, **kw: {
+        "type": "api", "value": "gpt-4o-mini",
+        "base_url": "https://api.example.com/v1", "api_key": "",
+        "label": "API Model",
+    })
+    assert page._tier2_judge_target("a") is None
+
+
+class _ArenaPickerSt:
+    """Fake ``st`` for :func:`_render_judge_source_picker`: the Judge source
+    radio always answers ``source``; session_state + caption/warning are no-op
+    stubs (the 🖥️ local branch only needs those)."""
+
+    def __init__(self, source: str):
+        self.session_state = _FakeSession({"judge_lang": "tr"})
+        self._source = source
+
+    def radio(self, label, options=None, **kwargs):
+        return self._source
+
+    def caption(self, *args, **kwargs):
+        pass
+
+    def warning(self, *args, **kwargs):
+        pass
+
+
+def test_arena_judge_source_picker_local_embeds_model_selector(monkeypatch):
+    """Arena's 🖥️ Local branch embeds the ONE ``model_selector`` directly.
+
+    ``_render_judge_source_picker`` (Arena bulk/re-judge panels + Eval Lab's
+    importlib bridge) calls ``app.model_selector(...)`` UNCHANGED — the
+    original, unrestricted three-option selector (no ``allowed_sources`` kwarg,
+    no separate wrapper widget) — and maps its spec onto the bulk-judge
+    contract: ``"api"`` → ``kind="cloud"`` (selector-resolved ``base_url`` /
+    ``api_key`` / model id), ``"hf"`` / ``"gguf"`` → ``local_hf`` /
+    ``local_gguf``.
+    """
+    from core.runner import ANTHROPIC_BASE_URL
+
+    arena = _arena_helper_module()
+    gguf_spec = {"type": "gguf", "value": r"C:\models\qwen.gguf", "label": "qwen.gguf"}
+    seen_calls: list[dict] = []
+
+    def fake_selector(label, key_prefix, gguf_files, **kwargs):
+        seen_calls.append({"label": label, "key_prefix": str(key_prefix), **kwargs})
+        return dict(gguf_spec)
+
+    monkeypatch.setattr(arena, "st", _ArenaPickerSt("local"))
+    monkeypatch.setattr(arena, "discover_gguf_models", lambda *a, **k: [])
+    monkeypatch.setattr(arena, "model_selector", fake_selector)
+    out = arena._render_judge_source_picker("tst")
+    # ONE selector component, embedded UNCHANGED — no source restriction.
+    assert len(seen_calls) == 1
+    assert "allowed_sources" not in seen_calls[0]
+    assert seen_calls[0]["key_prefix"] == "tst_judge_local"
+    assert seen_calls[0]["label"] == "Local model"
+    # GGUF spec -> local_gguf judge (llama.cpp path), ready to run.
+    assert out["kind"] == "local_gguf"
+    assert out["gguf"] == gguf_spec["value"]
+    assert out["ok"] is True
+    # HF-cache spec -> local_hf judge (transformers path).
+    monkeypatch.setattr(arena, "model_selector", lambda label, pfx, gguf_files, **kw: {
+        "type": "hf", "value": "mock-org/mock-chat-model",
+        "label": "mock-org/mock-chat-model",
+    })
+    out2 = arena._render_judge_source_picker("tst")
+    assert out2["kind"] == "local_hf"
+    assert out2["hf_model"] == "mock-org/mock-chat-model"
+    assert out2["ok"] is True
+    # Nothing selectable (empty disk / filter hid everything) -> not ok.
+    monkeypatch.setattr(arena, "model_selector", lambda label, pfx, gguf_files, **kw: None)
+    assert arena._render_judge_source_picker("tst")["ok"] is False
+    # "OpenAI-Compatible API" spec -> kind="cloud" carrying the
+    # selector-resolved base_url / api_key / model id (the standard
+    # OpenAI-compatible client route).
+    monkeypatch.setattr(arena, "model_selector", lambda label, pfx, gguf_files, **kw: {
+        "type": "api", "value": "gpt-4o-mini",
+        "base_url": "https://api.openai.com/v1", "api_key": "sk-test",
+        "label": "gpt-4o-mini (OpenAI Cloud)",
+    })
+    out3 = arena._render_judge_source_picker("tst")
+    assert out3["kind"] == "cloud"
+    assert out3["base_url"] == "https://api.openai.com/v1"
+    assert out3["api_key"] == "sk-test"
+    assert out3["local_model"] == "gpt-4o-mini"
+    assert out3["cloud_provider"] == "openai"
+    assert out3["ok"] is True
+    # Anthropic-family base_url -> the anthropic provider branch.
+    monkeypatch.setattr(arena, "model_selector", lambda label, pfx, gguf_files, **kw: {
+        "type": "api", "value": "claude-sonnet-4-5",
+        "base_url": ANTHROPIC_BASE_URL, "api_key": "sk-ant-test",
+        "label": "claude-sonnet-4-5 (Anthropic)",
+    })
+    out4 = arena._render_judge_source_picker("tst")
+    assert out4["kind"] == "cloud"
+    assert out4["cloud_provider"] == "anthropic"
+    assert out4["base_url"] == ANTHROPIC_BASE_URL
+    assert out4["local_model"] == "claude-sonnet-4-5"
+    assert out4["api_key"] == "sk-ant-test"
+    assert out4["ok"] is True
+    # API spec WITHOUT a credential -> not ok (the selector already warned).
+    monkeypatch.setattr(arena, "model_selector", lambda label, pfx, gguf_files, **kw: {
+        "type": "api", "value": "gpt-4o-mini",
+        "base_url": "https://api.openai.com/v1", "api_key": "",
+    })
+    assert arena._render_judge_source_picker("tst")["ok"] is False
+
+
+# --- Local bridge routing (2026-12-24 restore) ---------------------------------------------
+# The "OpenAI-Compatible API" source reaches LOCAL models through the restored
+# Ollama / LM Studio / Unsloth / Custom bridges — an api spec with an EMPTY
+# credential must NEVER reach OpenAI(...) raw (the SDK raises
+# ``OpenAIError: Missing credentials...`` on ``api_key=""``): local bridge
+# endpoints default to the "not-needed" placeholder
+# (``core.runner.resolve_bridge_api_key``), while cloud / generic endpoints
+# stay "not configured" (the pinned cases above).
+_LOCAL_BRIDGE_ENV_KEYS = ("OLLAMA_API_KEY", "LM_STUDIO_API_KEY", "UNSLOTH_API_KEY",
+                          "UNSLOTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+
+
+def test_tier2_judge_target_local_bridge_api_spec_defaults_empty_key(monkeypatch):
+    """Tier-2 🖥️ Local: an Ollama / Custom-bridge api spec with an EMPTY key
+    routes to the standard client with the "not-needed" placeholder + a
+    "local endpoint" label — ``OpenAI(...)`` never raises on an empty local
+    key, and the placeholder is a LOCAL-bridge default (cloud hosts keep ""
+    and stay "not configured", pinned by the test above)."""
+    for k in _LOCAL_BRIDGE_ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    page = _load_page_module()
+    seen: dict = {}
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+    monkeypatch.setattr(page, "OpenAI", _FakeOpenAI)
+    monkeypatch.setattr(page, "st", _Tier2PickerSt("local"))
+    monkeypatch.setattr(page, "discover_gguf_models", lambda *a, **k: [])
+    monkeypatch.setattr(page, "model_selector", lambda label, pfx, gguf_files, **kw: {
+        "type": "api", "value": "qwen3:8b",
+        "base_url": "http://localhost:11434/v1", "api_key": "",
+        "label": "qwen3:8b (Ollama)",
+    })
+    out = page._tier2_judge_target("a")
+    assert out is not None
+    assert "runner_spec" not in out  # the OpenAI-compatible client route
+    assert seen == {
+        "base_url": "http://localhost:11434/v1", "api_key": "not-needed",
+        "timeout": 120.0, "max_retries": 1,
+    }
+    assert out["model"] == "qwen3:8b"
+    assert out["label"].startswith("local endpoint ") and "qwen3:8b" in out["label"]
+    # A Custom loopback URL (family-less) is a local bridge TOO.
+    monkeypatch.setattr(page, "model_selector", lambda label, pfx, gguf_files, **kw: {
+        "type": "api", "value": "my-model",
+        "base_url": "http://127.0.0.1:8080/v1", "api_key": "",
+    })
+    seen.clear()
+    out2 = page._tier2_judge_target("a")
+    assert out2 is not None
+    assert seen["api_key"] == "not-needed" and seen["base_url"] == "http://127.0.0.1:8080/v1"
+    assert out2["label"].startswith("local endpoint ")
+
+
+def test_arena_judge_picker_local_bridge_api_spec_defaults_empty_key(monkeypatch):
+    """Arena's shared picker (bulk / re-judge + Eval Lab's importlib bridge):
+    a local bridge api spec with an EMPTY key comes back ready-to-run —
+    kind="cloud" carrying the endpoint + the "not-needed" placeholder, the
+    OpenAI-compatible client route ``_judge_entry`` uses."""
+    for k in _LOCAL_BRIDGE_ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    arena = _arena_helper_module()
+    monkeypatch.setattr(arena, "st", _ArenaPickerSt("local"))
+    monkeypatch.setattr(arena, "discover_gguf_models", lambda *a, **k: [])
+    monkeypatch.setattr(arena, "model_selector", lambda label, pfx, gguf_files, **kw: {
+        "type": "api", "value": "qwen3:8b",
+        "base_url": "http://localhost:11434/v1", "api_key": "",
+        "label": "qwen3:8b (Ollama)",
+    })
+    out = arena._render_judge_source_picker("tst")
+    assert out["ok"] is True
+    assert out["kind"] == "cloud"
+    assert out["base_url"] == "http://localhost:11434/v1"
+    assert out["local_model"] == "qwen3:8b"
+    assert out["api_key"] == "not-needed"
+    assert out["cloud_provider"] == "openai"
+
+
+def test_judge_config_from_picker_routes_local_bridge_to_endpoint_source(monkeypatch):
+    """Eval Lab's judge panel: a local bridge api pick maps onto the ENDPOINT
+    judge source (core.eval_judge's endpoint loop targets ``cfg.base_url`` —
+    the cloud loop's client would ignore it and hit api.openai.com with the
+    placeholder), while an OpenAI-cloud pick keeps the cloud source."""
+    page = _load_page_module()
+
+    class _S:
+        session_state = _FakeSession({"judge_lang": "tr"})
+
+    monkeypatch.setattr(page, "st", _S())
+    cfg = page._judge_config_from_picker({
+        "kind": "cloud", "base_url": "http://localhost:11434/v1",
+        "local_model": "qwen3:8b", "api_key": "not-needed",
+        "cloud_provider": "openai", "ok": True,
+    })
+    assert cfg is not None
+    assert cfg.source == "local"  # ej.JUDGE_SOURCE_LOCAL — the endpoint loop
+    assert cfg.base_url == "http://localhost:11434/v1"
+    assert cfg.model == "qwen3:8b"
+    cfg2 = page._judge_config_from_picker({
+        "kind": "cloud", "base_url": "https://api.openai.com/v1",
+        "local_model": "gpt-4o-mini", "api_key": "sk-test",
+        "cloud_provider": "openai", "ok": True,
+    })
+    assert cfg2 is not None
+    assert cfg2.source == "cloud"
+    assert cfg2.base_url == "https://api.openai.com/v1"
+    assert cfg2.model == "gpt-4o-mini" and cfg2.api_key == "sk-test"
+
+
+def test_tier2_local_max_tokens_constant():
+    """The worker's local-judge output budget is the pinned 3000-token default."""
+    page = _load_page_module()
+    assert page.TIER2_LOCAL_MAX_TOKENS == 3000
+
+
+def test_tier2_worker_local_runner_judge_client_end_to_end(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """End-to-end worker test with a MOCKED ``LocalRunnerJudgeClient``.
+
+    A ``runner_spec`` ctx (what ``_tier2_judge_target`` + ``_start_tier2_job``
+    produce for the 🖥️ Local model judge) makes the worker construct the
+    runner-backed client INSIDE the try block with the pinned kwargs
+    (server_bin, hf_token, should_stop, ``max_tokens=TIER2_LOCAL_MAX_TOKENS``),
+    route the judge call through it and ALWAYS ``close()`` it in the finally.
+    """
+    page = _load_page_module()
+    init_calls: list[dict] = []
+    closed: list[int] = []
+    judge_clients: list = []
+
+    class FakeLocalClient:
+        def __init__(self, spec, **kwargs):
+            init_calls.append({"spec": dict(spec), **kwargs})
+            self.closed = 0
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=lambda **kw: SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))]
+                ))
+            )
+
+        def close(self):
+            self.closed += 1
+            closed.append(self.closed)
+
+    instance_holder: list = []
+
+    def fake_factory(spec, **kwargs):
+        inst = FakeLocalClient(spec, **kwargs)
+        instance_holder.append(inst)
+        return inst
+
+    monkeypatch.setattr(page, "LocalRunnerJudgeClient", fake_factory)
+
+    def fake_analyze(model_id, readme_text, **kw):
+        judge_clients.append(kw.get("client"))
+        return {"model_id": model_id, "tier": 2, "llm_analysis": {"summary": "x"}}
+
+    monkeypatch.setattr(mp, "analyze_and_cache", fake_analyze)
+    monkeypatch.setattr(mp, "fetch_readme_text", lambda *a, **k: "# README body")
+    model_id = "uni/model-local-judge"
+    spec = {"type": "gguf", "value": r"C:\models\qwen2.5-14b-instruct-q4_k_m.gguf",
+            "label": "qwen2.5:14b"}
+    stop_event = threading.Event()
+    state: dict = {"active": True, "stop_event": stop_event,
+                   "status": "", "progress": 0.0, "done_n": 0}
+    ctx = {
+        "targets": [{"model_id": model_id, "label": "qwen2.5:14b"}],
+        "lang": "tr",
+        "client": None,               # 🖥️ local: no cloud client from the picker
+        "runner_spec": spec,
+        "server_bin": str(BASE_DIR / "tools" / "llama-server.exe"),
+        "model_name": spec["value"],
+        "hf_token": None,
+    }
+    page._tier2_worker(state, ctx)
+
+    # (1) The client was built ONCE from the captured spec with the pinned kwargs.
+    assert len(init_calls) == 1
+    call = init_calls[0]
+    assert call["spec"] == spec
+    assert call["server_bin"] == ctx["server_bin"]
+    assert call["max_tokens"] == page.TIER2_LOCAL_MAX_TOKENS == 3000
+    assert callable(call["should_stop"])
+    assert "hf_token" in call  # forwarded (empty string default) from ctx
+    # (2) The judge call actually went THROUGH the runner-backed client.
+    assert judge_clients and judge_clients[0] is instance_holder[0]
+    # (3) Completed + persisted; close() ran in the finally (guarded no-op).
+    assert state["done"] and state["done_n"] == 1 and state["status_final"] == "completed"
+    assert not state.get("error") and not state.get("cancelled")
+    assert closed == [1]
+    assert model_id in mp.load_profile_cache(profile_cache_file)
+
+
+def test_tier2_worker_cloud_ctx_never_builds_local_client(
+    profile_cache_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Complement: a cloud ctx (no ``runner_spec``) must NOT construct a
+    ``LocalRunnerJudgeClient`` — the picker's client flows through untouched."""
+    page = _load_page_module()
+
+    def _boom(spec, **kwargs):
+        raise AssertionError("LocalRunnerJudgeClient built without a runner_spec")
+
+    monkeypatch.setattr(page, "LocalRunnerJudgeClient", _boom)
+    cloud_client = object()
+
+    def fake_analyze(model_id, readme_text, **kw):
+        assert kw.get("client") is cloud_client
+        return {"model_id": model_id, "tier": 2, "llm_analysis": {"summary": "x"}}
+
+    monkeypatch.setattr(mp, "analyze_and_cache", fake_analyze)
+    monkeypatch.setattr(mp, "fetch_readme_text", lambda *a, **k: "# README body")
+    state: dict = {"active": True, "stop_event": threading.Event(),
+                   "status": "", "progress": 0.0, "done_n": 0}
+    ctx = {"targets": [{"model_id": "uni/model-cloud-judge"}], "lang": "tr",
+           "client": cloud_client, "model_name": "smoke-judge", "hf_token": None}
+    page._tier2_worker(state, ctx)
+    assert state["done"] and state["done_n"] == 1 and state["status_final"] == "completed"
+
+
+# --- Static guards: no manual local-endpoint inputs anywhere in the UI ------------------
+# The legacy "Local endpoint" mechanism (the separate "Local server" preset
+# selectbox + "Model name" / "Base URL" text inputs + the sidebar "API Server &
+# Custom Endpoints" expander) stays REMOVED from every UI entrypoint: local
+# models are picked ONLY through the ONE shared selector component
+# (``app.model_selector``). The 2026-12-24 local-bridge RESTORE brought the
+# Ollama / LM Studio / Unsloth / Custom URL presets BACK INSIDE
+# ``model_selector``'s "OpenAI-Compatible API" branch, which legitimately reads
+# the ``api_*`` preset-URL session keys through ``st.session_state.get(...)``
+# (with the inline bridge defaults) — so the session-key pattern is scoped to
+# the two PAGE files (which must never touch those keys); the manual-widget
+# patterns stay global (the expander / judge-picker inputs may NOT reappear
+# anywhere).
+_MANUAL_LOCAL_INPUT_PATTERNS = (
+    re.compile(r"""st\.text_input\(\s*["']Ollama"""),
+    re.compile(r"""st\.text_input\(\s*["']LM Studio"""),
+    re.compile(r"""st\.selectbox\(\s*["']Local server"""),
+    re.compile(r"""st\.text_input\(\s*["']Model name"""),
+    re.compile(r"""st\.text_input\(\s*["']Base URL"""),
+)
+# Legacy local-endpoint session keys — FORBIDDEN in the page files only (their
+# judge pickers embed app.model_selector; app.py's selector api branch is the
+# ONE legitimate consumer of the preset URLs / Custom API Key / auto-start cmd).
+_LEGACY_API_SESSION_KEY_PATTERN = re.compile(
+    r"""st\.session_state(?:\.get\()?\[?["']api_(?:ollama|lmstudio|unsloth|custom)_"""
+)
+
+
+@pytest.mark.parametrize("rel_path", ["app.py", "pages/1_Arena.py", "pages/2_Eval_Lab.py"])
+def test_no_manual_local_endpoint_inputs_in_ui_entrypoints(rel_path: str):
+    src = (BASE_DIR / rel_path).read_text(encoding="utf-8")
+    for pat in _MANUAL_LOCAL_INPUT_PATTERNS:
+        m = pat.search(src)
+        assert m is None, (
+            f"{rel_path}: manual local-endpoint input re-introduced "
+            f"({pat.pattern!r} at offset {m.start if m else -1}) — local models "
+            "must go through app.model_selector only."
+        )
+    if rel_path != "app.py":
+        m = _LEGACY_API_SESSION_KEY_PATTERN.search(src)
+        assert m is None, (
+            f"{rel_path}: legacy api_* local-endpoint session key touched "
+            f"({_LEGACY_API_SESSION_KEY_PATTERN.pattern!r} at offset "
+            f"{m.start if m else -1}) — the judge pickers must embed "
+            "app.model_selector instead (app.py's selector api branch is the "
+            "ONE legitimate consumer of the restored local-bridge presets)."
+        )
+
+
+# --- Static guards: ONE model selector component, embedded DIRECTLY & UNRESTRICTED ---------
+# The separate local-selector wrapper is GONE and ``app.model_selector`` is the
+# ONLY model selector component in the codebase: every pick (Model A / Model B,
+# Tier-2 judge, Arena judge, fallback picker) embeds it directly with NO
+# ``allowed_sources`` restriction — the original, canonical three-option widget
+# (``Hugging Face ID / Path`` | ``OpenAI-Compatible API`` | ``Local GGUF
+# (models/)``). These guards fail if the wrapper ever returns, a call site
+# re-introduces a source filter, or ``model_selector`` grows one again.
+# Matches a REAL ``model_selector("label", ...)`` call: the first argument must
+# be a quoted label (docstring / comment mentions like ``model_selector(...)``
+# never match), and the argument list may contain ONE level of nested
+# parentheses (the embedded ``discover_gguf_models(BASE_DIR / "models")``
+# discovery call).
+_DIRECT_SELECTOR_CALL = re.compile(
+    r"model_selector\(\s*[\"'][^\"']+[\"'](?:[^)(]|\([^)(]*\))*?\)",
+    re.DOTALL,
+)
+# ANY ``allowed_sources=...`` parameter / kwarg — the restriction is GONE for
+# good (prose mentions like "no allowed_sources" never match).
+_ALLOWED_SOURCES_KWARG = re.compile(r"allowed_sources\s*=")
+
+
+def _function_block(src: str, func_name: str) -> str:
+    """Concatenated source of every top-level ``def func_name(...)`` block."""
+    blocks = []
+    for m in re.finditer(rf"^def {re.escape(func_name)}\(", src, re.MULTILINE):
+        start = m.start()
+        nxt = src.find("\ndef ", start + 1)
+        blocks.append(src[start:] if nxt == -1 else src[start:nxt])
+    assert blocks, f"no top-level def {func_name} found"
+    return "\n".join(blocks)
+
+
+@pytest.mark.parametrize("rel_path", ["app.py", "pages/1_Arena.py", "pages/2_Eval_Lab.py"])
+def test_no_allowed_sources_restriction_anywhere(rel_path: str):
+    """The ``allowed_sources`` parameter / filtering kwarg is GONE everywhere.
+
+    ``model_selector`` is the original, canonical 3-option component
+    (``Hugging Face ID / Path`` | ``OpenAI-Compatible API`` | ``Local GGUF
+    (models/)``) with ZERO restrictions — neither its definition nor ANY call
+    site in the UI entrypoints may mention ``allowed_sources=`` again.
+    """
+    src = (BASE_DIR / rel_path).read_text(encoding="utf-8")
+    m = _ALLOWED_SOURCES_KWARG.search(src)
+    assert m is None, (
+        f"{rel_path}: the allowed_sources restriction re-appeared (at offset "
+        f"{m.start if m else -1}) — model_selector must stay the original, "
+        "unrestricted 3-option selector."
+    )
+
+
+@pytest.mark.parametrize("rel_path", ["app.py", "pages/1_Arena.py", "pages/2_Eval_Lab.py"])
+def test_render_local_model_selector_no_longer_exists(rel_path: str):
+    """The separate wrapper widget is gone — ONE model selector component only."""
+    src = (BASE_DIR / rel_path).read_text(encoding="utf-8")
+    assert "render_local_model_selector" not in src, (
+        f"{rel_path}: the separate render_local_model_selector wrapper must not "
+        "exist — app.model_selector (the original, unrestricted 3-option "
+        "widget) is the ONE model selector component."
+    )
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "func_name"),
+    [
+        ("pages/2_Eval_Lab.py", "_tier2_judge_target"),
+        ("pages/2_Eval_Lab.py", "_fallback_judge_source_picker"),
+        ("pages/1_Arena.py", "_render_judge_source_picker"),
+    ],
+)
+def test_local_judge_branches_call_model_selector_directly(
+    rel_path: str, func_name: str
+):
+    """The local-judge branches call ``model_selector(...)`` DIRECTLY — the
+    original, unrestricted 3-option selector (no ``allowed_sources`` kwarg, no
+    separate wrapper widget between them and app.py's selector)."""
+    src = (BASE_DIR / rel_path).read_text(encoding="utf-8")
+    block = _function_block(src, func_name)
+    assert "model_selector(" in block, rel_path
+    assert _ALLOWED_SOURCES_KWARG.search(block) is None, (
+        f"{rel_path}::{func_name} must NOT pass allowed_sources — model_selector "
+        "is the original 3-option selector with zero restrictions."
+    )
+    m = _DIRECT_SELECTOR_CALL.search(block)
+    assert m is not None, (
+        f"{rel_path}::{func_name} must embed app.model_selector directly — the "
+        "original 3-option selector (Hugging Face ID / Path | OpenAI-Compatible "
+        "API | Local GGUF) with no source restriction."
+    )
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "min_embeds"),
+    [("pages/1_Arena.py", 2), ("pages/2_Eval_Lab.py", 2)],
+)
+def test_pages_embed_the_shared_selector_for_every_local_pick(rel_path: str, min_embeds: int):
+    """EVERY model / judge pick on both pages goes THROUGH the ONE
+    app.model_selector UNRESTRICTED: Arena (bulk/re-judge picker + inline
+    judge) and Eval Lab (Tier-2 + fallback picker) embed the original
+    three-option widget directly; NO call anywhere passes ``allowed_sources``
+    (Model A / Model B included — they always did)."""
+    src = (BASE_DIR / rel_path).read_text(encoding="utf-8")
+    assert "model_selector(" in src, rel_path
+    calls = _DIRECT_SELECTOR_CALL.findall(src)
+    assert len(calls) >= min_embeds, rel_path
+    # Every single call renders the full original 3-option selector: no call
+    # site may restrict the sources (Model A / B or judge pickers alike).
+    for call in calls:
+        assert "allowed_sources" not in call, (
+            f"{rel_path}: every model_selector(...) call must stay on the "
+            "original, unrestricted 3-option selector (no allowed_sources kwarg)."
+        )
+
+
+# --- Unified Tier-1 local-source Hub enrichment (2026-12-24) ---------------------------------------
+# The Tier-1 Hub enrichment used to be gated on a ``.gguf`` SUFFIX alone, so a
+# model picked from an OpenAI-compatible LOCAL bridge -- Ollama (:11434), LM
+# Studio (:1234), Unsloth / vLLM (:8888) or a Custom loopback / ``.local`` URL --
+# was profiled with ``allow_network=False``: no repo, no ``README.md``, no tags,
+# i.e. "General Chat -- Confidence 0% / Evidence sources: 1" on the card even
+# though the very same model ships a rich card on huggingface.co.
+#
+# ``_is_local_source_spec`` now classifies EVERY local source, ``_profile_spec``
+# passes ``allow_network=True`` for all of them (cloud endpoints stay untouched)
+# and ``core.model_profiler.normalize_local_model_query`` turns the local id
+# shapes into canonical Hub candidates.
+#
+# The real ``mp.resolve_hf_repo_for_gguf`` is captured here at IMPORT time --
+# before the module-scoped ``_offline_hf_repo_discovery`` autouse fixture swaps
+# it for a ``None`` stub -- so the ONE end-to-end test can restore it and still
+# stay hermetic (only the module's inner transports are stubbed there).
+_REAL_RESOLVE_HF_REPO = mp.resolve_hf_repo_for_gguf
+
+# The four LOCAL OpenAI-compatible bridges exactly as ``app.model_selector``
+# builds them: {"type": "api", "value": <model id>, "base_url": ..., "label": "<id> (<preset>)"}.
+_OLLAMA_SPEC = {"type": "api", "value": "qwen3:8b", "base_url": "http://localhost:11434/v1",
+                "api_key": "not-needed", "label": "qwen3:8b (Ollama)"}
+_LM_STUDIO_SPEC = {
+    "type": "api", "value": "lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M",
+    "base_url": "http://localhost:1234/v1", "api_key": "not-needed",
+    "label": "lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M (LM Studio)",
+}
+_VLLM_SPEC = {"type": "api", "value": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_XL",
+              "base_url": "http://127.0.0.1:8888/v1", "api_key": "not-needed",
+              "label": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_XL (Unsloth / vLLM)"}
+# Custom URL on a family-less LOOPBACK / ``.local`` host -- still a local bridge.
+_CUSTOM_URL_SPEC = {"type": "api", "value": "mistralai/Mistral-7B-Instruct-v0.3:latest",
+                    "base_url": "http://dev-box.local:8080/v1", "api_key": "not-needed",
+                    "label": "mistralai/Mistral-7B-Instruct-v0.3:latest (Custom URL)"}
+
+# CLOUD presets: never local, never enriched through a credential-less Hub call.
+_OPENAI_CLOUD_SPEC = {"type": "api", "value": "gpt-4o-mini",
+                      "base_url": "https://api.openai.com/v1", "api_key": "sk-test",
+                      "label": "gpt-4o-mini (OpenAI Cloud)"}
+_ANTHROPIC_SPEC = {"type": "api", "value": "claude-sonnet-4-5",
+                   "base_url": "https://api.anthropic.com/v1", "api_key": "sk-ant-test",
+                   "label": "claude-sonnet-4-5 (Anthropic (Claude))"}
+_THIRD_PARTY_SPEC = {"type": "api", "value": "some-model",
+                     "base_url": "https://gateway.example.com/v1", "api_key": "k",
+                     "label": "some-model"}
+
+_LOCAL_BRIDGE_SPECS = [
+    pytest.param(_OLLAMA_SPEC, id="ollama"),
+    pytest.param(_LM_STUDIO_SPEC, id="lm-studio"),
+    pytest.param(_VLLM_SPEC, id="unsloth-vllm"),
+    pytest.param(_CUSTOM_URL_SPEC, id="custom-local-url"),
+]
+_CLOUD_API_SPECS = [
+    pytest.param(_OPENAI_CLOUD_SPEC, id="openai-cloud"),
+    pytest.param(_ANTHROPIC_SPEC, id="anthropic"),
+    pytest.param(_THIRD_PARTY_SPEC, id="third-party"),
+]
+
+
+@pytest.mark.parametrize("spec", _LOCAL_BRIDGE_SPECS)
+def test_is_local_source_spec_accepts_every_local_bridge(spec: dict):
+    """Ollama / LM Studio / Unsloth-vLLM / Custom local URL are ALL local sources."""
+    page = _load_page_module()
+    assert page._is_local_source_spec(spec) is True
+
+
+def test_is_local_source_spec_accepts_local_gguf_hf_paths_and_cache_picks():
+    """Local GGUF, a typed local path and an HF-cache display string are local too."""
+    page = _load_page_module()
+    assert page._is_local_source_spec({"type": "gguf", "value": _GGUF_B}) is True
+    assert page._is_local_source_spec({"type": "hf", "value": r"C:\models\KTS-Q8_0.gguf"}) is True
+    assert page._is_local_source_spec({
+        "type": "hf",
+        "value": f"[HF Cache] {_HUB_REPO_OF_GGUF} / KTS-Bilge-9B-Sohbet-Q8_0.gguf (9.6 GB)",
+    }) is True
+    # A registry-tagged id is LOCAL even when it looks namespaced ("org/model:tag").
+    assert page._is_local_source_spec(
+        {"type": "hf", "value": "SparkLLM/Spark-X2.6-4B:latest"}
+    ) is True
+
+
+@pytest.mark.parametrize("spec", [
+    pytest.param({"type": "hf", "value": "Qwen/Qwen2.5-Coder-7B-Instruct"}, id="clean-repo-id"),
+    pytest.param({"type": "hf", "value": "openai/gpt-oss-20b"}, id="repo-id-no-tag"),
+    pytest.param(_OPENAI_CLOUD_SPEC, id="openai-cloud"),
+])
+def test_is_local_source_spec_rejects_repo_ids_and_cloud_endpoints(spec):
+    """A clean ``org/model`` id is repo-native; a CLOUD endpoint is never local."""
+    page = _load_page_module()
+    assert page._is_local_source_spec(spec) is False
+
+
+@pytest.mark.parametrize("spec", [
+    pytest.param(None, id="none"),
+    pytest.param({}, id="empty"),
+    pytest.param({"type": "api", "value": "", "base_url": "http://localhost:11434/v1"}, id="no-value"),
+    pytest.param({"type": "api", "value": "qwen3:8b"}, id="no-base-url"),
+    pytest.param({"type": "weird", "value": "x"}, id="unknown-type"),
+    pytest.param("not-a-dict", id="junk"),
+])
+def test_is_local_source_spec_degrades_on_junk(spec):
+    """Missing type/value/base_url or a non-dict spec -> False (never raises)."""
+    page = _load_page_module()
+    assert page._is_local_source_spec(spec) is False
+
+
+@pytest.mark.parametrize("spec", _LOCAL_BRIDGE_SPECS)
+def test_profile_spec_enables_hub_enrichment_for_every_local_bridge(
+    monkeypatch: pytest.MonkeyPatch, profile_cache_file: Path, spec: dict
+):
+    """THE fix: every local bridge is profiled with ``allow_network=True`` + the token."""
+    page = _load_page_module()
+    calls = _spy_profile_model(monkeypatch)
+    monkeypatch.setattr(page, "st", _FakeSt({"hf_token": "tok-123"}))
+    profile, model_id = page._profile_spec(spec)
+    assert model_id == str(spec["value"])  # the endpoint model id IS the cache key
+    assert calls == [(model_id, (), {"gguf_path": None, "allow_network": True,
+                                     "hf_token": "tok-123"})]
+    assert profile == {"model_id": model_id, "specialty": "turkish"}
+
+
+@pytest.mark.parametrize("spec", _CLOUD_API_SPECS)
+def test_profile_spec_keeps_cloud_api_endpoints_offline(
+    monkeypatch: pytest.MonkeyPatch, profile_cache_file: Path, spec: dict
+):
+    """``api.openai.com`` / ``api.anthropic.com`` / any third-party host stay OFFLINE."""
+    page = _load_page_module()
+    calls = _spy_profile_model(monkeypatch)
+    monkeypatch.setattr(page, "st", _FakeSt({"hf_token": "tok-123"}))
+    page._profile_spec(spec)
+    assert calls == [(str(spec["value"]), (), {"gguf_path": None, "allow_network": False,
+                                                "hf_token": "tok-123"})]
+
+
+# --- End-to-end: a LOCAL BRIDGE model reaches its upstream Hub card (2026-12-24) -------------------
+# The whole chain, hermetically: ``_profile_spec`` -> ``mp.profile_model`` ->
+# ``normalize_local_model_query`` -> the downloads-sorted Hub search -> the quant
+# repo -> its ``base_model`` pointer -> the UPSTREAM card merged into the evidence.
+# Only the module's INNER transports are stubbed (``_hf_api_json`` + the two
+# un-memoized fetch legs), so the real resolver, the real metadata/README
+# wrappers and their session caches all run for real.
+
+_E2E_UPSTREAM_REPO = "Qwen/Qwen3-8B"  # the upstream card every fake quant repo points at
+# (stem substring, the quant repo the fake Hub serves for it) — one entry per bridge.
+_E2E_QUANT_REPOS = (
+    ("qwen3-8b", "unsloth/Qwen3-8B-GGUF"),
+    ("meta-llama-3.1-8b-instruct", "lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF"),
+    ("qwen4-35b-a3b", "unsloth/Qwen4-35B-A3B-GGUF"),
+    ("mistral-7b-instruct", "mistralai/Mistral-7B-Instruct-v0.3-GGUF"),
+)
+_E2E_QUANT_README = (
+    "# Quant repo\n\nQuantized with llama.cpp. Run it with Ollama:\n\n"
+    "    ollama run qwen3:8b\n"
+)
+_E2E_UPSTREAM_README = (
+    "# Qwen3-8B\n\nAn instruction-tuned model with strong coding and math reasoning.\n"
+    "Benchmarks: HumanEval 88, MBPP 74, GSM8K 95, MATH 80.\n"
+)
+
+
+def _e2e_repo_for_query(token: str) -> str:
+    """The quant repo the fake Hub serves for one Hub call (stem-keyed, TOTAL).
+
+    Accepts BOTH Hub call shapes the resolver can make, so the helper never has to
+    be told which one it is looking at:
+
+    * a **search query** (``qwen3-8b-GGUF``, ``Meta-Llama-3.1-8B-Instruct``); or
+    * a **direct-lookup repo id** (``unsloth/Qwen4-35B-A3B-GGUF``) — a namespaced
+      bridge id probes ``GET /api/models/<org>/<repo>`` FIRST, and that call
+      carries no ``search`` param at all.
+
+    The mapping is keyed on the stem substring, so a namespaced id maps through its
+    own tail. An EMPTY token (a direct-lookup call, which the caller records
+    separately) yields ``""`` — never the misleading ``"unsloth/"`` prefix.
+    """
+    q = str(token or "").strip().lower()
+    if not q:
+        return ""
+    for stem, repo in _E2E_QUANT_REPOS:
+        if stem in q:
+            return repo
+    return f"unsloth/{str(token).strip()}"
+
+
+def _stub_e2e_hub(monkeypatch: pytest.MonkeyPatch) -> dict[str, list]:
+    """Route the inner Hub transports to recorders; returns the call log.
+
+    The fake search serves a quant repo whose id CARRIES the queried stem (so the
+    real match ladder accepts it over the popular decoy), and every such repo
+    declares ``base_model: Qwen/Qwen3-8B`` -- the upstream card whose README must
+    reach the evidence.
+    """
+    # Session-cache ISOLATION: the three Hub lookup caches live for the whole
+    # process, so an EARLIER e2e case (Ollama) that already memoized the upstream
+    # ``Qwen/Qwen3-8B`` metadata + README would hand them back WITHOUT touching the
+    # stubs below -- and every case would silently assert a different call log.
+    # Emptying them first makes each parametrized case fully independent.
+    mp.clear_hub_lookup_caches()
+    calls: dict[str, list] = {"direct": [], "search": [], "meta": [], "readme": []}
+    monkeypatch.setattr(mp, "resolve_hf_repo_for_gguf", _REAL_RESOLVE_HF_REPO)  # undo the autouse stub
+    monkeypatch.setattr(mp, "_repo_id_from_gguf_header", lambda path: "")
+    monkeypatch.setattr(mp, "_hf_snapshot_dir", lambda repo_id: None)
+
+    def fake_api(url, *, params=None, hf_token=None, timeout=None):
+        """Two Hub endpoints, recorded SEPARATELY so neither pollutes the other's log.
+
+        * ``GET /api/models`` + ``search=`` -> the scored search ladder's hits;
+        * ``GET /api/models/<org>/<repo>`` (no ``search`` param) -> the DIRECT probe
+          of a namespaced bridge id, answered "not found" (``[]``) so all four
+          bridges resolve through the SAME scored search ladder.
+        """
+        query = str((params or {}).get("search") or "")
+        if not query:  # the direct-lookup leg: no search param, repo id in the URL
+            calls["direct"].append(str(url).rsplit("/", 1)[-1])
+            return []
+        calls["search"].append(query)
+        return [
+            {"id": "mirror-of/some-other-model", "downloads": 900_000, "likes": 999,
+             "siblings": [{"rfilename": "README.md"}]},  # popular decoy, ships no gguf
+            {"id": _e2e_repo_for_query(query), "downloads": 5_000, "likes": 40,
+             "siblings": [{"rfilename": "README.md"}, {"rfilename": f"{query}.gguf"}]},
+        ]
+
+    def fake_meta(repo_id, hf_token=None):
+        calls["meta"].append(repo_id)
+        if str(repo_id).endswith("-GGUF"):
+            return {"tags": ["gguf", f"base_model:quantized:{_E2E_UPSTREAM_REPO}"], "language": [],
+                    "pipeline_tag": "text-generation", "base_model": _E2E_UPSTREAM_REPO}
+        if repo_id == _E2E_UPSTREAM_REPO:
+            return {"tags": ["chat"], "language": ["en"], "pipeline_tag": "text-generation"}
+        return None
+
+    def fake_readme(repo_id, hf_token=None):
+        calls["readme"].append(repo_id)
+        if str(repo_id).endswith("-GGUF"):
+            return _E2E_QUANT_README
+        if repo_id == _E2E_UPSTREAM_REPO:
+            return _E2E_UPSTREAM_README
+        return None
+
+    monkeypatch.setattr(mp, "_hf_api_json", fake_api)
+    monkeypatch.setattr(mp, "_fetch_hf_metadata_uncached", fake_meta)
+    monkeypatch.setattr(mp, "_fetch_readme_text_uncached", fake_readme)
+    return calls
+
+
+# (spec, the repo the resolver must land on) — one case per LOCAL bridge. The
+# expected id is declared HERE (never read back out of the call log) so the
+# assertion stays meaningful: the fake only decides what the Hub RETURNS, and this
+# test proves the production ladder picked the right one over the popular decoy.
+_E2E_CASES = [
+    pytest.param(_OLLAMA_SPEC, "unsloth/Qwen3-8B-GGUF", id="ollama"),
+    pytest.param(_LM_STUDIO_SPEC, "lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF",
+                 id="lm-studio"),
+    pytest.param(_VLLM_SPEC, "unsloth/Qwen4-35B-A3B-GGUF", id="unsloth-vllm"),
+    pytest.param(_CUSTOM_URL_SPEC, "mistralai/Mistral-7B-Instruct-v0.3-GGUF",
+                 id="custom-local-url"),
+]
+
+
+@pytest.mark.parametrize(("spec", "expected_repo"), _E2E_CASES)
+def test_profile_spec_local_bridge_scores_the_upstream_card_with_nonzero_confidence(
+    monkeypatch: pytest.MonkeyPatch, profile_cache_file: Path, spec: dict, expected_repo: str
+):
+    """A local-bridge model no longer profiles blind: real repo + upstream card + confidence."""
+    page = _load_page_module()
+    calls = _stub_e2e_hub(monkeypatch)
+    monkeypatch.setattr(page, "st", _FakeSt({"hf_token": "tok-123"}))
+    profile, model_id = page._profile_spec(spec)
+
+    assert profile is not None and model_id == str(spec["value"])
+    # (1) the local id was normalized and the Hub search actually ran (downloads order)
+    assert calls["search"], "no Hub search was issued for the local bridge model"
+    assert all(calls["search"]), "an empty search query leaked into the search log"
+    # (2) the quant repo AND its upstream base_model card were both ingested
+    assert calls["meta"][0] == expected_repo
+    assert _E2E_UPSTREAM_REPO in calls["meta"] and _E2E_UPSTREAM_REPO in calls["readme"]
+    # (3) provenance + a REAL specialty with NON-ZERO confidence (not "General Chat 0%")
+    assert profile["hf_repo"] == expected_repo
+    assert profile["base_model"] == _E2E_UPSTREAM_REPO
+    assert profile["specialty"] in {"math_reasoning", "coding"}
+    assert profile["confidence"] > 0
+    assert len(profile["evidence_sources"]) > 1
+    assert {"hf", "readme"} <= set(profile["evidence_sources"])
+    assert "humaneval" in profile["detected_benchmarks"]
+    # (4) the card is persisted under the LOCAL id (never the discovered repo id)
+    cache = mp.load_profile_cache(profile_cache_file)
+    assert list(cache)[-1] == model_id
+    assert cache[model_id]["hf_repo"] == expected_repo
+
+
+def test_profile_spec_local_bridge_hits_the_hub_once_then_serves_the_fast_path(
+    monkeypatch: pytest.MonkeyPatch, profile_cache_file: Path
+):
+    """Reruns serve ``.cache/model_profiles.json``: ZERO extra Hub traffic per Streamlit rerun."""
+    page = _load_page_module()
+    calls = _stub_e2e_hub(monkeypatch)
+    monkeypatch.setattr(page, "st", _FakeSt({"hf_token": ""}))
+
+    first, model_id = page._profile_spec(_OLLAMA_SPEC)
+    assert first is not None and first["confidence"] > 0
+    assert calls["search"], "the first profile must actually query the Hub"
+    searches_after_first = len(calls["search"])
+
+    # Second run: the card now carries ``hf_repo`` for the CURRENT taxonomy version,
+    # so ``_cached_hub_enriched_profile`` serves it and the Hub is never touched.
+    monkeypatch.setattr(mp, "_hf_api_json", lambda *a, **k: pytest.fail(
+        "an already-enriched local bridge card must be served from the profile cache"))
+    second, model_id_b = page._profile_spec(_OLLAMA_SPEC)
+    assert model_id_b == model_id
+    assert second == first
+    assert len(calls["search"]) == searches_after_first

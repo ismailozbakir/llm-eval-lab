@@ -2282,3 +2282,459 @@ def test_profile_model_quant_gguf_enriches_tier1_from_base_model_upstream(cache_
     cache = mp.load_profile_cache(cache_path)
     assert list(cache) == [_SPLIT_SHARD]
     assert cache[_SPLIT_SHARD]["base_model"] == _UPSTREAM_REPO
+
+
+# --- _match_scores: pure-Python scoring core (2026-12-24 Windows AV fix) --------------------
+
+def test_match_scores_never_imports_polars(monkeypatch):
+    """Windows regression: ``_match_scores`` used to run Polars' Rust
+    ``with_columns`` kernels inside Streamlit's worker thread
+    (``_run_script_thread``, Python 3.12 / Windows) and died with
+    ``Windows fatal exception: access violation`` at
+    ``core/model_profiler.py`` (called from ``profile_model``). The scoring
+    core is pure Python now — block the polars import COMPLETELY and prove it
+    still scores (no native C/Rust code path can run)."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _blocked(name, *args, **kwargs):
+        if name == "polars" or name.startswith("polars."):
+            raise ImportError("polars must never be imported by core.model_profiler")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _blocked)
+    evidence = {
+        "name": "qwen2.5-coder",
+        "readme": "A MATH model with GSM8K reasoning. Coding: PYTHON.",
+    }
+    rows = [
+        {"group": "math", "pattern": "gsm8k", "weight": 2.0, "field": "all"},
+        {"group": "math", "pattern": "reasoning", "weight": 1.5, "field": "readme"},
+        {"group": "coding", "pattern": "python", "weight": 1.0, "field": "readme"},
+        {"group": "coding", "pattern": "   ", "weight": 9.0, "field": "readme"},        # blank -> filtered
+        {"group": "chat", "pattern": "missing-keyword", "weight": 3.0, "field": "all"},  # 0 hits
+        {"group": "chat", "pattern": "no-such", "weight": 3.0, "field": "config"},      # field absent
+    ]
+    scores = mp._match_scores(evidence, rows, ["math", "coding", "chat", "unused"])
+    assert scores == {"math": 3.5, "coding": 1.0, "chat": 0.0, "unused": 0.0}
+    assert all(isinstance(v, float) for v in scores.values())
+    assert list(scores) == ["math", "coding", "chat", "unused"]  # groups order preserved
+
+
+def test_match_scores_values_match_the_old_polars_computation():
+    """Bit-identical value/type/order contract (fuzz-verified against Polars
+    2.2.0 — 400 random + edge + real-taxonomy cases): ``str.count`` ==
+    ``count_matches(literal=True)`` NON-overlapping counts; a literal ``"all"``
+    evidence key reproduces the old duplicate-key left join (BOTH the ``"x"``
+    row and the appended ``"aaa x"`` concatenation match field "all"); negative
+    weights accumulate; zero-hit groups stay ``0.0``; casing is folded on both
+    sides exactly like before."""
+    # field "all" matches BOTH ev rows: "x".count("aa")=0 + "aaa x".count("aa")=1 -> 1.0
+    scores = mp._match_scores(
+        {"name": "aaa", "all": "x"},
+        [{"group": "g", "pattern": "aa", "weight": 1.0, "field": "all"}],
+        ["g"],
+    )
+    assert scores == {"g": 1.0} and isinstance(scores["g"], float)
+    # "aaa".count("aa") == 1 (NON-overlapping, like Polars' literal count_matches).
+    scores = mp._match_scores(
+        {"readme": "aaa"},
+        [{"group": "g", "pattern": "aa", "weight": 1.0}],
+        ["g"],
+    )
+    assert scores == {"g": 1.0}
+    # Empty rows / empty evidence -> every group 0.0, groups order preserved.
+    empty = mp._match_scores({"name": "x"}, [], ["a", "b"])
+    assert empty == {"a": 0.0, "b": 0.0} and list(empty) == ["a", "b"]
+    nonev = mp._match_scores({}, [{"group": "a", "pattern": "x"}], ["a", "b"])
+    assert nonev == {"a": 0.0, "b": 0.0} and list(nonev) == ["a", "b"]
+    # Negative weights + a zero-hit row: 3*(-1.0) + 0*(-2.0) -> -3.0.
+    scores = mp._match_scores(
+        {"readme": "aaa"},
+        [{"group": "g", "pattern": "a", "weight": -1.0},
+         {"group": "g", "pattern": "zzz", "weight": -2.0}],
+        ["g"],
+    )
+    assert scores == {"g": -3.0}
+    # Case-insensitive both ways (pattern + evidence lowercased, as before).
+    scores = mp._match_scores(
+        {"readme": "GSM8K"},
+        [{"group": "g", "pattern": "gsm8k", "weight": 2.5}],
+        ["g"],
+    )
+    assert scores == {"g": 2.5}
+
+
+# --- (8) Unified Tier-1 Hub enrichment for EVERY local source (2026-12-24) ------------------------
+# The Tier-1 evidence discovery used to be GGUF-ONLY: ``profile_model`` reached
+# ``resolve_hf_repo_for_gguf`` through a ``.gguf`` test, so a model picked from an
+# OpenAI-compatible LOCAL bridge (Ollama / LM Studio / Unsloth / vLLM / Custom
+# URL) was profiled with ``allow_network=False`` -- no repo, no README, no tags --
+# and its card read "General Chat -- Confidence 0% / Evidence sources: 1" even
+# though the same model ships a rich card on huggingface.co.
+# ``normalize_local_model_query`` is now the ONE normalization point for every
+# local identifier shape, and ``profile_model`` opens the discovery leg to ANY
+# non-clean-repo-id target.
+#
+# OFFLINE and HERMETIC by construction: the module's single network primitive
+# (``mp._hf_api_json``) and the two un-memoized fetch legs are monkeypatched
+# everywhere; nothing here opens a socket or reads the real ``models/`` quants.
+
+_BRIDGE_QUANT_REPO = "unsloth/Qwen3-8B-GGUF"      # the repo the Hub search lands on
+_BRIDGE_UPSTREAM_REPO = "Qwen/Qwen3-8B"           # its declared base_model (the real card)
+_OLLAMA_MODEL = "qwen3:8b"                        # an Ollama registry id (with a tag)
+_OLLAMA_LABEL = "qwen3:8b (Ollama)"               # the label app.model_selector renders
+_SPARK_MODEL = "SparkLLM/Spark-X2.6-4B:latest"    # a NAMESPACED Ollama id
+_SPARK_REPO = "SparkLLM/Spark-X2.6-4B"
+_OLLAMA_USAGE_README = (
+    "# Qwen3-8B-GGUF\n\n"
+    "Quantized with llama.cpp. Run it with Ollama:\n\n"
+    "    ollama run qwen3:8b\n"
+)
+_OLLAMA_UPSTREAM_README = (
+    "# Qwen3-8B\n\n"
+    "An instruction-tuned model with strong coding and math reasoning.\n"
+    "Benchmarks: HumanEval 88, MBPP 74, GSM8K 95, MATH 80.\n"
+)
+_SPARK_README = (
+    "# Spark-X2.6-4B\n\n"
+    "A multilingual Turkish-first chat assistant.\n"
+    "Turkish sohbet, MMLU-TR, Turkish MMLU.\n"
+)
+
+
+# --- (8.1) normalize_local_model_query: one vocabulary for every local shape ----------------------
+
+@pytest.mark.parametrize(
+    ("model_name", "expected"),
+    [
+        # Ollama: a meaningful tag is IDENTITY (name-tag AND the bare name) ...
+        ("qwen3:8b", ["qwen3-8b", "qwen3"]),
+        ("qwen3:8b (Ollama)", ["qwen3-8b", "qwen3"]),
+        # ... while a contentless ":latest" tag is dropped, org/ preserved.
+        ("SparkLLM/Spark-X2.6-4B:latest", ["SparkLLM/Spark-X2.6-4B", "Spark-X2.6-4B"]),
+        ("SparkLLM/Spark-X2.6-4B:latest (Ollama)", ["SparkLLM/Spark-X2.6-4B", "Spark-X2.6-4B"]),
+        # LM Studio: a namespaced quant repo + its quant tag.
+        ("lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M (LM Studio)", [
+            "lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF",
+            "lmstudio-community/Meta-Llama-3.1-8B-Instruct",
+            "Meta-Llama-3.1-8B-Instruct",
+        ]),
+        # Unsloth / vLLM: the UD- packaging tag peels off the tail too.
+        ("unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_XL (Unsloth / vLLM)", [
+            "unsloth/Qwen4-35B-A3B-GGUF", "unsloth/Qwen4-35B-A3B", "Qwen4-35B-A3B",
+        ]),
+        # Custom local URL: the id is whatever the endpoint serves -- same ladder.
+        ("mistralai/Mistral-7B-Instruct-v0.3:latest (Custom URL)", [
+            "mistralai/Mistral-7B-Instruct-v0.3", "Mistral-7B-Instruct-v0.3",
+        ]),
+        # Local GGUF: relative path, Windows path and the split-shard display label
+        # ALL collapse onto the quant-stripped identity.
+        ("models/KTS-Bilge-9B-Sohbet-Q8_0.gguf", ["KTS-Bilge-9B-Sohbet"]),
+        (r"C:\models\KTS-Bilge-9B-Sohbet-Q8_0.gguf", ["KTS-Bilge-9B-Sohbet"]),
+        ("Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf (2 parts)", ["Qwen4-35B-A3B"]),
+        # The full HF-Cache display string: repo half first, then the bare stem.
+        ("[HF Cache] unsloth/Qwen4-35B-A3B-GGUF / "
+         "Qwen4-35B-A3B-UD-Q5_K_XL.gguf (2 parts) (40.23 GB)",
+         ["unsloth/Qwen4-35B-A3B-GGUF", "unsloth/Qwen4-35B-A3B", "Qwen4-35B-A3B"]),
+        # A local HF-cache DIRECTORY names its repo through the models--org--repo shape.
+        (r"C:\Users\dev\.cache\huggingface\hub\models--Qwen--Qwen3-8B\snapshots"
+         r"\9e063d2c5b6c2ce1bd8aa7b3ab4e3d05cf69eff1", ["Qwen/Qwen3-8B", "Qwen3-8B"]),
+        # A clean repo id is idempotent (and still yields its bare stem).
+        ("Qwen/Qwen2.5-Coder-7B-Instruct",
+         ["Qwen/Qwen2.5-Coder-7B-Instruct", "Qwen2.5-Coder-7B-Instruct"]),
+        # A bare local name stays searchable.
+        ("my-local-quant", ["my-local-quant"]),
+    ],
+)
+def test_normalize_local_model_query_covers_every_local_source(model_name, expected):
+    """One normalization vocabulary: GGUF file / HF path / Ollama / LM Studio / vLLM / Custom."""
+    assert mp.normalize_local_model_query(model_name) == expected
+
+
+@pytest.mark.parametrize("junk", ["", "   ", None, ".gguf", "gguf", "()", "[]", "-", "/"])
+def test_normalize_local_model_query_junk_yields_no_candidates(junk):
+    """Packaging-only / empty identifiers yield NO candidate -> zero Hub round-trips."""
+    assert mp.normalize_local_model_query(junk) == []
+
+
+def test_normalize_local_model_query_never_reads_a_drive_letter_as_a_registry_tag():
+    """``C:\\models\\X.gguf`` is a PATH, not ``C:`` + a tag (and never leaks a colon)."""
+    out = mp.normalize_local_model_query(r"C:\models\KTS-Bilge-9B-Sohbet-Q8_0.gguf")
+    assert out == ["KTS-Bilge-9B-Sohbet"]
+    assert not any(":" in c or "\\" in c or "/" in c for c in out)
+
+
+def test_normalize_local_model_query_is_pure_and_dedupes():
+    """Deterministic, order-stable, junk-tolerant -- and never raises."""
+    assert mp.normalize_local_model_query("qwen3:8b") == mp.normalize_local_model_query("qwen3:8b")
+    assert mp.normalize_local_model_query(None) == []
+    assert mp.normalize_local_model_query(12345) == []  # non-str input degrades, never raises
+    out = mp.normalize_local_model_query("QWEN3:8B qwen3-8B")
+    assert len(out) == len({c.lower() for c in out})  # no duplicates under any casing
+
+
+# --- (8.2) resolve: direct org/repo lookup, downloads-sorted search, zero-junk round-trips --------
+
+def _search_leg_only(monkeypatch) -> None:
+    """Force the SEARCH leg (no on-disk file to probe) -- hermetic regardless of cwd."""
+    monkeypatch.setattr(mp, "_repo_id_from_gguf_header", lambda path: "")
+
+
+def test_resolve_hf_repo_for_gguf_resolves_a_namespaced_ollama_id_with_one_direct_lookup(
+    monkeypatch
+):
+    """``org/model:latest`` resolves through the DIRECT endpoint -- no fuzzy search at all."""
+    calls: list[tuple[str, dict]] = []
+
+    def fake_api(url, *, params=None, hf_token=None, timeout=None):
+        calls.append((url, dict(params or {})))
+        if url == f"{mp.HF_API_MODELS_URL}/{_SPARK_REPO}":
+            return {"id": _SPARK_REPO, "siblings": [{"rfilename": "README.md"}]}
+        return []
+
+    monkeypatch.setattr(mp, "_hf_api_json", fake_api)
+    _search_leg_only(monkeypatch)
+    assert mp.resolve_hf_repo_for_gguf(f"{_SPARK_MODEL} (Ollama)") == _SPARK_REPO
+    assert [url for url, _ in calls] == [f"{mp.HF_API_MODELS_URL}/{_SPARK_REPO}"]
+
+
+def test_resolve_hf_repo_for_gguf_searches_the_hub_sorted_by_downloads_for_a_bridge_model(
+    monkeypatch
+):
+    """A bridge id carries no exact-file signal, so its search asks for downloads order."""
+    calls: list[dict] = []
+
+    def fake_api(url, *, params=None, hf_token=None, timeout=None):
+        calls.append(dict(params or {}))
+        if (params or {}).get("search") == "qwen3-8b-GGUF":
+            return [{"id": _BRIDGE_QUANT_REPO, "downloads": 5_000, "likes": 40,
+                     "siblings": [{"rfilename": "README.md"},
+                                  {"rfilename": "Qwen3-8B-Q4_K_M.gguf"}]}]
+        return []
+
+    monkeypatch.setattr(mp, "_hf_api_json", fake_api)
+    _search_leg_only(monkeypatch)
+    assert mp.resolve_hf_repo_for_gguf(_OLLAMA_MODEL) == _BRIDGE_QUANT_REPO
+    assert calls == [{"search": "qwen3-8b-GGUF", "limit": mp.HF_SEARCH_LIMIT,
+                      "expand[]": "siblings", "sort": "downloads", "direction": "-1"}]
+
+
+def test_resolve_hf_repo_for_gguf_keeps_the_gguf_search_request_contract(monkeypatch):
+    """A GGUF target keeps its historical (unsorted) request: exact-file scoring decides."""
+    calls: list[dict] = []
+
+    def fake_api(url, *, params=None, hf_token=None, timeout=None):
+        calls.append(dict(params or {}))
+        return [{"id": _HUB_REPO, "downloads": 10, "likes": 1,
+                 "siblings": [{"rfilename": _GGUF_NAME}]}]
+
+    monkeypatch.setattr(mp, "_hf_api_json", fake_api)
+    _search_leg_only(monkeypatch)
+    assert mp.resolve_hf_repo_for_gguf(_GGUF_NAME) == _HUB_REPO
+    assert calls == [{"search": "KTS-Bilge-9B-Sohbet-GGUF", "limit": mp.HF_SEARCH_LIMIT,
+                      "expand[]": "siblings"}]
+
+
+def test_resolve_hf_repo_for_gguf_spends_zero_round_trips_on_a_packaging_only_name(monkeypatch):
+    """``".gguf"`` normalizes to NO stem -> the Hub is never called (0 requests)."""
+    calls: list[str] = []
+    monkeypatch.setattr(mp, "_hf_api_json", lambda url, **kw: calls.append(url))
+    _search_leg_only(monkeypatch)
+    assert mp.resolve_hf_repo_for_gguf(".gguf") is None
+    assert mp.resolve_hf_repo_for_gguf("gguf") is None
+    assert calls == []
+
+
+def test_resolve_hf_repo_for_gguf_local_hf_cache_directory_resolves_its_repo(monkeypatch):
+    """A ``models--org--repo/snapshots/<rev>`` DIRECTORY names its own repo (no search)."""
+    calls: list[str] = []
+    cache_dir = (
+        r"C:\Users\dev\.cache\huggingface\hub\models--Qwen--Qwen3-8B"
+        r"\snapshots\9e063d2c5b6c2ce1bd8aa7b3ab4e3d05cf69eff1"
+    )
+
+    def fake_api(url, *, params=None, hf_token=None, timeout=None):
+        calls.append(url)
+        if url == f"{mp.HF_API_MODELS_URL}/Qwen/Qwen3-8B":
+            return {"id": "Qwen/Qwen3-8B", "siblings": [{"rfilename": "README.md"}]}
+        return None
+
+    monkeypatch.setattr(mp, "_hf_api_json", fake_api)
+    _search_leg_only(monkeypatch)
+    assert mp.resolve_hf_repo_for_gguf(cache_dir) == "Qwen/Qwen3-8B"
+    assert calls == [f"{mp.HF_API_MODELS_URL}/Qwen/Qwen3-8B"]
+
+
+# --- (8.3) profile_model: the discovery gate is open to EVERY local shape -------------------------
+
+def test_profile_model_colon_tagged_id_is_a_local_target_not_a_repo_id(cache_path, monkeypatch):
+    """``SparkLLM/Spark-X2.6-4B:latest`` must NOT be handed to the Hub raw (404)."""
+    seen: dict[str, list] = {"resolve": [], "meta": [], "readme": []}
+    monkeypatch.setattr(
+        mp, "resolve_hf_repo_for_gguf",
+        lambda target, hf_token=None: (seen["resolve"].append(str(target)), _SPARK_REPO)[1],
+    )
+    monkeypatch.setattr(
+        mp, "fetch_hf_metadata",
+        lambda repo_id, hf_token=None: (seen["meta"].append(repo_id),
+                                        {"tags": ["chat", "turkish"], "language": ["tr", "en"],
+                                         "pipeline_tag": "text-generation"})[1],
+    )
+    monkeypatch.setattr(
+        mp, "fetch_readme_text",
+        lambda repo_id, hf_token=None: (seen["readme"].append(repo_id), _SPARK_README)[1],
+    )
+    p = mp.profile_model(f"{_SPARK_MODEL} (Ollama)", cache_path=cache_path,
+                         allow_network=True, use_local_hf_cache=False)
+
+    assert seen["resolve"] == [f"{_SPARK_MODEL} (Ollama)"]  # discovery ran on the tagged id
+    assert seen["meta"] == seen["readme"] == [_SPARK_REPO]  # the TAG never reaches the Hub
+    assert p["hf_repo"] == _SPARK_REPO
+    assert set(p["hf_languages"]) == {"tr", "en"}
+    assert p["confidence"] > 0
+    assert {"hf", "readme"} <= set(p["evidence_sources"])
+    # The cache KEY stays the local identifier (never a discovered repo id).
+    assert list(mp.load_profile_cache(cache_path)) == [f"{_SPARK_MODEL} (Ollama)"]
+
+
+def test_profile_model_bare_local_name_enters_discovery_too(cache_path, monkeypatch):
+    """Any non-repo-id target reaches the resolver under ``allow_network=True``."""
+    resolve_calls: list[str] = []
+    monkeypatch.setattr(
+        mp, "resolve_hf_repo_for_gguf",
+        lambda target, hf_token=None: (resolve_calls.append(str(target)), None)[1],
+    )
+    monkeypatch.setattr(mp, "_hf_snapshot_dir", lambda repo_id: None)
+    p = mp.profile_model("my-local-quant", cache_path=cache_path, allow_network=True,
+                         use_local_hf_cache=False)
+    assert resolve_calls == ["my-local-quant"]
+    assert "hf_repo" not in p  # unmatched -> no provenance, no error
+
+
+def _stub_bridge_hub(monkeypatch) -> dict[str, list]:
+    """Hermetic Hub for a bridge model: search -> quant repo -> upstream base_model card.
+
+    Stubs the INNER transports (never the memoizing wrappers), so the real
+    ``resolve_hf_repo_for_gguf`` / ``fetch_hf_metadata`` / ``fetch_readme_text``
+    and their session caches all run for real.
+    """
+    calls: dict[str, list] = {"search": [], "meta": [], "readme": []}
+    monkeypatch.setattr(mp, "_repo_id_from_gguf_header", lambda path: "")
+    monkeypatch.setattr(mp, "_hf_snapshot_dir", lambda repo_id: None)
+
+    def fake_api(url, *, params=None, hf_token=None, timeout=None):
+        params = dict(params or {})
+        calls["search"].append(params.get("search", ""))
+        if params.get("search") == "qwen3-8b-GGUF":
+            return [
+                # a hugely popular name-only decoy: ships NO gguf at all
+                {"id": "mirror-of/qwen3-8b-gguf-copy", "downloads": 900_000, "likes": 999,
+                 "siblings": [{"rfilename": "README.md"}]},
+                {"id": _BRIDGE_QUANT_REPO, "downloads": 5_000, "likes": 40,
+                 "siblings": [{"rfilename": "README.md"},
+                              {"rfilename": "Qwen3-8B-Q4_K_M.gguf"}]},
+            ]
+        return []
+
+    def fake_meta(repo_id, hf_token=None):
+        calls["meta"].append(repo_id)
+        if repo_id == _BRIDGE_QUANT_REPO:
+            return {"tags": ["gguf", "base_model:quantized:Qwen/Qwen3-8B"], "language": [],
+                    "pipeline_tag": "text-generation", "base_model": _BRIDGE_UPSTREAM_REPO}
+        if repo_id == _BRIDGE_UPSTREAM_REPO:
+            return {"tags": ["chat"], "language": ["en"], "pipeline_tag": "text-generation"}
+        return None
+
+    def fake_readme(repo_id, hf_token=None):
+        calls["readme"].append(repo_id)
+        return {_BRIDGE_QUANT_REPO: _OLLAMA_USAGE_README,
+                _BRIDGE_UPSTREAM_REPO: _OLLAMA_UPSTREAM_README}.get(repo_id)
+
+    monkeypatch.setattr(mp, "_hf_api_json", fake_api)
+    monkeypatch.setattr(mp, "_fetch_hf_metadata_uncached", fake_meta)
+    monkeypatch.setattr(mp, "_fetch_readme_text_uncached", fake_readme)
+    return calls
+
+
+@pytest.mark.parametrize("model_id", [_OLLAMA_MODEL, _OLLAMA_LABEL])
+def test_profile_model_ollama_bridge_model_scores_the_upstream_card(cache_path, monkeypatch,
+                                                                    model_id):
+    """THE fix: an Ollama model (tagged or labelled) reaches the real Hub card.
+
+    ``qwen3:8b`` / ``qwen3:8b (Ollama)`` previously profiled blind
+    ("General Chat -- Confidence 0%", one evidence source). Now the registry tag
+    is normalized, the quant repo is discovered through the downloads-sorted
+    search, its ``base_model`` pointer is followed and Tier-1 lands on a REAL
+    specialty with non-zero confidence -- while the cache KEY stays the id.
+    """
+    calls = _stub_bridge_hub(monkeypatch)
+    p = mp.profile_model(model_id, cache_path=cache_path, allow_network=True,
+                         use_local_hf_cache=False)
+
+    # (1) the bridge id was normalized into a real search (tag + label alike)
+    assert "qwen3-8b-GGUF" in calls["search"]
+    # (2) BOTH repos were consulted: the quant repo AND its upstream base_model
+    assert calls["meta"][0] == _BRIDGE_QUANT_REPO
+    assert _BRIDGE_UPSTREAM_REPO in calls["meta"]
+    assert _BRIDGE_UPSTREAM_REPO in calls["readme"]
+    # (3) provenance + a REAL specialty with NON-ZERO confidence
+    assert p["hf_repo"] == _BRIDGE_QUANT_REPO
+    assert p["base_model"] == _BRIDGE_UPSTREAM_REPO
+    assert p["specialty"] in {"math_reasoning", "coding"}  # upstream card signals won
+    assert p["confidence"] > 0
+    assert {"hf", "readme", "name"} <= set(p["evidence_sources"])
+    assert len(p["evidence_sources"]) > 1  # not the blind "Evidence sources: 1" card
+    assert "humaneval" in p["detected_benchmarks"] and "gsm8k" in p["detected_benchmarks"]
+    # (4) hermetic cache contract: the KEY is the local identifier, never the repo id
+    key = mp.strip_gguf_display_labels(model_id)
+    cache = mp.load_profile_cache(cache_path)
+    assert list(cache) == [key]
+    assert cache[key]["hf_repo"] == _BRIDGE_QUANT_REPO
+
+
+def test_profile_model_bridge_discovery_is_still_strictly_opt_in(cache_path, monkeypatch):
+    """``allow_network=False`` (the default): a bridge id never touches the Hub."""
+    def _boom(*args, **kwargs):
+        raise AssertionError("Hub discovery must not run without allow_network=True")
+
+    monkeypatch.setattr(mp, "resolve_hf_repo_for_gguf", _boom)
+    monkeypatch.setattr(mp, "fetch_hf_metadata", _boom)
+    monkeypatch.setattr(mp, "fetch_readme_text", _boom)
+    monkeypatch.setattr(mp, "_hf_snapshot_dir", _boom)
+
+    p = mp.profile_model(_OLLAMA_MODEL, cache_path=cache_path, refresh=True,
+                         use_local_hf_cache=False)
+    assert "hf_repo" not in p
+    assert p["evidence_sources"] == ["name"]  # blind, exactly like every offline target
+
+
+def test_profile_model_lm_studio_and_vllm_bridge_models_resolve_their_repos(cache_path,
+                                                                            monkeypatch):
+    """LM Studio + Unsloth/vLLM ids resolve through the SAME ladder (quant tag peeled)."""
+    seen: list[str] = []
+    monkeypatch.setattr(
+        mp, "resolve_hf_repo_for_gguf",
+        lambda target, hf_token=None: (seen.append(str(target)), _BRIDGE_QUANT_REPO)[1],
+    )
+    monkeypatch.setattr(mp, "_hf_snapshot_dir", lambda repo_id: None)
+    monkeypatch.setattr(
+        mp, "fetch_hf_metadata",
+        lambda repo_id, hf_token=None: {"tags": ["chat"], "language": ["en"],
+                                        "pipeline_tag": "text-generation"},
+    )
+    monkeypatch.setattr(mp, "fetch_readme_text",
+                        lambda repo_id, hf_token=None: _OLLAMA_USAGE_README)
+
+    lm_studio = "lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M (LM Studio)"
+    vllm = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_XL (Unsloth / vLLM)"
+    for model_id in (lm_studio, vllm):
+        seen.clear()
+        p = mp.profile_model(model_id, cache_path=cache_path, allow_network=True,
+                             use_local_hf_cache=False, refresh=True)
+        assert seen == [model_id]              # the raw local id is the discovery target
+        assert p["hf_repo"] == _BRIDGE_QUANT_REPO
+        assert p["confidence"] > 0
+        key = mp.strip_gguf_display_labels(model_id)
+        assert list(mp.load_profile_cache(cache_path))[-1] == key  # KEY = the local id

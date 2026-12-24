@@ -4,19 +4,27 @@ Scores a model's specialty (coding / Turkish / math & reasoning / general chat /
 instruction following / hallucination & safety) and recommends sector-standard
 Hugging Face datasets via a 2-tier hybrid design (TASK_SPEC §1 Pillar 2):
 
-* **Tier 1 — Polars taxonomy dictionary + metadata (default, zero-cost, offline-safe):**
+* **Tier 1 — Taxonomy dictionary + metadata (default, zero-cost, offline-safe):**
   the external ``assets/model_taxonomy.json`` (weighted keyword priors, language
   markers, benchmark names, dataset recommendations) is matched against collected
   evidence — model repo id / filename, GGUF header (``gguf_file_info`` +
   architecture), ``config.json``, optional HF API metadata (``tags``, ``language``,
-  ``pipeline_tag``) and ``README.md`` — with Polars vectorized string matching
-  (``str.count_matches`` in literal mode). Results cache disk-first into
-  ``.cache/model_profiles.json``. A LOCAL GGUF file is no longer blind to the Hub:
-  ``resolve_hf_repo_for_gguf`` discovers its official repo (header
-  ``general.repo_url`` first, then a quant-stripped Hub search), so an
-  ``allow_network=True`` profile of ``models/KTS-Bilge-9B-Sohbet-Q8_0.gguf``
-  ingests the very same README / tags / languages that a profile of its Hub repo
-  (``AlperKTS/KTS-Bilge-9B-Sohbet-GGUF``) would.
+  ``pipeline_tag``) and ``README.md`` — with pure-Python literal substring matching
+  (``str.count`` — the non-overlapping count, bit-identical to the old Polars
+  ``str.count_matches(literal=True)`` core since the 2026-12-24 Windows
+  access-violation fix). Results cache disk-first into
+  ``.cache/model_profiles.json``. NO LOCAL MODEL is blind to the Hub (2026-12-24
+  unification): ``normalize_local_model_query`` turns every local identifier shape
+  — a GGUF file/path, a local HF path or ``models--org--repo`` cache directory, an
+  Ollama / LM Studio / Unsloth / vLLM / Custom-URL bridge id (registry tags such as
+  ``qwen3:8b`` or ``SparkLLM/Spark-X2.6-4B:latest`` included) — into canonical Hub
+  candidates, and ``resolve_hf_repo_for_gguf`` resolves them (GGUF header
+  ``general.repo_url`` first, then a DIRECT ``org/repo`` lookup, then a
+  quant-stripped Hub search sorted by downloads). So an ``allow_network=True``
+  profile of ``models/KTS-Bilge-9B-Sohbet-Q8_0.gguf`` OR of an Ollama-served
+  ``qwen3:8b`` ingests the very same README / tags / languages that a profile of
+  its Hub repo (``AlperKTS/KTS-Bilge-9B-Sohbet-GGUF``) would. CLOUD API endpoints
+  (``api.openai.com`` / ``api.anthropic.com``) are never enriched this way.
 * **Tier 2 — optional LLM deep analysis (smart truncation, UI-language aware):**
   ``analyze_model_card_with_llm`` sends the README to the active judge (cloud or
   local, through ``core.runner._create_completion`` per project convention #3) and
@@ -55,9 +63,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-# polars is imported LAZILY inside _match_scores() (cold-start task, 2026-12-23):
-# it is this module's only polars consumer (~0.5 s import) and this module sits
-# on the Eval-Lab page's startup path.
+# Polars is NOT used by this module at all (2026-12-24 Windows AV fix): the
+# _match_scores() scoring core used to run Polars' Rust ``with_columns`` kernels
+# inside Streamlit's worker thread (``_run_script_thread``, Python 3.12 /
+# Windows) and died with ``Windows fatal exception: access violation``. It is
+# pure Python now (fuzz-verified bit-identical to the old Polars computation),
+# so ``profile_model(...)`` never touches native Polars C/Rust code on the
+# Eval-Lab page's startup path — or on ANY thread.
 
 logger = logging.getLogger(__name__)
 
@@ -238,6 +250,8 @@ __all__ = [
     "resolve_hf_repo_for_gguf",
     "clear_hub_lookup_caches",
     "gguf_search_stems",
+    "normalize_local_model_query",
+    "strip_gguf_display_labels",
     "collect_evidence",
     "score_specialties",
     "detect_languages",
@@ -829,6 +843,76 @@ _HF_REPO_URL_RE = re.compile(
     r"(?:huggingface\.co|hf\.co)/([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*)"
 )
 
+# --- Unified LOCAL-MODEL query normalization (2026-12-24) ---------------------------------------
+# Tier-1 evidence discovery used to be GGUF-ONLY: ``profile_model`` reached
+# ``resolve_hf_repo_for_gguf`` through a ``.gguf`` test, so a model picked from a
+# LOCAL BRIDGE ("OpenAI-Compatible API" -> Ollama / LM Studio / Unsloth / vLLM /
+# Custom URL) or from a local HF-cache DIRECTORY never left the machine — no Hub
+# repo, no ``README.md``, no tags — and its Tier-1 card read "General Chat —
+# Confidence 0%" / "Evidence sources: 1" even though the very same model ships a
+# rich card on huggingface.co. ``normalize_local_model_query`` is now the ONE
+# place that turns ANY local identifier shape into canonical Hub candidates:
+#
+#   "SparkLLM/Spark-X2.6-4B:latest (Ollama)" -> ["SparkLLM/Spark-X2.6-4B", "Spark-X2.6-4B"]
+#   "qwen3:8b (Ollama)"                      -> ["qwen3-8b", "qwen3"]
+#   "[HF Cache] unsloth/X-GGUF / X-UD-Q5_K_XL.gguf (2 parts) (40.23 GB)"
+#                                             -> ["unsloth/X-GGUF", "unsloth/X", "X"]
+#   "C:\\models\\KTS-Bilge-9B-Sohbet-Q8_0.gguf" -> ["KTS-Bilge-9B-Sohbet"]
+#
+# Rules (pure, never raise, junk in -> ``[]`` out):
+#   * display noise peels FIRST — the ``[HF Cache]`` / ``[Ollama]`` source tag and
+#     the trailing ``(2 parts)`` / ``(40.23 GB)`` labels (``strip_gguf_display_labels``)
+#     plus the source tag ``app.model_selector`` appends to a local label
+#     (``(Ollama)`` / ``(LM Studio)`` / ``(Unsloth)`` / ``(Unsloth / vLLM)`` / ...);
+#   * the Ollama / registry COLON TAG splits: a contentless tag (``:latest``) is
+#     dropped, a meaningful one (``:8b``) yields BOTH ``name-tag`` and ``name``;
+#   * quantization / packaging suffixes peel off (``-Q8_0``, ``-GGUF``,
+#     ``-UD-Q5_K_XL``, ``-BF16``, ``-00001-of-00002``, ``.safetensors``);
+#   * a local FILE PATH yields its file-name stem and an HF-cache DIRECTORY
+#     (``.../models--org--repo/snapshots/<rev>``) yields ``org/repo``.
+# Candidates come back ORDERED: an ``org/repo`` id (a direct Hub lookup) leads,
+# bare search stems follow. CLOUD identifiers are deliberately out of scope — the
+# source-tag vocabulary below never matches a cloud preset, and ``_profile_spec``
+# keeps cloud API specs offline.
+# Trailing source tag of a LOCAL model label (``app.model_selector`` renders
+# ``f"{model_id} ({server_tag})"``): Ollama / LM Studio / Unsloth / vLLM /
+# Custom URL / Local models / HF Cache / API model / GGUF.
+_LOCAL_SOURCE_TAG_RE = re.compile(
+    r"\s*\(\s*(?:ollama|lm[\s._/-]*studio|unsloth(?:[\s._/-]*vllm)?|vllm"
+    r"|custom(?:[\s._/-]*url)?|local(?:[\s._/-]*models?)?|api(?:[\s._/-]*model)?"
+    r"|hf[\s._/-]*cache|gguf)\s*\)\s*$",
+    re.IGNORECASE,
+)
+# ``name:tag`` — an Ollama / registry identifier (``qwen3:8b``,
+# ``SparkLLM/Spark-X2.6-4B:latest``). The NAME may hold a ``/`` (a namespaced
+# Ollama id keeps its ``org/``), but the TAG may never hold a separator, and the
+# leading ``(?![A-Za-z]:)`` guard rejects a Windows drive letter (``C:\models``)
+# so a local path is never mistaken for a tagged id.
+_LOCAL_TAGGED_ID_RE = re.compile(r"^(?![A-Za-z]:)(?P<name>[^:\\]{2,}):(?P<tag>[^:/\\]+)$")
+# Contentless registry tags: dropping them loses nothing, keeping them poisons a
+# Hub search (``qwen3:latest`` matches nothing on huggingface.co).
+_MEANINGLESS_LOCAL_TAGS = frozenset({"latest", "main", "default", "stable", "current", "model"})
+# A file extension that carries no model identity either.
+_LOCAL_FILE_EXT_RE = re.compile(r"\.(?:gguf|safetensors|bin|pt|pth|onnx|ckpt|model)$", re.IGNORECASE)
+# ``org/repo``-shaped candidate — the Hub's own repo-id grammar.
+_LOCAL_REPO_SHAPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+# HF-cache directory shape (``core.runner._scan_local_model_sources`` reads it):
+# ``~/.cache/huggingface/hub/models--<org>--<repo>/snapshots/<rev>``.
+_HF_CACHE_DIR_PREFIX = "models--"
+# A git revision hash (``snapshots/<40-hex>``) is never a model name.
+_REV_HASH_RE = re.compile(r"^[0-9a-f]{12,}$", re.IGNORECASE)
+# The ONLY characters a Hub repo id / search stem may hold (the ``/`` is the
+# namespace separator): display residue such as "()" never becomes a candidate.
+_LOCAL_STEM_CHARSET_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+# Packaging vocabulary that carries NO model identity: a name made of nothing but
+# these (``".gguf"`` -> ``gguf``, ``"gguf"``) is junk, so it yields no candidate at
+# all and spends zero Hub round-trips.
+_PACKAGING_ONLY_TOKENS = frozenset({
+    "gguf", "ggml", "safetensors", "bin", "ckpt", "model", "weights",
+    "ud", "dynamic", "imatrix", "imat", "mlx", "bf16", "f16", "fp16", "f32",
+    "fp32", "fp8", "int4", "int8", "awq", "gptq", "nvfp4", "mxfp4",
+})
+
 
 def _gguf_file_name(gguf_path_or_name: Any) -> str:
     """Bare file name of a GGUF path — separator-agnostic (Windows backslashes too)."""
@@ -900,6 +984,180 @@ def gguf_search_stems(gguf_path_or_name: Any) -> list[str]:
         cand = cand.strip(" -_.")
         if len(cand) >= HF_SEARCH_MIN_STEM_LEN and cand not in out:
             out.append(cand)
+    return out
+
+
+def _split_local_tag(value: Any) -> tuple[str, str]:
+    """``(name, tag)`` of an Ollama / registry identifier; ``("", "")`` when untagged.
+
+    ``qwen3:8b`` -> ``("qwen3", "8b")`` and ``SparkLLM/Spark-X2.6-4B:latest`` ->
+    ``("SparkLLM/Spark-X2.6-4B", "latest")``. A Windows / POSIX path (``C:\\m\\x``,
+    ``/home/x``) never matches: the tag may not contain a separator and the name is
+    at least two characters, so a drive letter is never read as a tag.
+    """
+    m = _LOCAL_TAGGED_ID_RE.match(str(value or "").strip())
+    if not m:
+        return "", ""
+    return m.group("name").strip(), m.group("tag").strip()
+
+
+def _peel_local_packaging(value: Any) -> str:
+    """Model identity of a packaged name: extension + shard + quantization suffixes off.
+
+    ``X-UD-Q5_K_XL-00001-of-00002.gguf`` -> ``X``. Reuses the GGUF quant ladder
+    (:data:`_GGUF_QUANT_SUFFIX_RE` / :data:`_GGUF_SPLIT_SUFFIX_RE`) so a bridge
+    model id and a GGUF file name peel through the SAME vocabulary, plus the file
+    extensions that carry no identity either (``.safetensors`` / ``.bin`` / ...).
+    """
+    stem = _LOCAL_FILE_EXT_RE.sub("", str(value or "").strip()).strip(" -_./")
+    if not stem:
+        return ""
+    stem = _GGUF_SPLIT_SUFFIX_RE.sub("", stem).strip(" -_./")
+    while True:
+        m = _GGUF_QUANT_SUFFIX_RE.search(stem)
+        if not m or m.start() == 0:
+            break
+        stem = stem[: m.start()].strip(" -_./")
+    if not stem or stem.lower() in _PACKAGING_ONLY_TOKENS:
+        return ""  # packaging vocabulary only (".gguf" -> "gguf") = no identity
+    return stem
+
+
+def _local_query_roots(model_name: Any) -> list[str]:
+    """Cleaned identifier roots of ONE local model string (ordered, deduped, pure).
+
+    Peels the display noise first (:func:`strip_gguf_display_labels` — the
+    ``[HF Cache]`` / ``[Ollama]`` source tag and the trailing ``(N parts)`` /
+    ``(40.23 GB)`` labels — plus the trailing ``(Ollama)`` / ``(LM Studio)`` /
+    ``(Unsloth / vLLM)`` source tag ``app.model_selector`` appends to a local
+    label), then splits the shapes a local model can arrive as:
+
+    * the HF-cache display form ``org/repo / file.gguf`` -> both halves;
+    * a local FILE PATH -> its file name (separator-agnostic);
+    * an HF-cache DIRECTORY (``.../models--org--repo/snapshots/<rev>``) -> ``org/repo``.
+    """
+    s = strip_gguf_display_labels(model_name)
+    prev = None
+    while prev != s:
+        prev = s
+        s = _LOCAL_SOURCE_TAG_RE.sub("", s).strip()
+    if not s:
+        return []
+    roots: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Any) -> None:
+        cand = " ".join(str(candidate or "").split()).strip()
+        if not cand:
+            return
+        key = cand.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        roots.append(cand)
+
+    if " / " in s:  # HF-cache display form: "[HF Cache] org/repo / file.gguf"
+        head, _, tail = s.partition(" / ")
+        _add(head)
+        _add(tail)
+    _add(s)
+    flat = s.replace("\\", "/").rstrip("/")
+    if "/" in flat or "\\" in s:  # a local path: the file name is the identity
+        _add(flat.rsplit("/", 1)[-1])
+        for seg in reversed(flat.split("/")):
+            if seg.startswith(_HF_CACHE_DIR_PREFIX):
+                _add(seg[len(_HF_CACHE_DIR_PREFIX):].replace("--", "/", 1))
+                break
+    return roots
+
+
+def _clean_local_identifier(value: Any) -> str:
+    """One usable identifier out of a candidate string; ``""`` when it is junk.
+
+    A path / display leftover collapses onto its last path segment (the only part
+    that can be a model name) and stray edge separators go away, so
+    ``C:\\models\\X.gguf`` yields ``X.gguf`` while a clean id is untouched.
+    """
+    v = " ".join(str(value or "").split()).strip().strip("\"'")
+    if not v:
+        return ""
+    if "\\" in v or ":" in v or " / " in v:
+        v = v.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip()
+    return v.strip(" -_./\\:")
+
+
+def normalize_local_model_query(model_name: str) -> list[str]:
+    """Canonical Hugging Face query candidates of ONE local model identifier (pure).
+
+    The single normalization point of the 2026-12-24 Tier-1 evidence unification:
+    EVERY local source — a local GGUF file, a local HF path / cache directory, an
+    ``Ollama`` / ``LM Studio`` / ``Unsloth`` / ``vLLM`` bridge model or a
+    ``Custom`` local-URL model — is turned into the same ordered candidate list
+    before the Hub is asked anything:
+
+    >>> normalize_local_model_query("SparkLLM/Spark-X2.6-4B:latest (Ollama)")
+    ['SparkLLM/Spark-X2.6-4B', 'Spark-X2.6-4B']
+    >>> normalize_local_model_query("qwen3:8b (Ollama)")
+    ['qwen3-8b', 'qwen3']
+    >>> normalize_local_model_query("models/KTS-Bilge-9B-Sohbet-Q8_0.gguf")
+    ['KTS-Bilge-9B-Sohbet']
+
+    Order matters: an ``org/repo`` id (authoritative — a direct Hub lookup, no
+    fuzzy search) comes first, the bare search stems follow; a meaningful Ollama
+    tag yields BOTH shapes (``qwen3:8b`` -> ``qwen3-8b`` AND ``qwen3``) because
+    the Hub indexes the size as part of the repo name on some models and not on
+    others. Junk in (``""``, ``None``, a bare revision hash) -> ``[]`` out; the
+    function never raises and never touches the network.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _push(candidate: Any) -> None:
+        cand = _clean_local_identifier(candidate)
+        # A Hub repo id / search stem only ever holds these characters (plus the
+        # ``/`` namespace separator) and must carry a LETTER: display residue
+        # ("()"), a bare revision fragment or a pure-digit string is junk.
+        if len(cand) < 2 or not _LOCAL_STEM_CHARSET_RE.match(cand):
+            return
+        if not any(ch.isalpha() for ch in cand):
+            return
+        if _REV_HASH_RE.match(cand):  # a snapshots/<rev> hash, never a model name
+            return
+        key = cand.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        out.append(cand)
+
+    def _emit(value: Any) -> None:
+        cand = _clean_local_identifier(value)
+        if not cand:
+            return
+        # ``models/X-Q8_0.gguf`` is NOT a repo id (a file extension disqualifies it,
+        # exactly like ``is_hf_repo_id``): it reduces to its file-name stem instead,
+        # so no 404 lookup is spent on a path segment.
+        if _LOCAL_REPO_SHAPE_RE.match(cand) and not _LOCAL_FILE_EXT_RE.search(cand):
+            _push(cand)
+            org, _, tail = cand.partition("/")
+            peeled = _peel_local_packaging(tail)
+            if peeled:
+                _push(f"{org}/{peeled}")
+                _push(peeled)
+            return
+        _push(_peel_local_packaging(cand.rsplit("/", 1)[-1]))
+
+    for root in _local_query_roots(model_name):
+        head, tag = _split_local_tag(root)
+        if not head:
+            _emit(root)
+            continue
+        # A BARE tagged id (``qwen3:8b``) also carries its size as identity, so the
+        # composite leads; a NAMESPACED one (``org/model:Q4_K_M``) already names
+        # its repo exactly, so the untagged id leads and saves a 404 lookup.
+        tagged = f"{head}-{tag}" if (tag and tag.lower() not in _MEANINGLESS_LOCAL_TAGS
+                                     and "/" not in head) else ""
+        for cand in ([tagged, head] if tagged else [head]):
+            _emit(cand)
     return out
 
 
@@ -1315,21 +1573,34 @@ def resolve_hf_repo_for_gguf(
     timeout: float = HF_API_TIMEOUT_SEC,
     limit: int = HF_SEARCH_LIMIT,
 ) -> str | None:
-    """Official Hugging Face repo id behind a LOCAL GGUF file — ``None`` when unknown.
+    """Official Hugging Face repo id behind a LOCAL model — ``None`` when unknown.
 
     ``resolve_hf_repo_for_gguf("KTS-Bilge-9B-Sohbet-Q8_0.gguf")`` ->
     ``"AlperKTS/KTS-Bilge-9B-Sohbet-GGUF"``: the file carries no ``org/`` prefix,
     but its official repo ships the ``README.md`` / tags / languages the Tier-1
-    scorer and the Tier-2 judge prompt live on. Resolution order:
+    scorer and the Tier-2 judge prompt live on.
+
+    UNIFIED for every LOCAL source (2026-12-24): the argument may be a local GGUF
+    file (path or name), a local HF path / cache directory, an ``Ollama`` /
+    ``LM Studio`` / ``Unsloth`` / ``vLLM`` bridge model id (``qwen3:8b``,
+    ``SparkLLM/Spark-X2.6-4B:latest``) or a ``Custom`` local-URL model —
+    :func:`normalize_local_model_query` turns all of them into the same ordered
+    candidate list. Resolution order:
 
     1. an ``org/repo`` id passed straight through (idempotent — callers may hand
        either shape to the same helper);
     2. the GGUF header's ``general.repo_url`` / ``general.url`` (authoritative,
        zero network — a converted file names its own source repo);
-    3. a Hub search on the quant-stripped file-name stem
-       (``gguf_search_stems`` -> ``<stem>-GGUF``, then ``<stem>``), scored by
-       :func:`_score_hub_repo` so the repo that actually SHIPS the file wins and
-       substring coincidences are rejected.
+    3. a DIRECT ``GET /api/models/<org>/<repo>`` for the first ``org/repo``
+       candidate (one call, exact: a namespaced bridge id such as
+       ``SparkLLM/Spark-X2.6-4B:latest`` resolves without any fuzzy search);
+    4. the Hub search ladder over the remaining candidates
+       (``<stem>-GGUF``, then ``<stem>``), scored by :func:`_score_hub_repo` so
+       the repo that actually SHIPS the file wins and substring coincidences are
+       rejected. Bridge / path targets (no ``.gguf`` in the identifier) ask the
+       Hub for the results SORTED BY DOWNLOADS, since a bridge model id carries no
+       exact-file signal to rank on; the GGUF ladder keeps its historical request
+       contract (its own exact-file scoring already outranks popularity).
 
     Offline-safe by contract: a dead Hub, a timeout, an HTTP error or "no match"
     all return ``None`` and never raise, so Tier-1 profiling and the Tier-2 model
@@ -1338,7 +1609,7 @@ def resolve_hf_repo_for_gguf(
     Session memoization (2026-12-23): the discovered repo id — INCLUDING ``None``
     (offline / unmatched) — is cached in ``_GGUF_REPO_CACHE`` under the canonical
     file name + token presence, so Tier-1 (Model A + Model B) and the Tier-2
-    worker steps resolve the same local GGUF with ONE Hub search per session
+    worker steps resolve the same local model with ONE Hub round-trip per session
     instead of one per call. The ``org/repo`` passthrough is deliberately NOT
     cached: it performs no lookup, and its lossy file-name key must never shadow
     a different repo. ``clear_hub_lookup_caches()`` empties the cache.
@@ -1346,16 +1617,41 @@ def resolve_hf_repo_for_gguf(
     raw = str(gguf_path_or_name or "").strip()
     if not raw:
         return None
-    if is_hf_repo_id(raw):
-        return raw  # already a repo id — nothing to discover
+    # A COLON-TAGGED id (``SparkLLM/Spark-X2.6-4B:latest``) holds a "/" too, so
+    # ``is_hf_repo_id`` alone would pass the tagged string straight through and the
+    # Hub would 404 on it — the colon guard keeps registry ids on the discovery
+    # leg, where ``normalize_local_model_query`` strips the tag.
+    if is_hf_repo_id(raw) and ":" not in raw:
+        return raw  # already a clean repo id — nothing to discover
     cache_key = _gguf_repo_cache_key(raw, hf_token)
     with _HUB_CACHE_LOCK:
         if cache_key in _GGUF_REPO_CACHE:
             return _GGUF_REPO_CACHE[cache_key]
-    repo = _discover_hf_repo_for_gguf(raw, hf_token=hf_token, timeout=timeout, limit=limit)
+    # A bridge / local-path identifier (``qwen3:8b``, ``~/.cache/.../X``) has no
+    # GGUF file to score, so its Hub search is ordered by downloads; a GGUF target
+    # keeps the historical (unsorted) request whose exact-file ladder decides.
+    sort_by_downloads = ".gguf" not in raw.lower()
+    repo = _discover_hf_repo_for_gguf(
+        raw, hf_token=hf_token, timeout=timeout, limit=limit, sort_by_downloads=sort_by_downloads
+    )
     with _HUB_CACHE_LOCK:
         _GGUF_REPO_CACHE[cache_key] = repo
     return repo
+
+
+def _hf_direct_repo_exists(repo_id: str, *, hf_token: str | None = None, timeout: float = HF_API_TIMEOUT_SEC) -> bool:
+    """True when ``GET /api/models/<repo_id>`` answers with that exact repo (any failure -> False)."""
+    ref = str(repo_id or "").strip()
+    if not ref:
+        return False
+    try:
+        data = _hf_api_json(f"{HF_API_MODELS_URL}/{ref}", hf_token=hf_token, timeout=timeout)
+    except Exception as exc:  # a stubbed/odd transport must not escape
+        logger.warning("HF direct lookup failed for %r: %s: %s", ref, type(exc).__name__, exc)
+        return False
+    if not isinstance(data, dict):
+        return False
+    return bool(str(data.get("id") or "").strip() or str(data.get("modelId") or "").strip())
 
 
 def _discover_hf_repo_for_gguf(
@@ -1364,25 +1660,59 @@ def _discover_hf_repo_for_gguf(
     hf_token: str | None = None,
     timeout: float = HF_API_TIMEOUT_SEC,
     limit: int = HF_SEARCH_LIMIT,
+    sort_by_downloads: bool | None = None,
 ) -> str | None:
-    """One UNMEMOIZED discovery run: GGUF header first, Hub search ladder second."""
+    """One UNMEMOIZED discovery run: GGUF header -> direct ``org/repo`` -> Hub search.
+
+    Every local source funnels through the SAME ladder here (2026-12-24): the
+    authoritative GGUF header first, then :func:`normalize_local_model_query`'s
+    ordered candidates — a direct Hub lookup for the ``org/repo`` shape, then the
+    scored search ladder over the bare stems.
+    """
     # 1) GGUF header first: authoritative and free (no HTTP at all).
     header_repo = _repo_id_from_gguf_header(raw)
     if header_repo:
         logger.info("Resolved local GGUF %r -> HF repo %r (GGUF header)", _gguf_file_name(raw), header_repo)
         return header_repo
 
-    # 2) Hub search on the quant-stripped stem(s).
-    stems = gguf_search_stems(raw)
-    if not stems:
+    # 2) Canonical candidates for ANY local shape (bridge id / HF cache dir /
+    #    local path / GGUF file name) — one vocabulary, every local source.
+    candidates = normalize_local_model_query(raw)
+    if not candidates:
         return None
+
+    # 3) DIRECT org/repo lookup: exact, one call, no fuzzy search (a namespaced
+    #    bridge id — "SparkLLM/Spark-X2.6-4B:latest" — resolves right here).
+    for cand in candidates:
+        if "/" not in cand:
+            continue
+        if _hf_direct_repo_exists(cand, hf_token=hf_token, timeout=timeout):
+            logger.info("Resolved local model %r -> HF repo %r (direct lookup)", raw, cand)
+            return cand
+
+    # 4) Hub search ladder on the bare stems (scored, popularity-ordered for
+    #    bridge / path targets — see ``resolve_hf_repo_for_gguf``).
+    stems: list[str] = []
+    for cand in candidates:
+        stem = cand.rsplit("/", 1)[-1]
+        if stem and stem not in stems:
+            stems.append(stem)
+    # A stem below ``HF_SEARCH_MIN_STEM_LEN`` matches every repo on the Hub, so
+    # short/junk identifiers (``".gguf"``, ``"v2"``) are dropped here and NEVER
+    # spend a round-trip (no ``or stems`` fallback).
+    searchable = [s for s in stems if len(s) >= HF_SEARCH_MIN_STEM_LEN]
+    if not searchable:
+        return None
+    if sort_by_downloads is None:
+        sort_by_downloads = ".gguf" not in str(raw).lower()
+    params_extra = {"sort": "downloads", "direction": "-1"} if sort_by_downloads else {}
     file_name = _gguf_file_name(raw)
-    for stem in stems:
+    for stem in searchable:
         for query in (f"{stem}-GGUF", stem):
             try:
                 data = _hf_api_json(
                     HF_API_MODELS_URL,
-                    params={"search": query, "limit": int(limit), "expand[]": "siblings"},
+                    params={"search": query, "limit": int(limit), "expand[]": "siblings", **params_extra},
                     hf_token=hf_token,
                     timeout=timeout,
                 )
@@ -1392,12 +1722,12 @@ def _discover_hf_repo_for_gguf(
             if not isinstance(data, list):
                 continue
             repo = _resolve_from_hits(
-                data, file_name=file_name, stems=stems, hf_token=hf_token, timeout=timeout
+                data, file_name=file_name, stems=searchable, hf_token=hf_token, timeout=timeout
             )
             if repo:
-                logger.info("Resolved local GGUF %r -> HF repo %r (search %r)", file_name, repo, query)
+                logger.info("Resolved local model %r -> HF repo %r (search %r)", file_name, repo, query)
                 return repo
-    logger.info("No Hugging Face repo found for local GGUF %r (offline or unmatched)", file_name)
+    logger.info("No Hugging Face repo found for local model %r (offline or unmatched)", file_name)
     return None
 
 
@@ -1481,22 +1811,41 @@ def collect_evidence(
     return evidence
 
 
-# --- Tier 1: Polars vectorized scoring ---------------------------------------------------
+# --- Tier 1: pure-Python weighted keyword scoring ----------------------------------------
 def _match_scores(
     evidence: dict[str, str],
     pattern_rows: list[dict],
     groups: list[str],
 ) -> dict[str, float]:
-    """Weighted literal keyword matching via Polars — the vectorized matching core.
+    """Weighted literal keyword matching — the pure-Python scoring core.
 
-    Builds a long-format keyword frame (group, lowercase pattern, weight, field)
-    joined against the evidence frame (each source field + an 'all' concatenation),
-    then scores with ``str.count_matches(pattern, literal=True)`` so one Rust pass
-    evaluates every (keyword × evidence) pair. Returns ``{group: weighted hits}``
-    for every group (0.0 when nothing matched).
+    Windows hardening (2026-12-24): this used to run through Polars (a
+    long-format keyword frame LEFT JOINed against the evidence frame, then
+    ``with_columns(str.count_matches(pattern, literal=True))`` +
+    ``group_by(...).sum()``); Polars' native Rust kernels inside
+    ``with_columns`` raised ``Windows fatal exception: access violation`` when
+    ``profile_model(...)`` ran on Streamlit's worker thread
+    (``_run_script_thread``, Python 3.12 / Windows). The IDENTICAL computation
+    now runs in pure Python — fuzz-verified bit-exact against the old Polars
+    path (values, ``float`` types, key ordering, float precision):
+
+    * the keyword-row build (blank-pattern filter, lowercase, weight coercion,
+      ``"all"`` field default) is unchanged;
+    * the evidence frame becomes a ``field -> [lowercased texts]`` map (blank
+      fields skipped) PLUS the unconditional ``"all"`` concatenation — kept as
+      a LIST so a literal ``"all"`` evidence key reproduces the old
+      duplicate-key left join exactly;
+    * hits = ``str.count(pattern)`` — the non-overlapping literal count,
+      identical to ``count_matches(pattern, literal=True)`` for the non-empty
+      patterns that survive the filter (a left-join null text counted 0);
+    * per-group totals accumulate ``hits * weight`` sequentially in
+      keyword-row order (the taxonomy weights are exact binary fractions, so
+      the sums are float-exact), and the final ``float(total or 0.0)``
+      normalization mirrors the old ``iter_rows`` loop.
+
+    Returns ``{group: weighted hits}`` for every group in ``groups`` (0.0 when
+    nothing matched), in ``groups`` order.
     """
-    import polars as pl  # lazy (cold-start task, 2026-12-23) — see module-top note
-
     scores = {g: 0.0 for g in groups}
     rows = [
         {
@@ -1510,28 +1859,28 @@ def _match_scores(
     ]
     if not rows:
         return scores
-    kw_df = pl.DataFrame(
-        rows,
-        schema={"group": pl.String, "pattern": pl.String, "weight": pl.Float64, "field": pl.String},
+    # Evidence-frame equivalent: field -> lowercased non-blank texts, then the
+    # unconditional "all" concatenation row (old ev_df build, byte-identical).
+    ev_by_field: dict[str, list[str]] = {}
+    for f, t in evidence.items():
+        if (t or "").strip():
+            ev_by_field.setdefault(str(f), []).append((t or "").lower())
+    ev_by_field.setdefault("all", []).append(
+        " ".join((t or "").lower() for t in evidence.values()).strip()
     )
-    ev_rows = [{"field": f, "text": (t or "").lower()} for f, t in evidence.items() if (t or "").strip()]
-    ev_rows.append(
-        {"field": "all", "text": " ".join((t or "").lower() for t in evidence.values()).strip()}
-    )
-    ev_df = pl.DataFrame(ev_rows, schema={"field": pl.String, "text": pl.String})
-    joined = kw_df.join(ev_df, on="field", how="left")
-    scored = joined.with_columns(
-        pl.col("text").fill_null("").str.count_matches(pl.col("pattern"), literal=True).alias("hits")
-    )
-    totals = scored.group_by("group").agg((pl.col("hits") * pl.col("weight")).sum().alias("score"))
-    for row in totals.iter_rows(named=True):
-        if row["group"] in scores:
-            scores[row["group"]] = float(row["score"] or 0.0)
+    totals: dict[str, float] = {}
+    for r in rows:
+        # Left join: a keyword whose field matched no evidence text scored 0.
+        for text in ev_by_field.get(r["field"], ()):
+            totals[r["group"]] = totals.get(r["group"], 0.0) + text.count(r["pattern"]) * r["weight"]
+    for g, total in totals.items():
+        if g in scores:
+            scores[g] = float(total or 0.0)
     return scores
 
 
 def score_specialties(evidence: dict[str, str], taxonomy: dict) -> dict[str, float]:
-    """Tier-1 specialty scores: weighted keyword hits per specialty (Polars)."""
+    """Tier-1 specialty scores: weighted keyword hits per specialty (pure Python)."""
     rows: list[dict] = []
     groups: list[str] = []
     for s in taxonomy.get("specialties", []):
@@ -1718,12 +2067,17 @@ def profile_model(
     ``use_local_hf_cache=True`` (default) an already-downloaded HF snapshot
     contributes ``config.json``/``README.md`` offline — disk-first, zero cost.
 
-    Local-GGUF Hub discovery (2026-12-23): when ``allow_network=True`` and the
-    target is a local GGUF file (``gguf_path`` or a ``.gguf`` ``model_id``),
-    :func:`resolve_hf_repo_for_gguf` recovers the file's official Hub repo and
+    Unified LOCAL Hub discovery (2026-12-23 -> 2026-12-24): when
+    ``allow_network=True`` and the target is NOT a clean ``org/model`` repo id,
+    :func:`resolve_hf_repo_for_gguf` recovers the model's official Hub repo and
     its ``README.md`` / tags / languages feed Tier-1 exactly like a repo-id
     profile's do (the resolved id is recorded as ``profile['hf_repo']``; the
-    cache KEY stays the canonical local file name). Offline or unmatched -> no
+    cache KEY stays the local identifier). That covers EVERY local source — a
+    GGUF file (``gguf_path`` or a ``.gguf`` ``model_id``), a local HF path / cache
+    directory, and an Ollama / LM Studio / Unsloth / vLLM / Custom-URL bridge
+    model whose id may still carry a registry tag (``qwen3:8b``,
+    ``SparkLLM/Spark-X2.6-4B:latest``) that :func:`normalize_local_model_query`
+    strips before the Hub is asked anything. Offline or unmatched -> no
     enrichment, no error.
 
     base_model card fallback (2026-12-24): a quantization / conversion repo
@@ -1756,21 +2110,26 @@ def profile_model(
             return cached_entry
 
     # Optional enrichment: network (opt-in) and local HF snapshot (disk-first).
-    is_repo = is_hf_repo_id(sid)
-    # Local-GGUF Hub discovery (2026-12-23): a downloaded GGUF has no ``org/``
-    # prefix, so without this the Hub half of the evidence (README.md / tags /
-    # languages) stayed unreachable for it. ``resolve_hf_repo_for_gguf`` recovers
-    # the OFFICIAL repo of the file (GGUF header ``general.repo_url`` first, then
-    # a quant-stripped Hub search) and the profile then ingests exactly the same
-    # evidence a repo-id profile gets. Network stays strictly opt-in and the
-    # result is best-effort: offline / unmatched -> "" and the profile is
-    # unchanged (the cache key stays the canonical local file name).
+    # A COLON-TAGGED id (``SparkLLM/Spark-X2.6-4B:latest``, ``qwen3:8b``) is a LOCAL
+    # BRIDGE identifier, never a Hub repo id: ``is_hf_repo_id`` only looks for a
+    # "/" and would mistake the namespaced shape for one, handing the tagged string
+    # to the Hub to 404 on. The colon guard keeps it on the discovery leg below.
+    is_repo = is_hf_repo_id(sid) and ":" not in sid
+    # Unified LOCAL discovery (2026-12-24): every NON-repo-id target enters
+    # ``resolve_hf_repo_for_gguf`` — a local GGUF file (2026-12-23), a local HF
+    # path / cache directory, an Ollama / LM Studio / Unsloth / vLLM bridge model
+    # and a Custom local-URL model alike. ``normalize_local_model_query`` inside
+    # the resolver turns all of those shapes into canonical Hub candidates, and
+    # the profile then ingests exactly the evidence a repo-id profile gets (Hub
+    # metadata + README.md + the upstream ``base_model`` card). Network stays
+    # strictly opt-in and the result is best-effort: offline / unmatched -> ""
+    # and the profile is unchanged (the cache key stays the local identifier).
     resolved_repo = ""
-    is_gguf = str(gguf_path or "").strip().lower().endswith(".gguf") or sid.lower().endswith(".gguf")
-    if allow_network and is_gguf and not is_repo:
+    if allow_network and not is_repo:
+        target = str(gguf_path or "").strip() or sid
         try:
             resolved_repo = str(
-                resolve_hf_repo_for_gguf(gguf_path or sid, hf_token=hf_token) or ""
+                resolve_hf_repo_for_gguf(target, hf_token=hf_token) or ""
             ).strip()
         except Exception as exc:  # discovery is an enrichment, never a failure mode
             logger.warning("HF repo discovery failed for %s: %s: %s", sid, type(exc).__name__, exc)

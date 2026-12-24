@@ -100,7 +100,6 @@ from app import (
     _attach_script_run_ctx,
     get_hardware_profile,
     model_selector,
-    render_chat_filter_toggle,
     render_progress_bar,
     render_sidebar,
 )
@@ -136,16 +135,15 @@ from core import model_profiler as mp
 from core.data_engine import WINNER_BASE, WINNER_GGUF, WINNER_TIE
 from core.hardware import recommended_context_size
 from core.installer import detect_platform, server_binary_name
-# Unified chat-capable filter (ROADMAP Priority-2 modality guard, 2026-12-21):
-# the minimal fallback judge picker guards typed model names with the SAME
-# classifier the main pickers use (assets/chat_model_filter.json).
-from core.model_filter import classify_api_model, format_non_chat_typed_note
 from core.runner import (
     ANTHROPIC_BASE_URL,
+    LocalRunnerJudgeClient,
     RunStopped,
     discover_gguf_models,
+    is_local_bridge_url,
     load_anthropic_model_catalog,
     make_stop_check,
+    resolve_bridge_api_key,
     resolve_local_api_key,
 )
 
@@ -429,15 +427,28 @@ def _render_judge_source_picker(pfx: str) -> dict:
 
 
 def _fallback_judge_source_picker(pfx: str) -> dict:
-    """Minimal cloud/endpoint picker (only used when the Arena module cannot load)."""
+    """Minimal cloud/local picker (only used when the Arena module cannot load).
+
+    The local branch embeds the ONE app-wide ``app.model_selector`` widget
+    UNCHANGED — the original, unrestricted three-option selector
+    (``Hugging Face ID / Path`` | ``OpenAI-Compatible API`` | ``Local GGUF
+    (models/)``; no ``allowed_sources``, no wrapper). The selected spec maps
+    onto the judge contract: ``"api"`` → ``kind="cloud"`` carrying the
+    selector-resolved ``base_url`` / ``api_key`` / model id (the standard
+    OpenAI-compatible client); ``"hf"`` / ``"gguf"`` → ``"local_hf"`` /
+    ``"local_gguf"`` for the built-in ``LocalRunnerJudgeClient`` — so
+    :func:`_judge_config_from_picker` consumes it unchanged.
+    """
     kind = st.radio(
         "Judge source",
         ["cloud", "local"],
         horizontal=True,
         key=f"{pfx}_kind",
-        format_func=lambda k: "☁️ Cloud (sidebar judge model)" if k == "cloud" else "💻 Local endpoint",
+        format_func=lambda k: "☁️ Cloud (sidebar judge model)" if k == "cloud" else "🖥️ Local model",
     )
-    base_url, local_model, ok = "", None, True
+    base_url, local_model, gguf_path, hf_model, ok = "", None, "", "", True
+    resolved_api_key = ""
+    cloud_provider = "openai"
     if kind == "cloud":
         judge_id = str(st.session_state.get("judge_model", "") or "")
         api_key = str(st.session_state.get("openai_api_key", "") or "").strip()
@@ -446,23 +457,50 @@ def _fallback_judge_source_picker(pfx: str) -> dict:
             st.warning("No OpenAI API Key set in the sidebar.")
         ok = bool(judge_id and api_key)
     else:
-        # 💬 modality guard (non-cloud source, 2026-12-21): default-ON toggle +
-        # classify_api_model check on the TYPED model name — a clearly non-chat
-        # target is blocked with the localized warning (turning the filter off
-        # is the documented escape hatch), mirroring model_selector's HF branch.
-        _chat_only = render_chat_filter_toggle(pfx)
-        _lang = str(st.session_state.get("judge_lang", "tr") or "tr")
-        base_url = st.text_input("Base URL", key=f"{pfx}_url", placeholder="http://localhost:11434/v1")
-        local_model = st.text_input("Model name", key=f"{pfx}_model")
-        blocked = False
-        if _chat_only and local_model:
-            verdict = classify_api_model(local_model)
-            if not verdict.is_chat:
-                st.warning(format_non_chat_typed_note(local_model, verdict.category, lang=_lang))
-                blocked = True
-        ok = bool(base_url and local_model) and not blocked
+        _spec = model_selector(
+            "Local model",
+            f"{pfx}_local",
+            discover_gguf_models(BASE_DIR / "models"),
+        )
+        _stype = str((_spec or {}).get("type") or "").strip().lower()
+        _svalue = str((_spec or {}).get("value") or "").strip()
+        if _stype == "api" and _svalue:
+            # "OpenAI-Compatible API" pick — the standard OpenAI-compatible
+            # client with the selector-resolved endpoint + credential + model
+            # id (kind="cloud"). LOCAL bridge endpoints (Ollama / LM Studio /
+            # Unsloth / Custom) are keyless by design: an empty credential
+            # resolves to the .env family key or the "not-needed" placeholder
+            # (``resolve_bridge_api_key``) so ``OpenAI(...)`` never raises on
+            # it; a CLOUD endpoint without a key stays "not configured".
+            _abase = str((_spec or {}).get("base_url") or "").strip()
+            _a_key = str((_spec or {}).get("api_key") or "").strip()
+            if _abase and not _a_key:
+                _a_key = resolve_bridge_api_key(_abase)
+            if _abase and _a_key:
+                kind = "cloud"
+                base_url = _abase
+                local_model = _svalue
+                resolved_api_key = _a_key
+                cloud_provider = "anthropic" if _abase == ANTHROPIC_BASE_URL else "openai"
+                ok = True
+            else:
+                # No credential resolved (the selector already warned).
+                ok = False
+        elif _stype == "hf" and _svalue:
+            kind = "local_hf"
+            hf_model = _svalue
+            ok = True
+        elif _stype == "gguf" and _svalue:
+            kind = "local_gguf"
+            gguf_path = _svalue
+            ok = True
+        else:
+            # Nothing selectable (empty disk / filter hid everything — the
+            # selector already rendered the actionable warning for both).
+            ok = False
     return {"kind": kind, "base_url": base_url, "local_model": local_model,
-            "gguf": "", "hf_model": "", "ok": ok}
+            "gguf": gguf_path, "hf_model": hf_model, "ok": ok,
+            "api_key": resolved_api_key, "cloud_provider": cloud_provider}
 
 
 def _judge_config_from_picker(picker: dict) -> ej.JudgeConfig | None:
@@ -485,24 +523,47 @@ def _judge_config_from_picker(picker: dict) -> ej.JudgeConfig | None:
                 base_url=ANTHROPIC_BASE_URL,
                 lang=lang,
             )
+        # Cloud judge resolved by the pickers' model_selector (the ORIGINAL,
+        # unrestricted three-option widget — an "OpenAI-Compatible API" pick
+        # arrives as kind="cloud" carrying the selector-resolved base_url /
+        # api_key / model id): those win over the sidebar judge when present;
+        # otherwise the historical sidebar values apply.
+        _picked_model = str(picker.get("local_model") or "").strip()
+        _picked_key = str(picker.get("api_key") or "").strip()
+        _picked_base = str(picker.get("base_url") or "").strip()
+        if _picked_model or _picked_key or _picked_base:
+            # LOCAL bridge endpoint judge (Ollama / LM Studio / Unsloth /
+            # Custom URL picked through model_selector's "OpenAI-Compatible
+            # API" source — the clean successor of the legacy endpoint
+            # mechanism): route through core.eval_judge's ENDPOINT loop, whose
+            # clients target ``cfg.base_url`` and resolve the family key. The
+            # cloud loop's client would IGNORE base_url and send a local judge
+            # to api.openai.com with the "not-needed" placeholder.
+            if _picked_base and is_local_bridge_url(_picked_base):
+                return ej.JudgeConfig(
+                    source=ej.JUDGE_SOURCE_LOCAL,
+                    model=_picked_model,
+                    base_url=_picked_base,
+                    api_key=_picked_key,
+                    lang=lang,
+                )
+            return ej.JudgeConfig(
+                source=ej.JUDGE_SOURCE_CLOUD,
+                model=_picked_model or str(st.session_state.get("judge_model", "") or "").strip(),
+                api_key=_picked_key or str(st.session_state.get("openai_api_key", "") or "").strip(),
+                base_url=_picked_base,
+                lang=lang,
+            )
         return ej.JudgeConfig(
             source=ej.JUDGE_SOURCE_CLOUD,
             model=str(st.session_state.get("judge_model", "") or "").strip(),
             api_key=str(st.session_state.get("openai_api_key", "") or "").strip(),
             lang=lang,
         )
-    if kind == ej.JUDGE_SOURCE_LOCAL:
-        return ej.JudgeConfig(
-            source=ej.JUDGE_SOURCE_LOCAL,
-            model=str(picker.get("local_model") or ""),
-            base_url=str(picker.get("base_url") or ""),
-            # .env key forwarding (2026-12-21 .env-key task): the picker already
-            # resolved the endpoint credential (sidebar Custom API Key ->
-            # UNSLOTH_API_KEY/UNSLOTH_TOKEN, OLLAMA_API_KEY, LM_STUDIO_API_KEY ->
-            # "not-needed"); the session custom key stays as the last resort.
-            api_key=str(picker.get("api_key") or st.session_state.get("api_custom_key", "") or ""),
-            lang=lang,
-        )
+    # NOTE (2026-12-24 unification task): the old ``ej.JUDGE_SOURCE_LOCAL``
+    # (external OpenAI-compatible endpoint) branch is GONE — the pickers can
+    # no longer produce a "local" endpoint kind; local models arrive as
+    # "local_gguf" / "local_hf" specs for the BUILT-IN runners below.
     if kind == ej.JUDGE_SOURCE_LOCAL_GGUF:
         return ej.JudgeConfig(
             source=ej.JUDGE_SOURCE_LOCAL_GGUF,
@@ -677,6 +738,11 @@ _TIER2_PANEL_HEADLINE = "#### 🧠 Tier-2 LLM model-card analysis"
 _TIER2_POLL_SEC = 0.2
 _TIER2_WATCHDOG_SEC = 900.0
 _TIER2_JUDGE_SLOT = "a"
+# 🖥️ Local-model judge output budget (2026-12-24 unification task): Tier-2
+# model-card analyses are long structured summaries — the LocalRunnerJudgeClient
+# gets this generous default when the completion request carries no
+# ``max_tokens`` of its own (>= 2500 by the runner's contract).
+TIER2_LOCAL_MAX_TOKENS = 3000
 _TIER2_STAGE_WEIGHTS: dict[str, float] = {"fetch": 0.25, "analyze": 0.75}
 _TIER2_STAGE_TEXT: dict[str, dict[str, str]] = {
     "fetch": {"tr": "README alınıyor", "en": "Fetching README"},
@@ -853,18 +919,25 @@ def _render_llm_analysis(profile: dict, model_label: str | None = None) -> None:
 
 
 def _tier2_judge_target(slot: str) -> dict | None:
-    """Resolve the Tier-2 judge for one profiler card: cloud judge OR local endpoint.
+    """Resolve the Tier-2 judge for one profiler card: cloud judge OR local model.
 
-    Returns ``{"client", "model", "label"}``, or None when the chosen source is
-    not configured (a caption explains what is missing). Cloud offers a provider
-    selector (2026-12-21 Anthropic task): **OpenAI** needs the sidebar
-    **OpenAI API Key** + judge model; **Anthropic (Claude)** resolves the sidebar
-    Anthropic key (→ ``ANTHROPIC_API_KEY``) and a Claude model from the externalized
-    catalog (``assets/anthropic_models.json``) and talks to
-    ``https://api.anthropic.com/v1``. The **Local endpoint** option
-    (Ollama / LM Studio / Unsloth / vLLM / custom — Fix 2, 2026-12-21) reuses
-    the sidebar-configured server URLs plus a model name typed in the card.
-    Every option goes through the same ``_create_completion`` path (convention #3).
+    Returns ``{"client", "model", "label"}`` (cloud: a ready OpenAI-SDK client;
+    🖥️ local: ``"client": None`` plus a ``"runner_spec"`` the worker turns into
+    a :class:`~core.runner.LocalRunnerJudgeClient`), or None when the chosen
+    source is not configured (a caption explains what is missing). Cloud offers
+    a provider selector (2026-12-21 Anthropic task): **OpenAI** needs the
+    sidebar **OpenAI API Key** + judge model; **Anthropic (Claude)** resolves
+    the sidebar Anthropic key (→ ``ANTHROPIC_API_KEY``) and a Claude model from
+    the externalized catalog (``assets/anthropic_models.json``) and talks to
+    ``https://api.anthropic.com/v1``. The **🖥️ Local model** option embeds the
+    ONE app-wide ``app.model_selector`` widget UNCHANGED — the original,
+    unrestricted three-option selector (``Hugging Face ID / Path`` |
+    ``OpenAI-Compatible API`` | ``Local GGUF (models/)``): an ``"api"`` pick
+    routes to the standard OpenAI-compatible client (``spec["base_url"]`` /
+    ``spec["api_key"]`` / ``spec["value"]``), while ``"hf"`` / ``"gguf"``
+    picks run through the BUILT-IN runner (``LocalRunnerJudgeClient``; llama.cpp
+    / Transformers) — no external server is configured or started. Every cloud
+    option goes through the same ``_create_completion`` path (convention #3).
     """
     _use_openai()  # lazy: the SDK is only needed to build a Tier-2 judge client
     source = st.radio(
@@ -872,7 +945,7 @@ def _tier2_judge_target(slot: str) -> dict | None:
         ["cloud", "local"],
         horizontal=True,
         key=f"eval2_tier2_src_{slot}",
-        format_func=lambda k: "☁️ Cloud judge (sidebar)" if k == "cloud" else "💻 Local endpoint",
+        format_func=lambda k: "☁️ Cloud judge (sidebar)" if k == "cloud" else "🖥️ Local model",
         help="Which judge performs the optional Tier-2 model-card analysis. "
              "Tier-1 profiling above always stays fully offline.",
     )
@@ -919,7 +992,7 @@ def _tier2_judge_target(slot: str) -> dict | None:
         if not (api_key and judge_model):
             st.caption(
                 "✨ Tier-2 model-card analysis needs the sidebar **OpenAI API Key** + judge "
-                "model (cloud judge) — or switch to a **💻 Local endpoint**. "
+                "model (cloud judge) — or switch to a **🖥️ Local model**. "
                 "Tier-1 above already works fully offline."
             )
             return None
@@ -928,55 +1001,69 @@ def _tier2_judge_target(slot: str) -> dict | None:
             "model": judge_model,
             "label": f"cloud judge `{judge_model}`",
         }
-    # 💻 Local OpenAI-compatible endpoint (URLs come from the sidebar API-server config).
-    # Unsloth default = http://127.0.0.1:8888/v1 (IPv4 loopback — Studio's official
-    # Windows bind; 2026-12-21 task) when the sidebar key is missing.
-    presets = {
-        "Ollama": str(st.session_state.get("api_ollama_url", "") or "").strip(),
-        "LM Studio": str(st.session_state.get("api_lmstudio_url", "") or "").strip(),
-        "Unsloth / vLLM": str(
-            st.session_state.get("api_unsloth_url", "http://127.0.0.1:8888/v1") or ""
-        ).strip(),
-        "Custom URL": str(st.session_state.get("api_custom_url", "") or "").strip(),
-    }
-    preset = st.selectbox("Local server", list(presets.keys()), key=f"eval2_tier2_srv_{slot}")
-    base_url = presets[preset]
-    if not base_url:
-        base_url = st.text_input(
-            "Base URL", key=f"eval2_tier2_url_{slot}", placeholder="http://localhost:8080/v1"
-        ).strip()
-    local_model = st.text_input(
-        "Model name", key=f"eval2_tier2_model_{slot}", placeholder="e.g. qwen2.5-coder:7b",
-        help="Model id exactly as served by the local OpenAI-compatible endpoint.",
-    ).strip()
-    if not (base_url and local_model):
-        st.caption(
-            "✨ Enter the local endpoint's model name (and a base URL when using a "
-            "custom server) to enable Tier-2 analysis."
-        )
-        return None
-    if not base_url.endswith("/v1"):
-        base_url = f"{base_url}/v1"
-    return {
-        "client": OpenAI(
-            base_url=base_url,
-            # .env key resolution (2026-12-22 audit, task 6): the sidebar Custom
-            # API Key wins; otherwise the family env var from .env
-            # (UNSLOTH_API_KEY → UNSLOTH_TOKEN for the Unsloth family,
-            # OLLAMA_API_KEY, LM_STUDIO_API_KEY) → "not-needed" — the SAME
-            # resolution the "List models" probe and the Arena judge picker
-            # use, so a keyless local server (Studio keyless access, plain
-            # Ollama) just works for Tier-2 analysis too.
-            api_key=resolve_local_api_key(
-                base_url,
-                server_label=str(preset),
-                explicit=str(st.session_state.get("api_custom_key", "") or ""),
+    # 🖥️ Local model — the ONE app-wide selector embedded UNCHANGED:
+    # ``app.model_selector(...)`` with NO source restriction — the original,
+    # canonical three-option widget (``Hugging Face ID / Path`` |
+    # ``OpenAI-Compatible API`` | ``Local GGUF (models/)``; 💬 chat-only
+    # toggle, HF Repo ID / Local Path / Search Keyword input with [HF Cache] /
+    # [Local models/] matching + HF Hub search/download, pill badges) — the
+    # EXACT same component Model A / Model B use. Routing of the selected
+    # spec: ``"api"`` → the standard OpenAI-compatible client
+    # (``spec["base_url"]`` / ``spec["api_key"]`` / ``spec["value"]``);
+    # ``"hf"`` / ``"gguf"`` → captured as ``runner_spec`` — the worker
+    # (:func:`_tier2_worker`) turns it into a ``LocalRunnerJudgeClient`` that
+    # runs the model through the BUILT-IN runners (llama.cpp / Transformers);
+    # no external server is configured or started.
+    _spec = model_selector(
+        "Local model",
+        f"eval2_tier2_local_{slot}",
+        discover_gguf_models(BASE_DIR / "models"),
+    )
+    _stype = str((_spec or {}).get("type") or "").strip().lower()
+    _value = str((_spec or {}).get("value") or "").strip()
+    if _stype == "api" and _value:
+        # "OpenAI-Compatible API" pick — the standard OpenAI-compatible client
+        # with the selector-resolved endpoint + credential + model id. The
+        # restored LOCAL bridge presets (Ollama / LM Studio / Unsloth / Custom)
+        # are keyless by design: an empty local credential resolves through
+        # ``resolve_bridge_api_key`` to the .env family key or the "not-needed"
+        # placeholder so ``OpenAI(...)`` never raises on it, while a CLOUD /
+        # generic endpoint with no key stays "not configured" (the selector
+        # already rendered the actionable warning; ``OpenAI(api_key="")``
+        # raises in the SDK).
+        _base_url = str((_spec or {}).get("base_url") or "").strip()
+        _api_key = str((_spec or {}).get("api_key") or "").strip()
+        if not _base_url:
+            return None
+        if not _api_key:
+            _api_key = resolve_bridge_api_key(_base_url)
+        if not _api_key:
+            return None
+        return {
+            "client": OpenAI(
+                base_url=_base_url, api_key=_api_key, timeout=120.0, max_retries=1
             ),
-            timeout=120.0,
-            max_retries=1,
-        ),
-        "model": local_model,
-        "label": f"local endpoint `{local_model}` @ {base_url}",
+            "model": _value,
+            "label": (
+                f"local endpoint `{_value}` @ {_base_url}"
+                if is_local_bridge_url(_base_url)
+                else f"cloud judge `{_value}`"
+            ),
+        }
+    if not (_stype in ("gguf", "hf") and _value):
+        # Nothing selectable (empty disk / filter hid everything — the selector
+        # already rendered the actionable warning for both cases).
+        return None
+    return {
+        # The worker builds a LocalRunnerJudgeClient from ``runner_spec``.
+        "client": None,
+        "runner_spec": {
+            "type": _stype,
+            "value": _value,
+            "label": str((_spec or {}).get("label") or _value),
+        },
+        "model": _value,
+        "label": f"local `{(_spec or {}).get('label') or _value}`",
     }
 
 
@@ -1048,6 +1135,49 @@ def _is_local_gguf_target(model_id: str) -> bool:
     return str(model_id or "").strip().lower().endswith(".gguf")
 
 
+def _is_local_source_spec(spec: dict | None) -> bool:
+    """True when a ``model_selector`` spec points at a LOCAL model (ANY source).
+
+    The Tier-1 evidence unification (2026-12-24): the Hub enrichment used to be
+    gated on a ``.gguf`` suffix alone, so a model picked from an
+    "OpenAI-Compatible API" LOCAL bridge — Ollama (:11434), LM Studio (:1234),
+    Unsloth / vLLM (:8888/:8000) or a Custom loopback / ``.local`` URL — was
+    profiled with ``allow_network=False``: no repo, no ``README.md``, no tags,
+    i.e. "General Chat — Confidence 0% / Evidence sources: 1" on the card even
+    though the very same model ships a rich card on huggingface.co. Every local
+    source now counts:
+
+    * ``type == "gguf"`` — the "Local GGUF (models/)" picker AND every on-disk
+      GGUF the scanner found (HF cache / ``models/`` / LM Studio / Ollama blobs);
+    * ``type == "hf"`` whose value is a LOCAL path or anything that is not a
+      clean ``org/model`` repo id (a registry-tagged id, a display string).
+      A clean Hub id is repo-native — it needs no DISCOVERY and ``profile_model``
+      already reads its local HF-cache snapshot — so it keeps the offline-safe
+      default and the profile cache serves it;
+    * ``type == "api"`` on a LOCAL bridge (``is_local_bridge_url``).
+
+    CLOUD endpoints stay untouched: ``api.openai.com``, ``api.anthropic.com`` and
+    any third-party host are NOT local bridges, so their specs keep
+    ``allow_network=False`` (no credential-less call to a paid API, and no
+    model name leaking from a cloud tenant into a Hub search).
+    """
+    if not isinstance(spec, dict):
+        return False
+    stype = str(spec.get("type") or "").strip().lower()
+    value = mp.strip_gguf_display_labels(str(spec.get("value") or ""))
+    if not value:
+        return False
+    if stype == "gguf":
+        return True
+    if stype == "hf":
+        # A clean ``org/model`` Hub id is repo-native (no discovery needed); a
+        # local path / HF-cache pick / registry-tagged id is a LOCAL model.
+        return not mp.is_hf_repo_id(value) or ":" in value
+    if stype == "api":
+        return is_local_bridge_url(str(spec.get("base_url") or ""))
+    return False
+
+
 def _cached_hub_enriched_profile(model_id: str) -> dict | None:
     """Cached Tier-1 card whose Hub evidence is ALREADY ingested, else ``None``.
 
@@ -1083,21 +1213,28 @@ def _profile_spec(spec: dict | None) -> tuple[dict | None, str]:
     models BEFORE choosing a layout (dual columns vs. a single attributed card)
     without profiling twice or emitting widgets in a mode-dependent order.
 
-    Tier-1 Hub enrichment (2026-12-23): a LOCAL GGUF target is profiled with
-    ``allow_network=True`` so ``mp.profile_model`` discovers its official Hugging
-    Face repo and ingests that repo's README / tags / languages — the very same
-    evidence a repo-id profile gets — instead of scoring the file blind on its
-    name and GGUF header alone. The session's HF token (sidebar) is forwarded.
-    Plain ``org/model`` repo ids keep the offline-safe ``allow_network=False``
-    default: they are already cache hits whenever the card exists. A card that
-    ALREADY carries ``hf_repo`` for the current taxonomy version short-circuits
-    through :func:`_cached_hub_enriched_profile`, so the Hub is touched at most
-    once per session per GGUF instead of once per rerun.
+    Tier-1 Hub enrichment (2026-12-23 -> UNIFIED 2026-12-24): EVERY local model
+    is profiled with ``allow_network=True`` so ``mp.profile_model`` discovers its
+    official Hugging Face repo and ingests that repo's README / tags / languages
+    (plus the upstream ``base_model`` card) — the very same evidence a repo-id
+    profile gets — instead of scoring it blind on its name alone. "Local" covers
+    every source (see :func:`_is_local_source_spec`): local GGUF files, local HF
+    paths / cache picks AND the OpenAI-compatible LOCAL bridges (Ollama, LM
+    Studio, Unsloth / vLLM, Custom local URL). The session's HF token (sidebar)
+    is forwarded. Cloud API specs (``api.openai.com`` / ``api.anthropic.com`` /
+    any third-party host) and clean ``org/model`` repo ids keep the offline-safe
+    ``allow_network=False`` default: the first must never be enriched through a
+    credential-less Hub call, the second is repo-native and already a cache hit.
+    A card that ALREADY carries ``hf_repo`` for the current taxonomy version
+    short-circuits through :func:`_cached_hub_enriched_profile`, so the Hub is
+    touched at most once per session per local model instead of once per rerun
+    (``profile_model(allow_network=True)`` deliberately bypasses its own cache
+    read, which is exactly why that fast path exists).
     """
     model_id, gguf_path = _profile_target(spec)
     if not model_id:
         return None, ""
-    is_local_gguf = _is_local_gguf_target(model_id)
+    allow_network = _is_local_source_spec(spec)
     try:
         cached = _cached_hub_enriched_profile(model_id)
         if cached is not None:  # already enriched -> zero Hub traffic on reruns
@@ -1105,7 +1242,7 @@ def _profile_spec(spec: dict | None) -> tuple[dict | None, str]:
         profile = mp.profile_model(
             model_id,
             gguf_path=gguf_path,
-            allow_network=is_local_gguf,
+            allow_network=allow_network,
             hf_token=st.session_state.get("hf_token", ""),
         )
     except Exception as exc:  # profiler must never break the page (convention #8)
@@ -1621,6 +1758,13 @@ def _tier2_worker(state: dict, ctx: dict) -> None:
     lang = str(ctx.get("lang") or "tr")
     hf_token = ctx.get("hf_token") or None
     client = ctx.get("client")
+    # 🖥️ Local-model judge (2026-12-24 unification task): the spec captured by
+    # ``_start_tier2_job`` becomes an OpenAI-SDK-shaped client over the
+    # BUILT-IN runner inside the try block below; ``local_client`` is closed
+    # (guarded) in the finally — the runner's ``close()`` is a safety no-op
+    # (every create() cleans up its own server process / weights).
+    runner_spec = ctx.get("runner_spec")
+    local_client = None
     model_name = str(ctx.get("model_name") or "")
     stop_event = state.get("stop_event")
     stop_check = make_stop_check(stop_event)
@@ -1635,6 +1779,15 @@ def _tier2_worker(state: dict, ctx: dict) -> None:
         state["current_label"] = label
 
     try:
+        if runner_spec:
+            local_client = LocalRunnerJudgeClient(
+                runner_spec,
+                server_bin=ctx.get("server_bin"),
+                hf_token=ctx.get("hf_token", ""),
+                should_stop=stop_check,
+                max_tokens=TIER2_LOCAL_MAX_TOKENS,
+            )
+            client = local_client
         for idx, tgt in enumerate(targets, start=1):
             # Defensive canonicalization: targets normally arrive canonical from
             # ``_tier2_targets``, but a full-path id here would cache the
@@ -1745,6 +1898,11 @@ def _tier2_worker(state: dict, ctx: dict) -> None:
         state["exc_type"] = type(exc).__name__
         status = "error"
     finally:
+        if local_client is not None:
+            try:
+                local_client.close()  # guarded — never mask the worker's own result
+            except Exception:  # pragma: no cover — defensive
+                logger.warning("Tier-2 LocalRunnerJudgeClient.close() raised", exc_info=True)
         state["notes"] = notes
         state["done_n"] = done_n
         state["status_final"] = status
@@ -1788,10 +1946,17 @@ def _start_tier2_job(targets: list[dict], judge: dict) -> None:
     }
     st.session_state["eval2_tier2_state"] = state
     st.session_state["eval2_tier2_notes"] = None
+    # 🖥️ Local-model judge (2026-12-24 unification task): the picker returns
+    # ``client=None`` + a ``runner_spec``; the worker builds the
+    # LocalRunnerJudgeClient from it (server_bin resolved HERE on the script
+    # thread — session_state is never touched from the daemon).
+    runner_spec = judge.get("runner_spec")
     ctx = {
         "targets": [dict(t) for t in targets],
         "lang": lang,
         "client": judge.get("client"),
+        "runner_spec": runner_spec,
+        "server_bin": str(_server_bin()) if runner_spec else None,
         "model_name": str(judge.get("model") or ""),
         "hf_token": str(st.session_state.get("hf_token", "") or "").strip() or None,
     }

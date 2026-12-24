@@ -249,14 +249,21 @@ def test_app_anthropic_preset_branch_has_no_custom_key_fallback():
 
 def test_eval_lab_anthropic_judge_config_has_no_custom_key_fallback():
     """Static guard: pages/2_Eval_Lab.py's judge-config builder maps the
-    Anthropic provider onto ANTHROPIC_BASE_URL with the picker-resolved key —
-    the ``api_custom_key`` session fallback stays in the LOCAL branch only."""
+    Anthropic provider onto ANTHROPIC_BASE_URL with the picker-resolved key.
+    The 2026-12-24 unified-selector refactor REMOVED the legacy endpoint
+    ``JUDGE_SOURCE_LOCAL`` branch (with its ``api_custom_key`` fallback) along
+    with the whole external-server mechanism — the anchor is now the GGUF
+    branch, and the segment between the Anthropic branch and it must stay
+    free of ``api_custom_key``."""
     src = EVAL_PY.read_text(encoding="utf-8")
     start = src.index('if provider == "anthropic":')
-    end = src.index("if kind == ej.JUDGE_SOURCE_LOCAL:", start)
+    end = src.index("if kind == ej.JUDGE_SOURCE_LOCAL_GGUF:", start)
     segment = src[start:end]
     assert "api_custom_key" not in segment
     assert "ANTHROPIC_BASE_URL" in segment
+    # The legacy endpoint judge source is gone from the builder entirely.
+    assert "ej.JUDGE_SOURCE_LOCAL\n" not in src
+    assert 'kind == ej.JUDGE_SOURCE_LOCAL:' not in src
 
 
 # --- 3. core.telemetry: port-0 direct bind, OSError -> "", CORS + PNA grant ----------------------

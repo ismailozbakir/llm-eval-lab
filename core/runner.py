@@ -1712,6 +1712,58 @@ def resolve_local_api_key(
     return default
 
 
+#: Placeholder bearer for keyless LOCAL OpenAI-compatible bridges (Ollama /
+#: LM Studio / Unsloth Studio keyless access / Custom endpoints ignore it).
+#: The OpenAI SDK REFUSES empty credentials (``OpenAI(api_key="")`` raises
+#: ``OpenAIError: Missing credentials...`` — verified on openai 3.67.0), so an
+#: empty local key must never reach ``OpenAI(...)`` raw.
+LOCAL_API_KEY_PLACEHOLDER = "not-needed"
+
+
+def is_local_bridge_url(base_url: str) -> bool:
+    """True when ``base_url`` is a LOCAL OpenAI-compatible bridge endpoint.
+
+    The "OpenAI-Compatible API" source reaches local models through local
+    bridges — the Ollama (``:11434``) / LM Studio (``:1234``) / Unsloth-vLLM
+    (``:8888``/``:8000``/unsloth/vllm) credential families AND Custom URLs on
+    loopback / ``.local`` LAN hosts (keyless by design). Cloud hosts (OpenAI /
+    Anthropic) and generic third-party endpoints are NOT local bridges: an
+    empty credential there means "not configured", never a placeholder.
+    """
+    url = (base_url or "").strip()
+    if not url:
+        return False
+    family = local_api_key_family(url)
+    if family:
+        return family in ("ollama", "lmstudio", "unsloth")
+    # Family-less endpoint: loopback / .local hosts are local bridges (the
+    # Custom URL preset); cloud hosts and anything else are not.
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return (
+        host in ("localhost", "::1")
+        or host.startswith("127.")
+        or host.endswith(".local")
+    )
+
+
+def resolve_bridge_api_key(base_url: str) -> str:
+    """Credential for an "api"-spec endpoint that may be a LOCAL bridge.
+
+    LOCAL bridge endpoints (see :func:`is_local_bridge_url`) resolve the .env
+    family key (``OLLAMA_API_KEY`` / ``LM_STUDIO_API_KEY`` /
+    ``UNSLOTH_API_KEY``→``UNSLOTH_TOKEN``) and fall back to
+    :data:`LOCAL_API_KEY_PLACEHOLDER` — so ``OpenAI(...)`` never raises on an
+    empty local key. Cloud hosts and family-less non-loopback endpoints keep
+    ``""`` ("key missing" = not configured; the callers warn / degrade).
+    """
+    if not is_local_bridge_url(base_url):
+        return ""
+    return resolve_local_api_key(base_url) or LOCAL_API_KEY_PLACEHOLDER
+
+
 class UnslothAuthRejectedError(RuntimeError):
     """Unsloth-family endpoint is reachable but answered HTTP 401/403 (auth rejected).
 
@@ -2064,7 +2116,21 @@ def fetch_openai_models(
             raise RunStopped("Model listing cancelled by user.")
         if progress_cb is not None:
             progress_cb("Querying /v1/models...")
-        client = OpenAI(base_url=clean_url, api_key=key, timeout=timeout, max_retries=0)
+        # Anthropic probe header (2026-12-24 fix): the Anthropic API rejects
+        # every request WITHOUT the versioned ``anthropic-version`` header —
+        # including the OpenAI-compatible ``/v1/models`` listing — with
+        # "400 - anthropic-version: header is required", which used to log the
+        # console's "Anthropic /v1/models probe failed (...)" line and silently
+        # degrade to the bundled catalog. Send it for the Anthropic family
+        # ONLY — the OpenAI-cloud / local-endpoint probes are untouched.
+        _probe_headers = (
+            {"default_headers": {"anthropic-version": "2023-06-01"}}
+            if anthropic_family else {}
+        )
+        client = OpenAI(
+            base_url=clean_url, api_key=key, timeout=timeout, max_retries=0,
+            **_probe_headers,
+        )
         models = sorted({m.id for m in client.models.list().data if getattr(m, "id", None)})
         if models:
             return models
@@ -4312,3 +4378,198 @@ def run_hf_batch(
             del tokenizer
         free_vram()
 
+
+# --- Built-in local runner judge client (2026-12-24 unification task) --------------------
+# The legacy Tier-2 / judge "local endpoint" mechanism required an EXTERNAL
+# OpenAI-compatible server (Ollama / LM Studio / Unsloth / vLLM / custom URL) to
+# be up and reachable — when none was running, every analysis died with
+# ``APIConnectionError: Connection error.``. The unified mechanism picks models
+# from the on-disk discovery (``[HF Cache]`` / ``[Local models/]`` — the shared
+# ``search_local_models`` / ``discover_local_models`` scanner behind the rich UI
+# selector) and executes them through THIS module's built-in runners:
+# ``run_gguf_batch`` (llama.cpp) and ``run_hf_batch`` (Transformers). No
+# external server is configured, started, or needed anywhere in the path.
+
+#: Context window for built-in runner judge completions. Tier-2 model-card
+#: analysis sends a smart-truncated card (<= 15K chars ~ <= 6K tokens, Turkish
+#: inflates ~1.3x) PLUS a generous >= 2500-token structured output budget, so
+#: the judge context is generous by design (the local SUITE judge uses 8192
+#: for much shorter pairwise prompts — ``core.eval_judge.LOCAL_JUDGE_CONTEXT_SIZE``).
+LOCAL_RUNNER_JUDGE_CONTEXT_SIZE = 16_384
+
+
+class _LocalRunnerCompletionsShim:
+    """``client.chat.completions`` surface — routes every completion to the built-in runner."""
+
+    def __init__(self, owner: "LocalRunnerJudgeClient") -> None:
+        self._owner = owner
+
+    def create(self, **kwargs: Any) -> Any:
+        return self._owner._run_completion(kwargs)
+
+
+class _LocalRunnerChatShim:
+    """``client.chat`` surface (OpenAI-SDK shape: ``chat.completions.create``)."""
+
+    def __init__(self, owner: "LocalRunnerJudgeClient") -> None:
+        self.completions = _LocalRunnerCompletionsShim(owner)
+
+
+class LocalRunnerJudgeClient:
+    """OpenAI-SDK-shaped completion client over the BUILT-IN local runner.
+
+    Drop-in ``client`` for the project's single completion path
+    (``_create_completion`` -> ``client.chat.completions.create``): the Tier-2
+    model-card analysis (and any other judge call) can be routed to a model
+    that is ALREADY ON DISK without configuring or starting an external
+    server — the legacy Ollama / LM Studio / manual model-name mechanism is
+    gone for good.
+
+    ``spec`` — one entry of the on-disk discovery (``search_local_models`` /
+    ``discover_local_models`` results, i.e. what the shared UI selector
+    returns)::
+
+        {"type": "gguf" | "hf", "value": <gguf path | HF repo id>, "label": ...}
+
+    * ``gguf`` -> :func:`run_gguf_batch`: starts ``tools/llama-server`` for the
+      call, verifies it serves the expected model, and shuts it down again —
+      the exact path Model A / Model B GGUF runs use.
+    * ``hf``   -> :func:`run_hf_batch`: Transformers + chat template — the
+      exact path HF-cache safetensors runs use.
+
+    Generous budgets by design: ``max_tokens`` comes from the caller (Tier-2
+    passes ``TIER2_LOCAL_MAX_TOKENS`` >= 2500), ``context_size`` defaults to
+    :data:`LOCAL_RUNNER_JUDGE_CONTEXT_SIZE` and ``request_timeout`` to 900 s so
+    long CPU generations are never cut off. ``should_stop`` is forwarded
+    (convention #2); an aborted/short batch raises :class:`RunStopped` so a ⏹️
+    cancel is never mistaken for a model failure. Inference errors surface as
+    plain exceptions carrying the runner's own message — the Tier-2 worker
+    turns them into per-model notes (actionable warnings), never a silent skip.
+
+    ``close()`` is a safety no-op: every ``create()`` call cleans up its own
+    server process / weights (both batch runners free VRAM in ``finally``).
+    """
+
+    def __init__(
+        self,
+        spec: dict,
+        *,
+        server_bin: str | Path | None = None,
+        hf_token: str | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        context_size: int = LOCAL_RUNNER_JUDGE_CONTEXT_SIZE,
+        request_timeout: float = 900.0,
+        max_tokens: int | None = None,
+    ) -> None:
+        self._spec = dict(spec or {})
+        self._type = str(self._spec.get("type") or "").strip().lower()
+        self._value = str(self._spec.get("value") or "").strip()
+        self._server_bin = server_bin
+        self._hf_token = hf_token
+        self._should_stop = should_stop
+        self._context_size = int(context_size)
+        self._request_timeout = float(request_timeout)
+        # Caller-owned default output budget (Tier-2 passes
+        # TIER2_LOCAL_MAX_TOKENS): used when a completion request carries no
+        # ``max_tokens`` of its own.
+        self._max_tokens = max(0, int(max_tokens or 0))
+        if not self._value:
+            raise ValueError(
+                "LocalRunnerJudgeClient: the local model spec carries no value "
+                "(expected {'type': 'gguf'|'hf', 'value': <path|repo id>})."
+            )
+
+    @property
+    def chat(self) -> _LocalRunnerChatShim:
+        """OpenAI-SDK-shaped ``chat`` namespace (``chat.completions.create``)."""
+        return _LocalRunnerChatShim(self)
+
+    def _run_completion(self, kw: dict) -> Any:
+        """One judge completion — messages in, OpenAI-style response object out."""
+        from types import SimpleNamespace
+
+        messages = [m for m in (kw.get("messages") or []) if isinstance(m, dict)]
+        system_parts = [
+            str(m.get("content") or "")
+            for m in messages
+            if str(m.get("role") or "").strip().lower() == "system"
+        ]
+        other_parts = [
+            str(m.get("content") or "")
+            for m in messages
+            if str(m.get("role") or "").strip().lower() != "system"
+        ]
+        system_prompt = "\n\n".join(p.strip() for p in system_parts if p.strip())
+        prompt = "\n\n".join(p.strip() for p in other_parts if p.strip())
+        if not prompt:
+            raise ValueError(
+                "LocalRunnerJudgeClient: the completion request carried no user "
+                "message to analyze."
+            )
+        max_tokens = int(
+            kw.get("max_tokens") or kw.get("max_completion_tokens") or self._max_tokens or 1024
+        )
+        temp = kw.get("temperature")
+        temperature = 0.0 if temp is None else float(temp)
+        items = [{"id": "local-judge", "prompt": prompt}]
+        if self._type == "gguf":
+            rows = run_gguf_batch(
+                gguf_path=self._value,
+                server_bin=self._server_bin,
+                items=items,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                enable_thinking=False,
+                context_size=self._context_size,
+                request_timeout=self._request_timeout,
+                should_stop=self._should_stop,
+            )
+        elif self._type == "hf":
+            rows = run_hf_batch(
+                model_id_or_path=self._value,
+                items=items,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                enable_thinking=False,
+                should_stop=self._should_stop,
+                hf_token=self._hf_token,
+            )
+        else:
+            raise ValueError(
+                f"LocalRunnerJudgeClient: unsupported local spec type "
+                f"{self._type!r} (expected 'gguf' or 'hf' from the on-disk "
+                "discovery selector)."
+            )
+        rows = list(rows or [])
+        if not rows:
+            # Both batch runners ``break`` out (returning no rows) when
+            # should_stop fires — a short batch IS a stop signal (the same
+            # contract core.eval_judge._require_full_batch enforces).
+            raise RunStopped("Built-in local runner aborted by user stop signal.")
+        row = rows[0] if isinstance(rows[0], dict) else {}
+        err = str(row.get("error") or "").strip()
+        if err:
+            raise RuntimeError(
+                f"Built-in local runner failed on '{self._value}': {err}"
+            )
+        answer = str(row.get("answer") or "")
+        n_tok = int(row.get("tokens") or 0) or max(1, len(answer.split()))
+        return SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(
+                    content=answer, reasoning_content=None, role="assistant"
+                ),
+                finish_reason="stop",
+            )],
+            usage=SimpleNamespace(
+                completion_tokens=n_tok, prompt_tokens=0, total_tokens=n_tok
+            ),
+            model=self._value,
+            _retry_note="",
+        )
+
+    def close(self) -> None:
+        """Safety no-op — each create() call already frees its server / VRAM."""
+        free_vram()

@@ -62,6 +62,7 @@ from core.runner import (
     _format_bytes,
     ANTHROPIC_BASE_URL,
     discover_gguf_models,
+    discover_local_models,
     fetch_openai_model_sizes,
     fetch_openai_models,
     list_hf_gguf_files,
@@ -323,14 +324,17 @@ def init_session_state() -> None:
         "runtime_snoozed": False,
         "runtime_update_checked_plat": None,
         "runtime_pending_update": None,
-        "api_ollama_url": "http://localhost:11434/v1",
-        "api_lmstudio_url": "http://localhost:1234/v1",
-        # IPv4 loopback (2026-12-21 task): Studio's official Windows curl snippet binds
-        # http://127.0.0.1:8888/v1, while `localhost` may resolve to ::1 and get refused.
-        "api_unsloth_url": "http://127.0.0.1:8888/v1",
-        "api_unsloth_cmd": "",
-        "api_custom_url": "",
-        "api_custom_key": "",
+        # NOTE (2026-12-24 unification task, amended by the local-bridge
+        # restore): the legacy local-endpoint session keys (api_ollama_url /
+        # api_lmstudio_url / api_unsloth_url / api_unsloth_cmd /
+        # api_custom_url / api_custom_key) are no longer SEEDED here and the
+        # sidebar "API Server & Custom Endpoints" expander stays removed —
+        # model_selector's "OpenAI-Compatible API" branch reads them through
+        # st.session_state.get(...) with the inline bridge defaults (Ollama
+        # http://localhost:11434/v1, LM Studio http://localhost:1234/v1,
+        # Unsloth/vLLM http://127.0.0.1:8888/v1, Custom URL ""), so the local
+        # bridges work without the expander. Only the cloud credentials
+        # (openai_api_key / anthropic_api_key / hf_token) remain seeded.
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -977,42 +981,13 @@ def render_sidebar(header_fn: Callable[[], None] | None = None) -> None:
             except Exception as exc:
                 st.error(str(exc))
 
-        with st.expander("⚙️ API Server & Custom Endpoints", expanded=False):
-            st.session_state["api_ollama_url"] = st.text_input("Ollama URL", value=st.session_state["api_ollama_url"], key="sb_ollama_url").strip()
-            st.session_state["api_lmstudio_url"] = st.text_input("LM Studio URL", value=st.session_state["api_lmstudio_url"], key="sb_lms_url").strip()
-            st.session_state["api_unsloth_url"] = st.text_input(
-                "Unsloth / vLLM URL",
-                value=st.session_state["api_unsloth_url"],
-                key="sb_unsloth_url",
-                help=(
-                    "OpenAI-compatible Unsloth/vLLM endpoint. The app default is the IPv4 "
-                    "loopback http://127.0.0.1:8888/v1 (Unsloth Studio/Desktop serves on port "
-                    "8888 and auto-scans 8888–8908 when a port is busy; `localhost` may resolve "
-                    "to ::1 and get refused on Windows — override with UNSLOTH_DESKTOP_PORT). "
-                    "`unsloth run` defaults to http://localhost:8000/v1, which stays supported "
-                    "as a fallback — the app probes it automatically when unreachable."
-                ),
-            ).strip()
-            st.session_state["api_unsloth_cmd"] = st.text_input(
-                "Unsloth Auto-Start Cmd",
-                value=st.session_state["api_unsloth_cmd"],
-                key="sb_unsloth_cmd",
-                help=(
-                    "Optional shell command launched when the Unsloth endpoint is unreachable "
-                    "(e.g. `unsloth studio`). When empty, the `unsloth` CLI is auto-detected "
-                    "on PATH or under ~/.unsloth."
-                ),
-            ).strip()
-            st.caption(
-                "💡 **Unsloth auto-start:** when the command above is empty, the app looks for the "
-                "`unsloth` CLI (PATH / `~/.unsloth`) and launches `unsloth studio`; if that fails it "
-                "also probes the Unsloth Studio port range (8888–8908 / `UNSLOTH_DESKTOP_PORT`, "
-                "IPv4 `127.0.0.1` first) so you can "
-                "correct the URL above. Ollama (`ollama serve`) and LM Studio (`lms server start`) "
-                "auto-start the same way."
-            )
-            st.session_state["api_custom_url"] = st.text_input("Custom Base URL", value=st.session_state["api_custom_url"], key="sb_custom_url").strip()
-            st.session_state["api_custom_key"] = st.text_input("Custom API Key", value=st.session_state["api_custom_key"], type="password", key="sb_custom_key").strip()
+        # NOTE (2026-12-24 unification task): the legacy "⚙️ API Server & Custom
+        # Endpoints" expander (Ollama URL / LM Studio URL / Unsloth / vLLM URL /
+        # Custom Base URL / Custom API Key) is REMOVED — local inference runs
+        # through the BUILT-IN runner (llama.cpp / Transformers) over the shared
+        # on-disk discovery selector ([HF Cache] / [Local models/]), so there is
+        # no external server to configure, start, or keep alive. Cloud
+        # credentials (OpenAI / Anthropic keys) stay in "2. Engine & Credentials".
 
         st.divider()
 
@@ -1108,6 +1083,106 @@ def _cached_list_hf_ggufs(repo_id: str, hf_token: str) -> list[tuple[str, int]]:
 @st.cache_data(ttl=30, show_spinner=False)
 def _cached_search_local_models(query: str) -> list[dict]:
     return search_local_models(query, project_models_dir=BASE_DIR / "models")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_discover_local_models() -> list[dict]:
+    """Full UNFILTERED on-disk scan (HF cache + models/ + local stores) — cached.
+
+    Powers the shared local selector's "list everything on disk" default (empty
+    keyword) and its actionable "no local models on disk" warning; the 10-minute
+    TTL keeps widget reruns off the directory walk (freshly added models still
+    show up promptly — same convention as ``_cached_discover_gguf``).
+    """
+    return discover_local_models(project_models_dir=BASE_DIR / "models")
+
+
+def collect_local_matches(query: str = "", *, chat_only: bool | None = None) -> tuple[list[dict], list]:
+    """``(matches, hidden)`` — the ONE discovery backend behind every local selector.
+
+    ``search_local_models`` / ``discover_local_models`` (HF cache + ``models/``
+    + LM Studio / Ollama on-disk copies, priority order) + the shared 💬
+    chat-only modality filter (``filter_local_entries``). Query semantics:
+
+    * ``len(query) >= 2`` -> keyword search over all local sources;
+    * ``1`` char          -> no matches yet (the legacy Model A/B typing flow);
+    * empty               -> EVERY model on disk (the judge selectors' default).
+
+    ``hidden`` is ``filter_local_entries``'s ``[(entry, verdict), ...]`` list
+    (feeds the localized hidden-count caption). Unit-tested WITHOUT Streamlit
+    widgets in ``tests/test_model_filter.py``.
+    """
+    q = str(query or "").strip()
+    _chat = chat_only_enabled(chat_only)
+    if len(q) >= 2:
+        matches = list(_cached_search_local_models(q))
+    elif q:
+        matches = []
+    else:
+        matches = list(_cached_discover_local_models())
+    hidden: list = []
+    if matches and _chat:
+        matches, hidden = filter_local_entries(matches, chat_only=_chat)
+    return matches, hidden
+
+
+def render_local_matches_select(
+    key_prefix: str,
+    matches: list[dict],
+    *,
+    query: str = "",
+    default_idx: int = 0,
+    trailing_option: str | None = None,
+    select_label: str | None = None,
+) -> dict | None:
+    """The shared ``[HF Cache]`` / ``[Local models/]`` selectbox + pill badges.
+
+    Widget layer of the unified local-model selector — Model A / Model B, the
+    Tier-2 judge and the Arena judge pickers all render THROUGH this function,
+    so every local model selection shares the exact same discovery, the same
+    stale-value guard, the same ``🔍 Found N Local Match(es)`` grammar and the
+    same format/size/backend badge pills underneath. Returns the selected spec
+    ``{"type", "value", "label", "source_tag", "size_bytes", "display"}`` — or
+    ``None`` when the trailing option (e.g. the Hub search/download entry) was
+    picked or the stored selection went stale.
+    """
+    options = [str(m.get("display") or "") for m in matches]
+    if trailing_option:
+        options = options + [str(trailing_option)]
+    widget_key = f"{key_prefix}_local_match_select"
+    _forget_stale_select_value(widget_key, options)
+    pref_idx = 0
+    if default_idx != 0:
+        # Model B (default_idx != 0) prefers a Q8_0 quant when one matches —
+        # the historical Model B pre-selection, now shared by every selector.
+        pref_idx = next(
+            (i for i, m in enumerate(matches) if "q8_0" in str(m.get("display") or "").lower()),
+            0,
+        )
+    label = select_label or (
+        f"🔍 Found {len(matches)} Local Match(es)"
+        + (f" for '{query}'" if str(query or "").strip() else "")
+    )
+    chosen = st.selectbox(
+        label,
+        options=options,
+        index=min(pref_idx, len(options) - 1),
+        key=widget_key,
+    )
+    if trailing_option and chosen == trailing_option:
+        return None
+    selected = next((m for m in matches if str(m.get("display") or "") == chosen), None)
+    if selected is None:
+        return None
+    spec = {
+        "type": selected.get("type"),
+        "value": selected.get("value"),
+        "label": selected.get("label"),
+        "source_tag": selected.get("source_tag"),
+        "size_bytes": selected.get("size_bytes"),
+        "display": selected.get("display"),
+    }
+    return _render_model_badges(spec)
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -1217,24 +1292,54 @@ def _forget_stale_select_value(widget_key: str, options: list) -> None:
         st.session_state.pop(widget_key, None)
 
 
-def model_selector(label: str, key_prefix: str, gguf_files: list[Path], default_idx: int = 0) -> dict:
-    """Render a unified selector supporting Local GGUF, Hugging Face (Local Search, Transformers & GGUF), and OpenAI-Compatible APIs."""
+# The three model SOURCE families ``model_selector`` can offer — the ONE list
+# its source radio is built from. There is exactly ONE model selector component
+# in the whole codebase and it is NEVER restricted: Model A / Model B and every
+# judge picker (Tier-2, Arena) embed this SAME widget with ALL three sources —
+# no ``allowed_sources`` parameter, no filtering variant, no wrapper.
+MODEL_SOURCE_OPTIONS: tuple[str, ...] = ("hf", "api", "gguf")
+_MODEL_SOURCE_HELP_LINES: dict[str, str] = {
+    "hf": "- **Hugging Face ID / Path:** Search local caches, download single-file GGUFs from HF Hub, or run safetensors via `transformers`.\n",
+    "api": "- **OpenAI-Compatible API:** Connect to Ollama, LM Studio, Unsloth/vLLM, OpenAI Cloud, or a custom endpoint.\n",
+    "gguf": "- **Local GGUF (models/):** Pick a quantized `.gguf` model stored in your local `models/` folder.\n",
+}
+
+
+def model_selector(
+    label: str,
+    key_prefix: str,
+    gguf_files: list[Path],
+    default_idx: int = 0,
+) -> dict:
+    """Render the ONE unified model selector used across the entire app.
+
+    Supports Local GGUF, Hugging Face (Local Search, Transformers & GGUF), and
+    OpenAI-Compatible APIs — the original, canonical THREE-option source radio
+    (``Hugging Face ID / Path`` | ``OpenAI-Compatible API`` | ``Local GGUF
+    (models/)``) with ZERO restrictions. Model A / Model B AND every judge
+    picker (Tier-2 in ``pages/2_Eval_Lab.py``, Arena in ``pages/1_Arena.py``)
+    embed this VERY widget unchanged: identical discovery, 💬 chat-only toggle,
+    ``[HF Cache]`` / ``[Local models/]`` matching, HF Hub search/download and
+    pill badges everywhere. There is NO separate local-only selector wrapper
+    and NO filtered/restricted variant — this function is the ONE model
+    selector component of the entire codebase, returning the standard
+    ``{"type": "hf" | "gguf" | "hf_gguf" | "api", ...}`` spec.
+    """
+    mode_key = f"{key_prefix}_mode"
 
     mode = st.radio(
         f"{label} Source",
-        options=["hf", "api", "gguf"],
+        options=list(MODEL_SOURCE_OPTIONS),
         format_func=lambda x: (
             "Hugging Face ID / Path"
             if x == "hf"
             else ("OpenAI-Compatible API" if x == "api" else "Local GGUF (models/)")
         ),
-        key=f"{key_prefix}_mode",
+        key=mode_key,
         horizontal=True,
         help=(
             "Choose where to load this model from:\n\n"
-            "- **Hugging Face ID / Path:** Search local caches, download single-file GGUFs from HF Hub, or run safetensors via `transformers`.\n"
-            "- **OpenAI-Compatible API:** Connect to Ollama, LM Studio, Unsloth/vLLM, OpenAI Cloud, or a custom endpoint.\n"
-            "- **Local GGUF (models/):** Pick a quantized `.gguf` model stored in your local `models/` folder."
+            + "".join(_MODEL_SOURCE_HELP_LINES[s] for s in MODEL_SOURCE_OPTIONS)
         ),
     )
 
@@ -1278,42 +1383,32 @@ def model_selector(label: str, key_prefix: str, gguf_files: list[Path], default_
             key=f"{key_prefix}_hf",
         ).strip()
 
-        local_matches = _cached_search_local_models(hf_id) if hf_id and not Path(hf_id).exists() else []
-        hidden_local: list = []
-        if local_matches and chat_only:
-            # filter_local_entries: local GGUF matches by path+label (Ollama blob
-            # labels included), HF cache matches by repo-id/config.json evidence.
-            local_matches, hidden_local = filter_local_entries(local_matches, chat_only=chat_only)
-            if hidden_local:
-                st.caption(format_filter_caption(len(local_matches), len(hidden_local), lang=judge_lang))
+        # Shared rich local discovery (2026-12-24 unification task): the SAME
+        # collector + [HF Cache] / [Local models/] selectbox + pill-badge widget
+        # every local model selection shares — the Tier-2 and Arena judge
+        # pickers embed THIS selector in full (all three sources, no
+        # restriction) exactly like Model A / Model B — one discovery backend
+        # (collect_local_matches), one badge renderer, one stale-value guard.
+        # A local match returns the spec immediately; the trailing "Search /
+        # Download on Hub" option (or no match) falls through to the Hub GGUF /
+        # repo-id flow below.
+        local_matches, hidden_local = (
+            collect_local_matches(hf_id, chat_only=chat_only)
+            if hf_id and not Path(hf_id).exists()
+            else ([], [])
+        )
+        if hidden_local:
+            st.caption(format_filter_caption(len(local_matches), len(hidden_local), lang=judge_lang))
         if local_matches:
-            match_options = [m["display"] for m in local_matches] + [
-                f"🌐 Search / Download '{hf_id}' on Hugging Face Hub"
-            ]
-            pref_idx = 0
-            if default_idx != 0:
-                q8_idx = next(
-                    (i for i, m in enumerate(local_matches) if "q8_0" in m["display"].lower()),
-                    0,
-                )
-                pref_idx = q8_idx
-
-            local_match_key = f"{key_prefix}_local_match_select"
-            _forget_stale_select_value(local_match_key, match_options)
-            chosen_display = st.selectbox(
-                f"🔍 Found {len(local_matches)} Local Match(es) for '{hf_id}'",
-                options=match_options,
-                index=pref_idx,
-                key=local_match_key,
+            local_spec = render_local_matches_select(
+                key_prefix,
+                local_matches,
+                query=hf_id,
+                default_idx=default_idx,
+                trailing_option=f"🌐 Search / Download '{hf_id}' on Hugging Face Hub",
             )
-
-            if chosen_display != match_options[-1]:
-                selected_match = next(m for m in local_matches if m["display"] == chosen_display)
-                return _render_model_badges({
-                    "type": selected_match["type"],
-                    "value": selected_match["value"],
-                    "label": selected_match["label"],
-                })
+            if local_spec is not None:
+                return local_spec
         elif hidden_local:
             st.info(format_all_hidden_note(len(hidden_local), lang=judge_lang))
 
@@ -1991,7 +2086,7 @@ def main() -> None:
     def _render_home_header() -> None:
         st.header("Welcome to LLM Eval Lab")
         st.markdown(
-            "A local, VRAM-safe benchmarking and side-by-side comparison studio for **GGUF**, **Hugging Face**, and **OpenAI-Compatible API** models."
+            "A local, VRAM-safe benchmarking and side-by-side comparison studio for **GGUF**, **Hugging Face**, and **cloud API** models."
         )
 
     render_sidebar(header_fn=_render_home_header)
