@@ -63,6 +63,7 @@ __all__ = [
     "filter_local_entries",
     "get_filter_ui_labels",
     "format_filter_caption",
+    "format_count_caption",
     "format_all_hidden_note",
     "format_non_chat_typed_note",
 ]
@@ -117,6 +118,10 @@ _FALLBACK_FILTER: dict[str, Any] = {
         "toggle_label_tr": "💬 Sadece sohbet modelleri",
         "caption_en": "{chat} chat {chat_word} · {hidden} non-chat hidden",
         "caption_tr": "{chat} sohbet modeli · {hidden} sohbet dışı gizlendi",
+        "count_caption_en": "{chat} chat {chat_word}",
+        "count_caption_tr": "{chat} sohbet modeli",
+        "total_caption_en": "{total} model",
+        "total_caption_tr": "{total} model",
         "all_hidden_en": "All {total} discovered models are non-chat — turn the filter off to show them.",
         "all_hidden_tr": "Bulunan {total} modelin tamamı sohbet dışı — filtreyi kapatınca hepsi görünür.",
         "non_chat_typed_en": "⚠️ `{model}` looks like a non-chat model ({category}) — blocked by the chat-only filter.",
@@ -626,12 +631,23 @@ def get_filter_ui_labels(lang: str = "en", *, cfg: dict | None = None) -> dict:
         val = str(ui.get(key + suffix) or "").strip()
         if val:
             return val
-        return str(ui.get(key + "_en") or _FALLBACK_FILTER["ui"].get(key + "_en") or key)
+        # Language-correct fallback FIRST: the emergency table carries the
+        # localized strings too (e.g. count_caption/total_caption), so a key the
+        # asset does not define degrades to the fallback's ``suffix`` language
+        # before falling back to English.
+        return str(
+            ui.get(key + "_en")
+            or _FALLBACK_FILTER["ui"].get(key + suffix)
+            or _FALLBACK_FILTER["ui"].get(key + "_en")
+            or key
+        )
 
     return {
         "toggle_label": _pick("toggle_label"),
         "toggle_help": _pick("toggle_help"),
         "caption": _pick("caption"),
+        "count_caption": _pick("count_caption"),
+        "total_caption": _pick("total_caption"),
         "all_hidden": _pick("all_hidden"),
         "non_chat_typed": _pick("non_chat_typed"),
     }
@@ -647,6 +663,33 @@ def format_filter_caption(chat_count: int, hidden_count: int, *, lang: str = "en
         )
     except (KeyError, IndexError, ValueError):
         return f"{chat_count} chat models · {hidden_count} non-chat hidden"
+
+
+def format_count_caption(count: int, *, chat_only: bool = True, lang: str = "en", cfg: dict | None = None) -> str:
+    """Count-only caption for when NOTHING is hidden (or the filter is off).
+
+    2026-12-24 consistency task: ``model_selector``'s API branch used to render
+    the count caption ONLY when ``hidden_count > 0`` — an all-chat endpoint
+    (e.g. the Anthropic Claude list, ``hidden_count == 0``) showed no caption
+    at all while OpenAI Cloud showed "83 sohbet modeli · 12 sohbet dışı
+    gizlendi". The discovered count now ALWAYS renders:
+
+    * ``chat_only=True``  -> "83 chat models" / "83 sohbet modeli" (singular
+      "1 chat model" in English; Turkish is count-invariant).
+    * ``chat_only=False`` -> "83 model" (the same word in both languages —
+      with the filter off, every discovered model counts).
+    """
+    n = int(count)
+    labels = get_filter_ui_labels(lang, cfg=cfg)
+    try:
+        return labels["count_caption" if chat_only else "total_caption"].format(
+            chat=n, total=n, count=n,
+            chat_word="model" if n == 1 else "models",
+        )
+    except (KeyError, IndexError, ValueError):
+        if not chat_only:
+            return f"{n} model"
+        return f"{n} chat model" if n == 1 else f"{n} chat models"
 
 
 def format_all_hidden_note(total: int, *, lang: str = "en", cfg: dict | None = None) -> str:

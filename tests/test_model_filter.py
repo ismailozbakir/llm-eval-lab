@@ -13,7 +13,8 @@ Covers the whole Priority-2 "Text-only modality guard" surface — fully hermeti
   evidence, keep-families beating non-chat patterns — VLM preservation).
 * ``filter_*`` list helpers: kept/hidden counts, ``chat_only=False`` passthrough,
   ``meta_reader`` injection, mixed local entries.
-* Localized UI strings: EN/TR captions, all-hidden note, typed non-chat warning,
+* Localized UI strings: EN/TR captions (incl. the 2026-12-24 count-only
+  captions for ``hidden_count == 0``), all-hidden note, typed non-chat warning,
   toggle labels/help (``get_filter_ui_labels`` / ``format_*``).
 * Unified selector integration: ``app.collect_local_matches`` (the ONE
   discovery + filter path behind every local-model picker since the 2026-12-24
@@ -23,8 +24,10 @@ Covers the whole Priority-2 "Text-only modality guard" surface — fully hermeti
 * AppTest driving ``app.model_selector``: the default-ON \U0001f4ac toggle hides
   non-chat models in all three sources (GGUF / HF typed repo / OpenAI-compatible
   API), toggle-OFF reveals everything, the all-hidden GGUF info note + empty
-  spec, the API manual-text-input fallback, TR localization — VLM chat models
-  (LLaVA, Qwen-VL) stay visible throughout.
+  spec, the API manual-text-input fallback, the API count caption that ALWAYS
+  renders (Anthropic Claude list, ``hidden_count == 0`` — Model A / Model B
+  count parity, 2026-12-24), TR localization — VLM chat models (LLaVA, Qwen-VL)
+  stay visible throughout.
 """
 from __future__ import annotations
 
@@ -452,6 +455,20 @@ def test_format_filter_caption_en_tr():
     assert mf.format_filter_caption(2, 1) == "2 chat models · 1 non-chat hidden"
 
 
+def test_format_count_caption_en_tr():
+    """Count-only caption (2026-12-24 consistency task): the discovered count
+    renders even when ``hidden_count == 0`` — chat_only ON -> "{chat} chat
+    models" / "{chat} sohbet modeli"; OFF -> "{total} model" (both languages)."""
+    assert mf.format_count_caption(83, lang="tr") == "83 sohbet modeli"
+    assert mf.format_count_caption(83, lang="en") == "83 chat models"
+    assert mf.format_count_caption(1, lang="en") == "1 chat model"   # EN singular
+    assert mf.format_count_caption(1, lang="tr") == "1 sohbet modeli"
+    # default language is English; chat_only=False -> plain "{total} model"
+    assert mf.format_count_caption(83) == "83 chat models"
+    assert mf.format_count_caption(83, chat_only=False, lang="en") == "83 model"
+    assert mf.format_count_caption(83, chat_only=False, lang="tr") == "83 model"
+
+
 def test_format_all_hidden_note_en_tr():
     en = mf.format_all_hidden_note(12)
     assert "12" in en and "non-chat" in en
@@ -471,7 +488,7 @@ def test_get_filter_ui_labels_language_selection():
     tr = mf.get_filter_ui_labels("tr")
     assert en["toggle_label"] == "\U0001f4ac Chat-only models"
     assert tr["toggle_label"] == "\U0001f4ac Sadece sohbet modelleri"
-    for key in ("toggle_label", "toggle_help", "caption", "all_hidden", "non_chat_typed"):
+    for key in ("toggle_label", "toggle_help", "caption", "count_caption", "total_caption", "all_hidden", "non_chat_typed"):
         assert str(en[key]).strip() and str(tr[key]).strip()
     # unknown language falls back to English; "tr-TR"-style codes pick Turkish
     assert mf.get_filter_ui_labels("de")["toggle_label"] == en["toggle_label"]
@@ -879,6 +896,38 @@ def test_app_model_selector_api_custom_url_falls_back_to_manual_input(tmp_path):
         "type": "api", "value": "", "base_url": "",
         "api_key": "not-needed", "label": "API Model",
     }
+
+
+def test_app_model_selector_api_caption_renders_when_nothing_hidden(tmp_path):
+    """2026-12-24 consistency task: the "api" branch ALWAYS renders the
+    discovered count — the Anthropic (Claude) list is all-chat
+    (``hidden_count == 0``), which used to skip the caption entirely while
+    Model A's OpenAI Cloud list showed "83 sohbet modeli · 12 sohbet dışı
+    gizlendi". Both selectors must display their live model count."""
+    at = _local_bridge_app(tmp_path, "api_anthropic_caption", "Anthropic (Claude)", [
+        "claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5",
+    ])
+    at.run()
+    assert not at.exception
+    caps = [c.value for c in at.caption]
+    assert "3 chat models" in caps                        # count-only caption, EN
+    assert not any("non-chat hidden" in c for c in caps)  # no hidden segment
+    sel = next(sb for sb in at.selectbox if sb.label == "Select Model A Model")
+    assert set(sel.options) == {"claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"}
+
+    # TR localization: the same count caption renders as "{chat} sohbet modeli".
+    at.session_state["judge_lang"] = "tr"
+    at.run()
+    assert not at.exception
+    assert "3 sohbet modeli" in [c.value for c in at.caption]
+
+    # \U0001f4ac toggle OFF: every discovered model counts -> "{total} model".
+    at.toggle[0].set_value(False)
+    at.run()
+    assert not at.exception
+    caps_off = [c.value for c in at.caption]
+    assert "3 model" in caps_off
+    assert not any("non-chat hidden" in c for c in caps_off)
 
 
 HF_DRIVER_BODY = """

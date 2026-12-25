@@ -53,6 +53,7 @@ from core.model_filter import (
     filter_hf_gguf_files,
     filter_local_entries,
     format_all_hidden_note,
+    format_count_caption,
     format_filter_caption,
     format_non_chat_typed_note,
     get_filter_ui_labels,
@@ -1712,6 +1713,15 @@ def model_selector(
         visible_models, hidden_api = filter_api_models(cached_models, chat_only=chat_only)
         if cached_models and hidden_api:
             st.caption(format_filter_caption(len(visible_models), len(hidden_api), lang=judge_lang))
+        elif cached_models:
+            # ALWAYS render the discovered count (2026-12-24 consistency task):
+            # the old `hidden_api` guard skipped the caption when the filter
+            # hid NOTHING, so an all-chat endpoint (e.g. the Anthropic Claude
+            # list — Model B) showed no count at all while OpenAI Cloud
+            # (Model A) showed "83 sohbet modeli · 12 sohbet dışı gizlendi".
+            # Now both selectors always display their live count:
+            # "83 chat models" / "83 sohbet modeli" with 💬 ON, "83 model" OFF.
+            st.caption(format_count_caption(len(visible_models), chat_only=chat_only, lang=judge_lang))
 
         sel_col, ref_col = st.columns([4, 1])
         with sel_col:
